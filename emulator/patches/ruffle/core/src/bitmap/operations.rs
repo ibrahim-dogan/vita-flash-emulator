@@ -273,6 +273,17 @@ pub fn perlin_noise<'gc>(
         if base.1 == 0.0 { 0.0 } else { 1.0 / base.1 },
     );
 
+    // RuffleVita: what `turbulence` worked out again for every pixel.
+    let tile_size = (write.width() as f64, write.height() as f64);
+    let (freq, stitch_info) = if stitch {
+        Turbulence::stitching(base_freq, (0.0, 0.0), tile_size)
+    } else {
+        (base_freq, None)
+    };
+    let turbulence = |channel: usize, point: (f64, f64)| {
+        turb.turbulence_with(channel, point, freq, stitch_info, num_octaves, fractal_noise, &offsets)
+    };
+
     for y in 0..write.height() {
         for x in 0..write.width() {
             let px = x as f64;
@@ -282,33 +293,13 @@ pub fn perlin_noise<'gc>(
 
             // grayscale mode is different enough to warrant its own branch
             if grayscale {
-                noise[0] = turb.turbulence(
-                    0,
-                    (px, py),
-                    base_freq,
-                    num_octaves,
-                    fractal_noise,
-                    stitch,
-                    (0.0, 0.0),
-                    (write.width() as f64, write.height() as f64),
-                    &offsets,
-                );
+                noise[0] = turbulence(0, (px, py));
 
                 noise[1] = noise[0];
                 noise[2] = noise[0];
 
                 noise[3] = if channel_options.contains(ChannelOptions::ALPHA) {
-                    turb.turbulence(
-                        1,
-                        (px, py),
-                        base_freq,
-                        num_octaves,
-                        fractal_noise,
-                        stitch,
-                        (0.0, 0.0),
-                        (write.width() as f64, write.height() as f64),
-                        &offsets,
-                    )
+                    turbulence(1, (px, py))
                 } else {
                     1.0
                 };
@@ -327,17 +318,7 @@ pub fn perlin_noise<'gc>(
                     // `c` is always in 0..4, so `1 << c` is never actually truncated here
                     let c = ChannelOptions::from_bits_truncate(1 << c);
                     if channel_options.contains(c) {
-                        *noise_c = turb.turbulence(
-                            channel,
-                            (px, py),
-                            base_freq,
-                            num_octaves,
-                            fractal_noise,
-                            stitch,
-                            (0.0, 0.0),
-                            (write.width() as f64, write.height() as f64),
-                            &offsets,
-                        );
+                        *noise_c = turbulence(channel, (px, py));
                         channel += 1;
                     }
                 }

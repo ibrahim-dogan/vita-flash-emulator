@@ -38,7 +38,7 @@ fn random(seed: i64) -> i64 {
 }
 
 #[derive(Copy, Clone)]
-struct StitchInfo {
+pub struct StitchInfo {
     /// How much width to subtract to wrap for stitching.
     width: i32,
     /// How much height to subtract to wrap for stitching.
@@ -182,7 +182,7 @@ impl Turbulence {
         &self,
         color_channel: usize,
         point: (f64, f64),
-        mut base_freq: (f64, f64),
+        base_freq: (f64, f64),
         num_octaves: usize,
         fractal_sum: bool,
         do_stitching: bool,
@@ -190,39 +190,66 @@ impl Turbulence {
         tile_size: (f64, f64),
         octave_offsets: &[(f64, f64)],
     ) -> f64 {
-        let mut stitch_info: Option<StitchInfo> = None; // Not stitching when None.
-                                                        // Adjust the base frequencies if necessary for stitching.
-        if do_stitching {
-            // When stitching tiled turbulence, the frequencies must be adjusted
-            // so that the tile borders will be continuous.
-            if base_freq.0 != 0.0 {
-                let lo_freq = (tile_size.0 * base_freq.0).floor() / tile_size.0;
-                let hi_freq = (tile_size.0 * base_freq.0).ceil() / tile_size.0;
-                base_freq.0 = if base_freq.0 / lo_freq < hi_freq / base_freq.0 {
-                    lo_freq
-                } else {
-                    hi_freq
-                };
-            }
-            if base_freq.1 != 0.0 {
-                let lo_freq = (tile_size.1 * base_freq.0).floor() / tile_size.1;
-                let hi_freq = (tile_size.1 * base_freq.1).ceil() / tile_size.1;
-                base_freq.1 = if base_freq.1 / lo_freq < hi_freq / base_freq.1 {
-                    lo_freq
-                } else {
-                    hi_freq
-                };
-            }
-            // Set up initial stitch values.
-            let w = (tile_size.0 * base_freq.0 + 0.5) as i32;
-            let h = (tile_size.1 * base_freq.1 + 0.5) as i32;
-            stitch_info = Some(StitchInfo {
-                width: w,
-                height: h,
-                wrap_x: (tile_pos.0 * base_freq.0) as i32 + PERLIN_N + w,
-                wrap_y: (tile_pos.1 * base_freq.1) as i32 + PERLIN_N + h,
-            });
+        let (base_freq, stitch_info) = if do_stitching {
+            Self::stitching(base_freq, tile_pos, tile_size)
+        } else {
+            (base_freq, None)
+        };
+        self.turbulence_with(color_channel, point, base_freq, stitch_info, num_octaves, fractal_sum, octave_offsets)
+    }
+
+    /// RuffleVita: the frequencies and stitch values `turbulence` starts
+    /// from, which are the same for every pixel of a `perlinNoise` call.
+    pub fn stitching(
+        mut base_freq: (f64, f64),
+        tile_pos: (f64, f64),
+        tile_size: (f64, f64),
+    ) -> ((f64, f64), Option<StitchInfo>) {
+        // When stitching tiled turbulence, the frequencies must be adjusted
+        // so that the tile borders will be continuous.
+        if base_freq.0 != 0.0 {
+            let lo_freq = (tile_size.0 * base_freq.0).floor() / tile_size.0;
+            let hi_freq = (tile_size.0 * base_freq.0).ceil() / tile_size.0;
+            base_freq.0 = if base_freq.0 / lo_freq < hi_freq / base_freq.0 {
+                lo_freq
+            } else {
+                hi_freq
+            };
         }
+        if base_freq.1 != 0.0 {
+            let lo_freq = (tile_size.1 * base_freq.0).floor() / tile_size.1;
+            let hi_freq = (tile_size.1 * base_freq.1).ceil() / tile_size.1;
+            base_freq.1 = if base_freq.1 / lo_freq < hi_freq / base_freq.1 {
+                lo_freq
+            } else {
+                hi_freq
+            };
+        }
+        // Set up initial stitch values.
+        let w = (tile_size.0 * base_freq.0 + 0.5) as i32;
+        let h = (tile_size.1 * base_freq.1 + 0.5) as i32;
+        let stitch_info = StitchInfo {
+            width: w,
+            height: h,
+            wrap_x: (tile_pos.0 * base_freq.0) as i32 + PERLIN_N + w,
+            wrap_y: (tile_pos.1 * base_freq.1) as i32 + PERLIN_N + h,
+        };
+        (base_freq, Some(stitch_info))
+    }
+
+    /// `turbulence` with the starting values from `stitching` (or the base
+    /// frequencies and `None` when not stitching).
+    #[expect(clippy::too_many_arguments)]
+    pub fn turbulence_with(
+        &self,
+        color_channel: usize,
+        point: (f64, f64),
+        base_freq: (f64, f64),
+        mut stitch_info: Option<StitchInfo>,
+        num_octaves: usize,
+        fractal_sum: bool,
+        octave_offsets: &[(f64, f64)],
+    ) -> f64 {
         let mut sum = 0.0;
         let mut ratio = 1.0;
         for octave in 0..num_octaves {
