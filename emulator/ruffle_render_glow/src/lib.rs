@@ -1109,6 +1109,53 @@ impl GlowRenderBackend {
         }
     }
 
+    /// Reads `bounds` of a texture into `pixels`, rows `width * 4` bytes
+    /// apart, which is the layout `copy_pixels_to_bitmapdata` expects.
+    fn read_back(&mut self, entry: &RegistryData, bounds: PixelRegion, pixels: &mut [u8]) {
+        let (width, height) = (bounds.width(), bounds.height());
+        self.reset_gl_state();
+        unsafe {
+            if let Some(framebuffer) = entry.framebuffer.get() {
+                self.gl.bind_framebuffer(glow::FRAMEBUFFER, Some(framebuffer));
+                self.gl.read_pixels(
+                    bounds.x_min as i32,
+                    bounds.y_min as i32,
+                    width as i32,
+                    height as i32,
+                    glow::RGBA,
+                    glow::UNSIGNED_BYTE,
+                    PixelPackData::Slice(Some(&mut *pixels)),
+                );
+            } else if self.bind_scratch_framebuffer() {
+                // Copy each tile into the scratch texture and read it from there.
+                let mut tile_pixels = Vec::new();
+                for (x, y, w, h) in tiles(bounds) {
+                    self.gl.viewport(0, 0, w as i32, h as i32);
+                    self.blit_texture_tile(entry, x, y, w, h);
+                    tile_pixels.resize((w * h * 4) as usize, 0);
+                    self.gl.read_pixels(
+                        0,
+                        0,
+                        w as i32,
+                        h as i32,
+                        glow::RGBA,
+                        glow::UNSIGNED_BYTE,
+                        PixelPackData::Slice(Some(&mut tile_pixels)),
+                    );
+                    let row_bytes = (w * 4) as usize;
+                    for row in 0..h {
+                        let src = (row * w * 4) as usize;
+                        let dst = (((y - bounds.y_min + row) * width + (x - bounds.x_min)) * 4) as usize;
+                        pixels[dst..dst + row_bytes].copy_from_slice(&tile_pixels[src..src + row_bytes]);
+                    }
+                }
+            }
+            self.gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            self.gl.viewport(0, 0, self.renderbuffer_width, self.renderbuffer_height);
+        }
+        self.active_program = std::ptr::null();
+    }
+
     /// Binds `offscreen_framebuffer` with the scratch texture attached,
     /// creating the texture on first use.
     fn bind_scratch_framebuffer(&mut self) -> bool {
@@ -1873,51 +1920,20 @@ impl RenderBackend for GlowRenderBackend {
         let bounds = handle.bounds;
         let (width, height) = (bounds.width(), bounds.height());
         log_large_texture("Reading back", width, height);
-        let mut pixels = vec![0u8; (width * height * 4) as usize];
-        self.reset_gl_state();
-        unsafe {
-            // The buffer covers exactly `bounds`, rows `width * 4` bytes apart,
-            // which is the layout `copy_pixels_to_bitmapdata` expects.
-            if let Some(framebuffer) = entry.framebuffer.get() {
-                self.gl.bind_framebuffer(glow::FRAMEBUFFER, Some(framebuffer));
-                self.gl.read_pixels(
-                    bounds.x_min as i32,
-                    bounds.y_min as i32,
-                    width as i32,
-                    height as i32,
-                    glow::RGBA,
-                    glow::UNSIGNED_BYTE,
-                    PixelPackData::Slice(Some(&mut pixels)),
-                );
-            } else if self.bind_scratch_framebuffer() {
-                // Copy each tile into the scratch texture and read it from there.
-                let mut tile_pixels = Vec::new();
-                for (x, y, w, h) in tiles(bounds) {
-                    self.gl.viewport(0, 0, w as i32, h as i32);
-                    self.blit_texture_tile(entry, x, y, w, h);
-                    tile_pixels.resize((w * h * 4) as usize, 0);
-                    self.gl.read_pixels(
-                        0,
-                        0,
-                        w as i32,
-                        h as i32,
-                        glow::RGBA,
-                        glow::UNSIGNED_BYTE,
-                        PixelPackData::Slice(Some(&mut tile_pixels)),
-                    );
-                    let row_bytes = (w * 4) as usize;
-                    for row in 0..h {
-                        let src = (row * w * 4) as usize;
-                        let dst = (((y - bounds.y_min + row) * width + (x - bounds.x_min)) * 4) as usize;
-                        pixels[dst..dst + row_bytes].copy_from_slice(&tile_pixels[src..src + row_bytes]);
-                    }
-                }
-            }
-            self.gl.bind_framebuffer(glow::FRAMEBUFFER, None);
-            self.gl.viewport(0, 0, self.renderbuffer_width, self.renderbuffer_height);
+        let len = (width * height * 4) as usize;
+        // Straight into the BitmapData's own buffer when it offers one.
+        let mut in_place = false;
+        ruffle_common::rv_readback::fill(len, |dest| {
+            self.read_back(entry, bounds, dest);
+            in_place = true;
+        });
+        if in_place {
+            with_rgba(&[], width * 4);
+        } else {
+            let mut pixels = vec![0u8; len];
+            self.read_back(entry, bounds, &mut pixels);
+            with_rgba(&pixels, width * 4);
         }
-        self.active_program = std::ptr::null();
-        with_rgba(&pixels, width * 4);
         Ok(())
     }
 

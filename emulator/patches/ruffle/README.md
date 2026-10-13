@@ -34,6 +34,10 @@ which went from about 3 to about 12 FPS on the Vita.
   a single fill colour, and a transparent one starts as an empty GPU texture.
   Games that draw huge bitmaps on the GPU (Happy Wheels creates about 180 MB
   of them) no longer keep a second copy in RAM.
+- `core/src/bitmap/bitmap_data.rs`, `core/common/src/rv_readback.rs`: a
+  bitmap of 8 MB or more read back from the GPU lands straight in its pixel
+  buffer, instead of in a second buffer that is then copied (27 MB less at
+  once for Papa Louie 3's level).
 
 **Less memory for classes.**
 

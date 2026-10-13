@@ -1861,6 +1861,7 @@ dependencies = [
  "glow",
  "image",
  "log",
+ "ruffle_common",
  "ruffle_render",
  "rv_prof",
  "swf",

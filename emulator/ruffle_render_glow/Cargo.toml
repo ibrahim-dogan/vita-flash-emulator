@@ -28,5 +28,7 @@ glow = { git = "https://github.com/grovesNL/glow", branch = "main", features = [
 ruffle_render = { git = "https://github.com/ruffle-rs/ruffle", rev = "563854a8911eda672b1836fb374063162879035d", features = ["tessellator"] }
 bytemuck = { version = "1.23.2", features = ["derive"] }
 swf = { git = "https://github.com/ruffle-rs/ruffle", rev = "563854a8911eda672b1836fb374063162879035d" }
+# RuffleVita: patched in ../Cargo.toml; see rv_readback.
+ruffle_common = { git = "https://github.com/ruffle-rs/ruffle", rev = "563854a8911eda672b1836fb374063162879035d" }
 thiserror = "2.0.16"
 image = { version = "0.25.6", default-features = false }

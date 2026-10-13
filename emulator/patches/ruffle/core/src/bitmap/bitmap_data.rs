@@ -225,6 +225,10 @@ bitflags! {
 #[collect(no_drop)]
 pub struct BitmapData<'gc>(BitmapRawDataWrapper<'gc>);
 
+/// RuffleVita: 8 MB and up. These are logged, and read back from the GPU
+/// straight into their pixel buffer (see `BitmapRawDataWrapper::sync`).
+const LARGE_BITMAP_PIXELS: u32 = 2_000_000;
+
 impl<'gc> BitmapData<'gc> {
     pub fn new(
         mc: &Mutation<'gc>,
@@ -235,6 +239,9 @@ impl<'gc> BitmapData<'gc> {
     ) -> Self {
         let data = BitmapRawData::new(width, height, transparency, fill_color);
         let data = BitmapRawDataWrapper::new(Gc::new(mc, data.into()));
+        if width * height >= LARGE_BITMAP_PIXELS {
+            tracing::info!(target: "rufflevita::bitmap", "New {width}x{height} BitmapData");
+        }
 
         Self(data)
     }
@@ -376,6 +383,7 @@ impl<'gc> BitmapData<'gc> {
     pub fn ptr_eq(&self, other: BitmapData<'gc>) -> bool {
         self.0.ptr_eq(other.0)
     }
+
 }
 
 #[derive(Collect)]
@@ -561,14 +569,49 @@ mod wrapper {
                 .borrow_mut();
             match std::mem::replace(&mut write.dirty_state, DirtyState::Clean) {
                 DirtyState::GpuModified(sync_handle, bounds) => {
-                    renderer
-                        .resolve_sync_handle(
-                            sync_handle,
-                            Box::new(|buffer, buffer_width| {
-                                copy_pixels_to_bitmapdata(&mut write, buffer, buffer_width, bounds)
-                            }),
-                        )
-                        .expect("Failed to sync BitmapData");
+                    let large = write.width * write.height >= super::LARGE_BITMAP_PIXELS;
+                    if large {
+                        tracing::info!(target: "rufflevita::bitmap", "Reading a {}x{} BitmapData back from the GPU", write.width, write.height);
+                    }
+                    let whole = bounds == PixelRegion::for_whole_size(write.width, write.height);
+                    if large && whole {
+                        // RuffleVita: let the renderer read straight into the
+                        // pixel buffer rather than into a second one.
+                        let transparency = write.transparency;
+                        let pixels = write.cpu_pixels_mut();
+                        let (dest, len) = (pixels.as_mut_ptr().cast::<u8>(), pixels.len() * 4);
+                        let raw: *mut BitmapRawData<'gc> = &mut *write;
+                        // SAFETY: `dest` is the pixel buffer, which nothing
+                        // else touches unless the renderer passes a buffer of
+                        // its own (then it didn't take `dest`).
+                        let (result, filled) = unsafe {
+                            ruffle_common::rv_readback::offer(dest, len, || {
+                                renderer.resolve_sync_handle(
+                                    sync_handle,
+                                    Box::new(|buffer, buffer_width| {
+                                        if !buffer.is_empty() {
+                                            copy_pixels_to_bitmapdata(&mut *raw, buffer, buffer_width, bounds)
+                                        }
+                                    }),
+                                )
+                            })
+                        };
+                        result.expect("Failed to sync BitmapData");
+                        if filled && !transparency {
+                            for p in write.cpu_pixels_mut() {
+                                *p = Color::rgba(p.red(), p.green(), p.blue(), 255);
+                            }
+                        }
+                    } else {
+                        renderer
+                            .resolve_sync_handle(
+                                sync_handle,
+                                Box::new(|buffer, buffer_width| {
+                                    copy_pixels_to_bitmapdata(&mut write, buffer, buffer_width, bounds)
+                                }),
+                            )
+                            .expect("Failed to sync BitmapData");
+                    }
                     write.dirty_state = DirtyState::Clean;
                     #[cfg(feature = "egui")]
                     write.egui_texture.borrow_mut().take();
@@ -750,6 +793,7 @@ mod wrapper {
         pub fn ptr_eq(&self, other: BitmapRawDataWrapper<'gc>) -> bool {
             Gc::ptr_eq(self.0, other.0)
         }
+
     }
 }
 
@@ -935,11 +979,19 @@ impl<'gc> BitmapRawData<'gc> {
         if let Some(pixels) = self.current_pixels() {
             return pixels;
         }
-        self.pixels.get_or_init(|| self.filled_pixels())
+        self.pixels.get_or_init(|| {
+            if self.width * self.height >= LARGE_BITMAP_PIXELS {
+                tracing::info!(target: "rufflevita::bitmap", "CPU pixels for a {}x{} BitmapData", self.width, self.height);
+            }
+            self.filled_pixels()
+        })
     }
 
     fn cpu_pixels_mut(&mut self) -> &mut Vec<Color> {
         if self.pixels.get().is_none() {
+            if self.width * self.height >= LARGE_BITMAP_PIXELS {
+                tracing::info!(target: "rufflevita::bitmap", "CPU pixels for a {}x{} BitmapData", self.width, self.height);
+            }
             let pixels = match self.shared.take() {
                 Some(shared) => shared.to_vec(),
                 None => self.filled_pixels(),
