@@ -21,7 +21,8 @@ use url::{ParseError, Url};
 /// `file:///` URL for a local path, e.g. `ux0:data/FlashGames/a.swf` ->
 /// `file:///ux0:data/FlashGames/a.swf`.
 pub fn path_to_url(path: &Path) -> String {
-    let s = path.to_string_lossy().replace('\\', "/");
+    // `set_path` keeps `%XX` as it is, so a `%` in a file name needs escaping.
+    let s = path.to_string_lossy().replace('\\', "/").replace('%', "%25");
     let s = s.trim_start_matches('/');
     let mut url = Url::parse("file:///").unwrap();
     url.set_path(s);
@@ -284,15 +285,109 @@ impl NavigatorBackend for LocalNavigator {
 
     fn connect_socket(
         &mut self,
-        _host: String,
-        _port: u16,
-        _timeout: Duration,
+        host: String,
+        port: u16,
+        timeout: Duration,
         handle: SocketHandle,
-        _receiver: Receiver<Vec<u8>>,
+        receiver: Receiver<Vec<u8>>,
         sender: Sender<SocketAction>,
     ) {
-        let _ = sender.try_send(SocketAction::Connect(handle, ConnectionState::Failed));
+        let spawned = std::thread::Builder::new()
+            .name("rufflevita-socket".into())
+            .stack_size(128 * 1024)
+            .spawn({
+                let sender = sender.clone();
+                move || run_socket(host, port, timeout, handle, receiver, sender)
+            });
+        if let Err(e) = spawned {
+            tracing::warn!("Couldn't start a socket thread: {e}");
+            let _ = sender.try_send(SocketAction::Connect(handle, ConnectionState::Failed));
+        }
     }
+}
+
+/// An XMLSocket or Socket connection, on its own threads: connects, then
+/// passes what arrives to the player and writes what the game sends until
+/// either side closes. The player closes a socket by dropping its end of
+/// `receiver`.
+fn run_socket(
+    host: String,
+    port: u16,
+    timeout: Duration,
+    handle: SocketHandle,
+    receiver: Receiver<Vec<u8>>,
+    sender: Sender<SocketAction>,
+) {
+    use std::io::{ErrorKind, Read, Write};
+    use std::net::{Shutdown, TcpStream, ToSocketAddrs};
+
+    let started = std::time::Instant::now();
+    let addrs = match (host.as_str(), port).to_socket_addrs() {
+        Ok(a) => a.collect::<Vec<_>>(),
+        Err(e) => {
+            tracing::warn!("Socket: couldn't look up {host}: {e}");
+            let _ = sender.send_blocking(SocketAction::Connect(handle, ConnectionState::Failed));
+            return;
+        }
+    };
+    let mut result = Err(std::io::Error::new(ErrorKind::NotFound, "no address"));
+    for addr in addrs {
+        let left = timeout.saturating_sub(started.elapsed()).max(Duration::from_millis(100));
+        result = TcpStream::connect_timeout(&addr, left);
+        if result.is_ok() {
+            break;
+        }
+    }
+    let stream = match result {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::warn!("Socket: couldn't connect to {host}:{port}: {e}");
+            let state = if e.kind() == ErrorKind::TimedOut { ConnectionState::TimedOut } else { ConnectionState::Failed };
+            let _ = sender.send_blocking(SocketAction::Connect(handle, state));
+            return;
+        }
+    };
+    tracing::info!("Socket: connected to {host}:{port}");
+    let _ = stream.set_nodelay(true);
+    if sender.send_blocking(SocketAction::Connect(handle, ConnectionState::Connected)).is_err() {
+        return;
+    }
+
+    // Writes on this thread; the reader gets its own.
+    let reader = stream.try_clone().ok().and_then(|mut read| {
+        let sender = sender.clone();
+        std::thread::Builder::new()
+            .name("rufflevita-socket-read".into())
+            .stack_size(128 * 1024)
+            .spawn(move || {
+                let mut buf = vec![0u8; 16 * 1024];
+                loop {
+                    match read.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if sender.send_blocking(SocketAction::Data(handle, buf[..n].to_vec())).is_err() {
+                                return;
+                            }
+                        }
+                    }
+                }
+                let _ = sender.send_blocking(SocketAction::Close(handle));
+            })
+            .ok()
+    });
+    let mut write = stream;
+    if reader.is_some() {
+        while let Ok(data) = receiver.recv_blocking() {
+            if write.write_all(&data).is_err() {
+                break;
+            }
+        }
+    } else {
+        tracing::warn!("Socket: couldn't start the reader");
+        let _ = sender.send_blocking(SocketAction::Close(handle));
+    }
+    // The game closed it (or writing failed): wake the reader up.
+    let _ = write.shutdown(Shutdown::Both);
 }
 
 #[cfg(test)]
@@ -323,5 +418,7 @@ mod tests {
         let decoded = percent_decode(joined.path());
         assert_eq!(decoded, "/ux0:data/FlashGames/levels/l2.swf");
         assert_eq!(percent_decode("/a%20b%2"), "/a b%2");
+        let url = path_to_url(Path::new("/games/100%41 fun.swf"));
+        assert_eq!(url_to_path(&Url::parse(&url).unwrap()).unwrap(), Path::new("/games/100%41 fun.swf"));
     }
 }
