@@ -158,9 +158,11 @@ pub fn apply_autorun() -> Vec<String> {
     keys
 }
 
-/// The `.swf` a launcher asked for. HexFlow, RetroFlow and Custom Bubbles
-/// start the app with `psgm:play?titleid=RUFFLEVIT&param=<path>`; a desktop
-/// build takes the path as its first argument.
+/// The `.swf` a launcher asked for, as given. HexFlow, RetroFlow and Custom
+/// Bubbles start the app with `psgm:play?titleid=RUFFLEVIT&param=<path>`; a
+/// desktop build takes the path as its first argument. Launchers pass the
+/// path as it is, but some percent-encode it, so callers try both (see
+/// [`path_candidates`]).
 pub fn launch_param() -> Option<String> {
     #[cfg(target_os = "vita")]
     let param = {
@@ -177,16 +179,35 @@ pub fn launch_param() -> Option<String> {
     };
     #[cfg(not(target_os = "vita"))]
     let param = std::env::args().nth(1)?;
-    Some(percent_decode(&param)).filter(|p| !p.is_empty())
+    Some(param).filter(|p| !p.is_empty())
 }
 
 /// The game a home screen bubble opens: RuffleVita running from a bubble
-/// (see `bubble.rs`) finds its percent-encoded path in `app0:game.txt`.
+/// (see `bubble.rs`) finds its path in `app0:game.txt`, percent-encoded when
+/// RuffleVita made the bubble, but people edit it by hand too.
 pub fn bubble_game() -> Option<String> {
     #[cfg(target_os = "vita")]
     {
         let text = std::fs::read_to_string("app0:game.txt").ok()?;
-        Some(percent_decode(text.trim())).filter(|p| !p.is_empty())
+        Some(text.trim().to_owned()).filter(|p| !p.is_empty())
+    }
+    #[cfg(not(target_os = "vita"))]
+    {
+        None
+    }
+}
+
+/// The running app's title ID: RUFFLEVIT, or a bubble's own.
+pub fn title_id() -> Option<String> {
+    #[cfg(target_os = "vita")]
+    {
+        let mut buf = [0u8; 256];
+        // SAFETY: the buffer is as long as we say; 12 is the title ID.
+        if unsafe { vitasdk_sys::sceAppMgrAppParamGetString(0, 12, buf.as_mut_ptr().cast(), buf.len() as _) } < 0 {
+            return None;
+        }
+        let id = std::ffi::CStr::from_bytes_until_nul(&buf).ok()?.to_str().ok()?;
+        Some(id.to_owned()).filter(|s| !s.is_empty())
     }
     #[cfg(not(target_os = "vita"))]
     {
@@ -213,6 +234,17 @@ pub fn exec_installer() -> std::io::Error {
     {
         std::io::Error::other("the installer only runs on a Vita")
     }
+}
+
+/// The paths a launch parameter may mean: as written first, so a file
+/// whose name has a `%` in it is found, then percent-decoded.
+pub fn path_candidates(param: &str) -> Vec<String> {
+    let mut out = vec![param.to_owned()];
+    let decoded = percent_decode(param);
+    if decoded != param {
+        out.push(decoded);
+    }
+    out
 }
 
 /// Undoes the `%XX` escapes home screen bubbles use (see `bubble.rs`);

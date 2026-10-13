@@ -284,6 +284,60 @@ fn profile_path(game_key: &str) -> PathBuf {
     platform::profiles_dir().join(format!("{}.ron", file_key(game_key)))
 }
 
+/// What a game would have got from the web page that embedded it, read from
+/// a text file next to it (`Game.ini` beside `Game.swf`):
+///
+/// ```text
+/// # The address the game thinks it was loaded from.
+/// url = http://example.com/game.swf?server=1
+/// # FlashVars; the line may repeat.
+/// flashvars = name=value&other=value
+/// ```
+///
+/// The url's query counts as FlashVars too, as it does in a browser. Files
+/// the game loads still come from its folder.
+#[derive(Default, Debug, PartialEq)]
+pub struct LaunchOptions {
+    pub url: Option<String>,
+    pub flashvars: Vec<(String, String)>,
+}
+
+impl LaunchOptions {
+    pub fn path_for(swf: &std::path::Path) -> PathBuf {
+        swf.with_extension("ini")
+    }
+
+    pub fn load(swf: &std::path::Path) -> Self {
+        let path = Self::path_for(swf);
+        let Ok(text) = std::fs::read_to_string(&path) else { return Self::default() };
+        let opts = Self::parse(&text);
+        tracing::info!("Launch options from {}: {opts:?}", path.display());
+        opts
+    }
+
+    fn parse(text: &str) -> Self {
+        let mut opts = Self::default();
+        for line in text.lines().map(str::trim) {
+            if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+                continue;
+            }
+            let Some((key, value)) = line.split_once('=') else { continue };
+            let value = value.trim();
+            match key.trim().to_ascii_lowercase().as_str() {
+                "url" if !value.is_empty() => {
+                    if let Ok(u) = url::Url::parse(value) {
+                        opts.flashvars.extend(u.query_pairs().into_owned());
+                    }
+                    opts.url = Some(value.to_owned());
+                }
+                "flashvars" => opts.flashvars.extend(url::form_urlencoded::parse(value.as_bytes()).into_owned()),
+                other => tracing::warn!("Launch options: unknown setting {other:?}"),
+            }
+        }
+        opts
+    }
+}
+
 pub fn read_ron<T: for<'de> Deserialize<'de>>(path: &std::path::Path) -> Option<T> {
     let text = std::fs::read_to_string(path).ok()?;
     match ron::from_str(&text) {
@@ -331,5 +385,19 @@ impl Settings {
 
     pub fn save_profile(&self, game_key: &str, profile: &Profile) {
         write_ron(&profile_path(game_key), profile);
+    }
+}
+
+#[cfg(test)]
+mod launch_options_tests {
+    use super::LaunchOptions;
+
+    #[test]
+    fn url_query_and_flashvars() {
+        let o = LaunchOptions::parse("# comment\nurl = http://h.dev/g.swf?server=a%20b\n\nflashvars = x=1&y=two+words\nFlashVars=z=\n");
+        assert_eq!(o.url.as_deref(), Some("http://h.dev/g.swf?server=a%20b"));
+        let pairs: Vec<(&str, &str)> = o.flashvars.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+        assert_eq!(pairs, [("server", "a b"), ("x", "1"), ("y", "two words"), ("z", "")]);
+        assert_eq!(LaunchOptions::parse(""), LaunchOptions::default());
     }
 }

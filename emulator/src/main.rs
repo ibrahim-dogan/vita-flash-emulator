@@ -360,23 +360,11 @@ fn run() -> anyhow::Result<()> {
         // This is a home screen bubble: play its game, and quitting it quits.
         tracing::info!("bubble for {path}");
         app.standalone = true;
-        match app.lib.index_of_path(&path) {
-            Some(i) => app.start_game(i),
-            None => {
-                let msg = format!("Not in {}: {path}", platform::games_dir_display());
-                app.toast = Some(Toast::lasting(msg, 8000));
-            }
-        }
+        app.start_launched(&path);
     } else if let Some(path) = platform::launch_param() {
         // Started from a launcher (HexFlow, RetroFlow, Custom Bubbles).
         tracing::info!("launch param: {path}");
-        match app.lib.index_of_path(&path) {
-            Some(i) => app.start_game(i),
-            None => {
-                let msg = format!("Not in {}: {path}", platform::games_dir_display());
-                app.toast = Some(Toast::lasting(msg, 8000));
-            }
-        }
+        app.start_launched(&path);
     }
     app.run(&mut event_pump);
     drop(gl_context);
@@ -764,6 +752,27 @@ impl App {
         }
     }
 
+    /// Starts the game a bubble or launcher named: one in the library, or
+    /// any other .swf on the Vita.
+    fn start_launched(&mut self, param: &str) {
+        let candidates = platform::path_candidates(param);
+        // That exact file, then a file outside the games folder, then the
+        // library game whose path it ends with.
+        let found = candidates
+            .iter()
+            .find_map(|p| self.lib.index_of_exact_path(p))
+            .or_else(|| candidates.iter().find_map(|p| self.lib.add_external(p)))
+            .or_else(|| candidates.iter().find_map(|p| self.lib.index_of_path(p)));
+        match found {
+            Some(i) => self.start_game(i),
+            None => {
+                let shown = candidates.last().map(String::as_str).unwrap_or(param);
+                tracing::warn!("No game at {shown}");
+                self.toast = Some(Toast::lasting(format!("Couldn't find {shown}"), 8000));
+            }
+        }
+    }
+
     fn start_game(&mut self, index: usize) {
         let Some(game) = self.lib.games.get(index) else { return };
         let (key, name, path) = (game.key.clone(), game.title().to_owned(), game.path.clone());
@@ -788,7 +797,7 @@ impl App {
 
     fn movie_loaded(&mut self, result: Result<ruffle_core::tag_utils::SwfMovie, String>) {
         let Mode::Loading(ls) = &mut self.mode else { return };
-        let movie = match result {
+        let mut movie = match result {
             Ok(m) => m,
             Err(e) => {
                 tracing::error!("Couldn't load {}: {e}", ls.key);
@@ -798,13 +807,14 @@ impl App {
         };
         let key = ls.key.clone();
         let name = ls.name.clone();
-        let url = self
-            .lib
-            .games
-            .iter()
-            .find(|g| g.key == key)
-            .map(|g| backends::navigator::path_to_url(&g.path))
-            .unwrap_or_default();
+        let path = self.lib.games.iter().find(|g| g.key == key).map(|g| g.path.clone());
+        let url = path.as_deref().map(backends::navigator::path_to_url).unwrap_or_default();
+        // The address and FlashVars a web page would have given it.
+        let options = path.as_deref().map(config::LaunchOptions::load).unwrap_or_default();
+        if let Some(u) = options.url {
+            movie.set_url(u);
+        }
+        movie.append_parameters(options.flashvars);
         let profile = self.settings.load_profile(&key);
         let started = guarded(|| Session::new(self.gl.clone(), &self.audio, &self.window, movie, &url, key.clone(), name, profile))
             .unwrap_or_else(|| Err(crash_message()));

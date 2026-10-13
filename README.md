@@ -54,6 +54,16 @@ ux0:data/FlashGames/
 - Some games are split into several files, such as a loader plus the main SWF, level data or XML. Keep all of them in the same folder, as they came.
 - Portal "loader" SWFs often try to download the real game from a website that no longer exists. Games can't go online, so RuffleVita looks for a file with the same name in the game's folder instead. If that file is missing, RuffleVita tells you which one.
 - Added games while RuffleVita is open (over FTP, say)? They show up in the library by themselves within a few seconds.
+- A game that expects to be on a web page (it reads FlashVars, or settings from its own address) can get them from a text file with the same name next to it, `Game.ini` beside `Game.swf`:
+
+  ```ini
+  # The address the game thinks it was loaded from. Its query counts as FlashVars.
+  url = http://example.com/game.swf?server=example.com&port=1234
+  # FlashVars, as a web page would pass them. The line may repeat.
+  flashvars = lang=en&name=Player+One
+  ```
+
+  Files the game loads still come from its folder.
 
 RuffleVita keeps its own data in **`ux0:data/rufflevita/`**: settings, per-game profiles, covers, game saves, the Explore catalog and `log.txt`.
 
@@ -103,7 +113,7 @@ The *General* tab of Options has what applies everywhere: V-Sync, **Dark mode** 
 - **Saves.** Each game keeps its saves in its own folder, `ux0:data/rufflevita/saves/<Game> [id]/`. They are written when you pause or quit, and every 30 seconds while you play.
 - **Works offline.** Many games call web services that are long gone (Kongregate, MindJolt, ad and score servers). RuffleVita answers the common portal APIs itself and keeps a game running when a missing service would otherwise stop it.
 - **Home screen bubbles.** In a game's **Options → Home screen**, *Add to the home screen* gives it its own bubble, with its cover as the round icon and LiveArea background, that opens it straight away. With **Enable Unsafe Homebrew** on (Settings → HENkaku Settings) RuffleVita installs it itself in a few seconds; otherwise it saves a VPK in `ux0:data/rufflevita/bubbles/` and shows how to install it with VitaShell. A bubble carries its own copy of RuffleVita (under 10 MB) so Start goes straight into the game; saves and settings are shared. Make bubbles again after updating RuffleVita to bring them up to date.
-- **Direct launch.** HexFlow, RetroFlow and Custom Bubbles can start a game with `psgm:play?titleid=RUFFLEVIT&param=ux0:data/FlashGames/<game>.swf`.
+- **Direct launch.** HexFlow, RetroFlow and Custom Bubbles can start a game with `psgm:play?titleid=RUFFLEVIT&param=ux0:data/FlashGames/<game>.swf`. The path can be written as is or percent-encoded, and it can point anywhere on the Vita, not just the games folder. A bubble's `game.txt` works the same way, so it can name a copy of the game inside the bubble, such as `app0:game.swf`.
 - **Dark mode.** A dark theme for the library, Explore and settings.
 - **Tuned for the Vita.** Frame pacing that follows the game's own frame rate (no busy looping), CPU at 444 MHz and GPU at 222 MHz, and a GLES2 renderer optimised for vitaGL.
 
@@ -114,6 +124,7 @@ RuffleVita plays whatever [Ruffle](https://ruffle.rs/#compatibility) can play. M
 - **Blend modes:** Erase and Alpha, and the ones that need the background in a shader (overlay, difference, etc.), fall back to normal drawing.
 - **Filters:** blur, glow and drop shadow aren't applied.
 - **Hardware features:** Stage3D and embedded video.
+- **Going online:** games can't download from the web. `XMLSocket` and `Socket` connections do work, so a game that talks to a server you run (over Wi-Fi) can connect to it.
 
 **A game runs slowly.** The Vita's CPU is many times slower than a PC's, and Ruffle runs ActionScript without a JIT, so heavy ActionScript 3 games can drop to low frame rates. The Box2D physics engine and the Alternativa3D engine are compiled ahead of time, which makes Happy Wheels about twice as fast and speeds up 3D games such as 3D Taxi Racing. For physics games, **Physics speed: Fast** in the game's settings trades a little accuracy for more speed. Turn on the FPS counter in the game's settings to see where the time goes: `tick` is the game's own code, `render` and `present` are drawing.
 

@@ -73,6 +73,9 @@ pub struct Library {
     pub games: Vec<Game>,
     db: BTreeMap<String, DbEntry>,
     dirty: bool,
+    /// Games outside the games folder that a bubble or launcher opened
+    /// (e.g. `app0:game.swf`), with their keys (see `external_key`).
+    external: Vec<(String, PathBuf)>,
 }
 
 fn db_path() -> PathBuf {
@@ -142,13 +145,32 @@ fn list_names(root: &Path, dir: &Path, depth: u32, out: &mut Vec<String>) {
     }
 }
 
+/// The key (for settings, saves and covers) of a game outside the games
+/// folder: its full path, except that `app0:` is the running app's own
+/// folder, so every bubble with its own `app0:game.swf` gets its own.
+fn external_key(path: &Path) -> String {
+    let full = path.to_string_lossy().replace('\\', "/");
+    match full.get(..5).filter(|p| p.eq_ignore_ascii_case("app0:")) {
+        Some(_) => {
+            let rest = full[5..].trim_start_matches('/');
+            format!("{}:{rest}", platform::title_id().unwrap_or_else(|| "app0".into()))
+        }
+        None => full,
+    }
+}
+
+fn norm_path(s: &str) -> String {
+    s.trim().replace('\\', "/").replacen(":/", ":", 1).to_lowercase()
+}
+
 impl Library {
     /// Whether games were added, removed or renamed since the last scan.
     pub fn files_changed(&self) -> bool {
         let root = platform::games_dir();
         let mut names = Vec::new();
         list_names(&root, &root, 0, &mut names);
-        let mut known: Vec<&str> = self.games.iter().map(|g| g.key.as_str()).collect();
+        let mut known: Vec<&str> =
+            self.games.iter().filter(|g| !self.is_external(&g.key)).map(|g| g.key.as_str()).collect();
         names.sort();
         known.sort();
         names.iter().map(String::as_str).ne(known.into_iter())
@@ -156,7 +178,7 @@ impl Library {
 
     pub fn load() -> Self {
         let db = config::read_ron(&db_path()).unwrap_or_default();
-        let mut lib = Library { games: Vec::new(), db, dirty: false };
+        let mut lib = Library { games: Vec::new(), db, dirty: false, external: Vec::new() };
         lib.rescan();
         lib
     }
@@ -168,6 +190,11 @@ impl Library {
         let root = platform::games_dir();
         let mut found = Vec::new();
         scan_dir(&root, &root, 0, &mut found);
+        for (key, path) in &self.external {
+            if let Ok(meta) = std::fs::metadata(path) {
+                found.push((key.clone(), path.clone(), meta));
+            }
+        }
 
         let mut games = Vec::with_capacity(found.len());
         for (key, path, meta) in found {
@@ -241,17 +268,39 @@ impl Library {
     /// The game a launcher named by path: `ux0:data/FlashGames/a/b.swf`,
     /// `ux0:/data/...`, or just a path inside the games folder.
     pub fn index_of_path(&self, path: &str) -> Option<usize> {
-        let norm = |s: &str| s.replace('\\', "/").replacen(":/", ":", 1).to_lowercase();
-        let wanted = norm(path.trim());
-        self.games
-            .iter()
-            .position(|g| norm(&g.path.to_string_lossy()) == wanted)
-            .or_else(|| {
-                self.games.iter().position(|g| {
-                    let key = g.key.to_lowercase();
-                    wanted == key || wanted.ends_with(&format!("/{key}"))
-                })
+        let wanted = norm_path(path);
+        self.index_of_exact_path(path).or_else(|| {
+            self.games.iter().position(|g| {
+                let key = g.key.to_lowercase();
+                wanted == key || wanted.ends_with(&format!("/{key}"))
             })
+        })
+    }
+
+    /// The game at exactly this path (`ux0:/data` and `ux0:data` are the same).
+    pub fn index_of_exact_path(&self, path: &str) -> Option<usize> {
+        let wanted = norm_path(path);
+        self.games.iter().position(|g| norm_path(&g.path.to_string_lossy()) == wanted)
+    }
+
+    fn is_external(&self, key: &str) -> bool {
+        self.external.iter().any(|(k, _)| k == key)
+    }
+
+    /// Adds a game that lives outside the games folder, such as a copy
+    /// inside a bubble (`app0:game.swf`), and returns its index.
+    pub fn add_external(&mut self, path: &str) -> Option<usize> {
+        let path = PathBuf::from(path.trim());
+        let swf = path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("swf"));
+        if !swf || !path.is_file() {
+            return None;
+        }
+        let key = external_key(&path);
+        if !self.is_external(&key) {
+            self.external.push((key.clone(), path));
+            self.rescan();
+        }
+        self.index_of(&key)
     }
 
     pub fn update(&mut self, key: &str, f: impl FnOnce(&mut DbEntry)) {
@@ -272,7 +321,15 @@ impl Library {
 
 #[cfg(test)]
 mod tests {
-    use super::is_generic_title;
+    use super::{external_key, is_generic_title};
+
+    #[test]
+    fn external_keys() {
+        use std::path::Path;
+        // No title ID on the desktop.
+        assert_eq!(external_key(Path::new("app0:/game.swf")), "app0:game.swf");
+        assert_eq!(external_key(Path::new("ux0:roms/flash/a.swf")), "ux0:roms/flash/a.swf");
+    }
 
     #[test]
     fn generic_titles() {
