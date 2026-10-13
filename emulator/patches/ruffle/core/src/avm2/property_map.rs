@@ -49,6 +49,13 @@ impl<V> Default for PropertyMap<'_, V> {
     }
 }
 
+// RuffleVita: lets vtables share an identical map (see `VTable::share_traits`).
+impl<'gc, V: PartialEq> PartialEq for PropertyMap<'gc, V> {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
 impl<'gc, V> PropertyMap<'gc, V> {
     pub fn new() -> Self {
         Self(Default::default())

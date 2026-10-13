@@ -35,6 +35,15 @@ which went from about 3 to about 12 FPS on the Vita.
   Games that draw huge bitmaps on the GPU (Happy Wheels creates about 180 MB
   of them) no longer keep a second copy in RAM.
 
+**Less memory for classes.**
+
+- `core/src/avm2/vtable.rs`, `property_map.rs`, `property.rs`, `class.rs`:
+  a vtable's name map (every inherited property, tens of KB for a
+  `MovieClip` subclass) is shared with the superclass' vtable, or with the
+  class definition's vtable, when it is the same map, instead of each class
+  and each class object holding its own copy. Flipline's games have over
+  2,000 symbol classes; Papa Louie 3 needs 58 MB less on the desktop.
+
 ## Updating
 
 Copy `core/` and `core/common/` from the new Ruffle commit, re-apply the

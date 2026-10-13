@@ -19,14 +19,16 @@ use std::collections::HashMap;
 #[collect(no_drop)]
 pub struct VTable<'gc>(Gc<'gc, VTableData<'gc>>);
 
-#[derive(Collect, Default)]
+#[derive(Collect)]
 #[collect(no_drop)]
 struct VTableData<'gc> {
     scope: Option<ScopeChain<'gc>>,
 
     protected_namespace: Option<Namespace<'gc>>,
 
-    resolved_traits: PropertyMap<'gc, Property>,
+    /// RuffleVita: shared with the superclass' vtable, or with the class
+    /// definition's vtable, when it's the same map (see `share_traits`).
+    resolved_traits: Gc<'gc, PropertyMap<'gc, Property>>,
 
     /// Use hashmaps for the metadata tables because metadata will rarely be present on traits
     slot_metadata_table: HashMap<u32, Box<[Metadata<'gc>]>>,
@@ -67,7 +69,8 @@ impl<'gc> ClassBoundMethod<'gc> {
 
 impl<'gc> VTable<'gc> {
     pub fn empty(mc: &Mutation<'gc>) -> Self {
-        VTable(Gc::new(mc, VTableData::default()))
+        let data = Self::init_vtable(None, None, None, None, &mut PropertyMap::new());
+        VTable(Gc::new(mc, data.finish(mc, PropertyMap::new(), &[])))
     }
 
     /// Builds a new vtable by calculating the flattened list of instance traits
@@ -79,13 +82,15 @@ impl<'gc> VTable<'gc> {
         superclass_vtable: Option<Self>,
         mc: &Mutation<'gc>,
     ) -> Self {
+        let mut traits = PropertyMap::new();
         let this = Self::init_vtable(
-            defining_class_def,
+            Some(defining_class_def),
             super_class_obj,
             scope,
             superclass_vtable,
+            &mut traits,
         );
-        VTable(Gc::new(mc, this))
+        VTable(Gc::new(mc, this.finish(mc, traits, &[superclass_vtable])))
     }
 
     /// Like `VTable::new`, but also copies properties from the defining class' interfaces.
@@ -96,18 +101,25 @@ impl<'gc> VTable<'gc> {
         superclass_vtable: Option<Self>,
         context: &UpdateContext<'gc>,
     ) -> Self {
-        let mut this = Self::init_vtable(
-            defining_class_def,
+        let mut traits = PropertyMap::new();
+        let this = Self::init_vtable(
+            Some(defining_class_def),
             super_class_obj,
             scope,
             superclass_vtable,
+            &mut traits,
         );
-        Self::copy_interface_properties(&mut this, defining_class_def, context);
-        VTable(Gc::new(context.gc(), this))
+        Self::copy_interface_properties(&mut traits, defining_class_def, context);
+        // A class object's instance vtable resolves the same names as its
+        // class definition's vtable, and a class that declares nothing new
+        // the same as its superclass.
+        let candidates = [superclass_vtable, defining_class_def.vtable_if_ready()];
+        let mc = context.gc();
+        VTable(Gc::new(mc, this.finish(mc, traits, &candidates)))
     }
 
     pub fn resolved_traits(self) -> &'gc PropertyMap<'gc, Property> {
-        &Gc::as_ref(self.0).resolved_traits
+        Gc::as_ref(Gc::as_ref(self.0).resolved_traits)
     }
 
     pub fn get_metadata_for_slot(self, slot_id: u32) -> Option<&'gc [Metadata<'gc>]> {
@@ -210,11 +222,12 @@ impl<'gc> VTable<'gc> {
     }
 
     fn init_vtable(
-        defining_class_def: Class<'gc>,
+        defining_class_def: Option<Class<'gc>>,
         super_class_obj: Option<ClassObject<'gc>>,
         scope: Option<ScopeChain<'gc>>,
         superclass_vtable: Option<Self>,
-    ) -> VTableData<'gc> {
+        resolved_traits: &mut PropertyMap<'gc, Property>,
+    ) -> PendingVTable<'gc> {
         // Let's talk about slot_ids and disp_ids.
         // Specification is one thing, but reality is another.
 
@@ -266,7 +279,6 @@ impl<'gc> VTable<'gc> {
         // so long-term it's still something we should verify.
         // (and it's far from the only verification check we lack anyway)
 
-        let mut resolved_traits = PropertyMap::new();
         let mut slot_metadata_table = HashMap::new();
         let mut disp_metadata_table = HashMap::new();
         let mut method_table = Vec::new();
@@ -274,14 +286,14 @@ impl<'gc> VTable<'gc> {
         let mut slot_classes = Vec::new();
 
         if let Some(superclass_vtable) = superclass_vtable {
-            resolved_traits = superclass_vtable.resolved_traits().clone();
+            *resolved_traits = superclass_vtable.resolved_traits().clone();
             slot_metadata_table = superclass_vtable.0.slot_metadata_table.clone();
             disp_metadata_table = superclass_vtable.0.disp_metadata_table.clone();
             slot_classes.extend_from_slice(&superclass_vtable.0.slot_classes);
             method_table.extend_from_slice(&superclass_vtable.0.method_table);
             default_slots.extend_from_slice(&superclass_vtable.0.default_slots);
 
-            if let Some(protected_namespace) = defining_class_def.protected_namespace() {
+            if let Some(protected_namespace) = defining_class_def.and_then(|c| c.protected_namespace()) {
                 if let Some(super_protected_namespace) = superclass_vtable.0.protected_namespace {
                     // Copy all protected traits from superclass
                     // but with this class's protected namespace
@@ -295,7 +307,11 @@ impl<'gc> VTable<'gc> {
             }
         }
 
-        for trait_data in defining_class_def.traits() {
+        let traits: &[Trait<'gc>] = match &defining_class_def {
+            Some(c) => c.traits(),
+            None => &[],
+        };
+        for trait_data in traits {
             match trait_data.kind() {
                 TraitKind::Method { method, .. } => {
                     let entry = ClassBoundMethod {
@@ -466,10 +482,9 @@ impl<'gc> VTable<'gc> {
             }
         }
 
-        VTableData {
+        PendingVTable {
             scope,
-            protected_namespace: defining_class_def.protected_namespace(),
-            resolved_traits,
+            protected_namespace: defining_class_def.and_then(|c| c.protected_namespace()),
             slot_metadata_table,
             disp_metadata_table,
             method_table: method_table.into_boxed_slice(),
@@ -479,7 +494,7 @@ impl<'gc> VTable<'gc> {
     }
 
     fn copy_interface_properties(
-        this: &mut VTableData<'gc>,
+        resolved_traits: &mut PropertyMap<'gc, Property>,
         class: Class<'gc>,
         context: &UpdateContext<'gc>,
     ) {
@@ -493,8 +508,8 @@ impl<'gc> VTable<'gc> {
                 let interface_name = interface_trait.name();
                 if !interface_name.namespace().is_public() {
                     let public_name = QName::new(internal_ns, interface_name.local_name());
-                    if let Some(prop) = this.resolved_traits.get(public_name).copied() {
-                        this.resolved_traits.insert(interface_name, prop);
+                    if let Some(prop) = resolved_traits.get(public_name).copied() {
+                        resolved_traits.insert(interface_name, prop);
                     }
                 }
             }
@@ -547,6 +562,46 @@ impl<'gc> VTable<'gc> {
             .iter()
             .filter(|(_, ns, _)| ns.is_public())
             .map(|(name, _, prop)| (name, *prop))
+    }
+}
+
+/// A vtable whose name map is still being put together.
+struct PendingVTable<'gc> {
+    scope: Option<ScopeChain<'gc>>,
+    protected_namespace: Option<Namespace<'gc>>,
+    slot_metadata_table: HashMap<u32, Box<[Metadata<'gc>]>>,
+    disp_metadata_table: HashMap<u32, Box<[Metadata<'gc>]>>,
+    slot_classes: Box<[Lock<PropertyClass<'gc>>]>,
+    method_table: Box<[ClassBoundMethod<'gc>]>,
+    default_slots: Box<[Option<Value<'gc>>]>,
+}
+
+impl<'gc> PendingVTable<'gc> {
+    /// RuffleVita: finishes the vtable, reusing a candidate's name map when
+    /// it's identical. Every class and class object used to get its own
+    /// copy of all inherited names: tens of KB each, which added up to over
+    /// 100 MB in games with thousands of symbol classes (Flipline's).
+    fn finish(
+        self,
+        mc: &Mutation<'gc>,
+        traits: PropertyMap<'gc, Property>,
+        candidates: &[Option<VTable<'gc>>],
+    ) -> VTableData<'gc> {
+        let shared = candidates
+            .iter()
+            .flatten()
+            .map(|v| Gc::as_ref(v.0).resolved_traits)
+            .find(|map| **map == traits);
+        VTableData {
+            scope: self.scope,
+            protected_namespace: self.protected_namespace,
+            resolved_traits: shared.unwrap_or_else(|| Gc::new(mc, traits)),
+            slot_metadata_table: self.slot_metadata_table,
+            disp_metadata_table: self.disp_metadata_table,
+            slot_classes: self.slot_classes,
+            method_table: self.method_table,
+            default_slots: self.default_slots,
+        }
     }
 }
 
