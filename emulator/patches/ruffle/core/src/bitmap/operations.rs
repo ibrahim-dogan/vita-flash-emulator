@@ -1076,6 +1076,23 @@ pub fn copy_pixels<'gc>(
     );
 }
 
+/// RuffleVita: `(c / (a / 255.0)).round() as u8` for every alpha `a` (high
+/// byte) and channel `c` (low byte), as `copy_pixels_with_alpha_source`
+/// used to work it out per pixel.
+fn unmultiply_table() -> &'static [u8; 65536] {
+    static TABLE: std::sync::OnceLock<Box<[u8; 65536]>> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut table = Box::new([0u8; 65536]);
+        for alpha in 0..256 {
+            let a = alpha as f64 / 255.0;
+            for c in 0..256 {
+                table[alpha << 8 | c] = (c as f64 / a).round() as u8;
+            }
+        }
+        table
+    })
+}
+
 #[expect(clippy::too_many_arguments)]
 pub fn copy_pixels_with_alpha_source<'gc>(
     context: &mut UpdateContext<'gc>,
@@ -1128,6 +1145,74 @@ pub fn copy_pixels_with_alpha_source<'gc>(
 
     let target = target.sync(context.renderer);
     let mut write = target.borrow_mut(context.gc());
+
+    // RuffleVita: the usual case, three different bitmaps, row by row with
+    // the bounds worked out once (same sums as the general loop below).
+    if let (Some(source), Some(alpha)) = (&source_bitmap, &alpha_bitmap) {
+        // Where `start + i` stays inside `0..len`, for every i in `range`.
+        let fit = |range: (i64, i64), start: i64, len: u32| (range.0.max(-start), range.1.min(len as i64 - start));
+        let mut xs = (0i64, src_width as i64);
+        let mut ys = (0i64, src_height as i64);
+        xs = fit(xs, dest_min_x as i64, write.width());
+        ys = fit(ys, dest_min_y as i64, write.height());
+        xs = fit(xs, src_min_x as i64, source.width());
+        ys = fit(ys, src_min_y as i64, source.height());
+        if alpha_transparency {
+            xs = fit(xs, alpha_point.0 as i64, alpha.width());
+            ys = fit(ys, alpha_point.1 as i64, alpha.height());
+        }
+        let (source_width, alpha_width, dest_width) =
+            (source.width() as i64, alpha.width() as i64, write.width() as i64);
+        let source_pixels = source.pixels_or_fill();
+        let alpha_pixels = alpha.pixels_or_fill();
+        let dest_pixels = write.raw_pixels_mut();
+        for y in ys.0..ys.1 {
+            for x in xs.0..xs.1 {
+                let source_color = match source_pixels {
+                    Ok(p) => p[((src_min_y as i64 + y) * source_width + src_min_x as i64 + x) as usize],
+                    Err(fill) => fill,
+                };
+                let final_alpha = if alpha_transparency {
+                    let a = match alpha_pixels {
+                        Ok(p) => p[((alpha_point.1 as i64 + y) * alpha_width + alpha_point.0 as i64 + x) as usize],
+                        Err(fill) => fill,
+                    }
+                    .alpha();
+                    if source_transparency {
+                        ((a as u16 * source_color.alpha() as u16) >> 8) as u8
+                    } else {
+                        a
+                    }
+                } else if source_transparency {
+                    source_color.alpha()
+                } else {
+                    255
+                };
+                let unmultiply = &unmultiply_table()[(source_color.alpha() as usize) << 8..][..256];
+                let intermediate_color = Color::rgba(
+                    unmultiply[source_color.red() as usize],
+                    unmultiply[source_color.green() as usize],
+                    unmultiply[source_color.blue() as usize],
+                    source_color.alpha(),
+                )
+                .with_alpha(final_alpha)
+                .to_premultiplied_alpha(true);
+                let dest = &mut dest_pixels[((dest_min_y as i64 + y) * dest_width + dest_min_x as i64 + x) as usize];
+                *dest = if merge_alpha || !transparency {
+                    dest.blend_over(&intermediate_color)
+                } else {
+                    intermediate_color
+                };
+            }
+        }
+        let mut dirty_region = PixelRegion::encompassing_pixels_i32(
+            ((dest_min_x), (dest_min_y)),
+            ((dest_min_x + src_width), (dest_min_y + src_height)),
+        );
+        dirty_region.clamp(write.width(), write.height());
+        write.set_cpu_dirty(context.gc(), dirty_region);
+        return;
+    }
 
     for src_y in src_min_y..(src_min_y + src_height) {
         for src_x in src_min_x..(src_min_x + src_width) {
@@ -1183,13 +1268,12 @@ pub fn copy_pixels_with_alpha_source<'gc>(
                 255
             };
 
-            // there could be a faster or more accurate way to do this,
-            // (without converting to floats and back, twice),
-            // but for now this should suffice
-            let a = source_color.alpha() as f64 / 255.0;
-            let r = (source_color.red() as f64 / a).round() as u8;
-            let g = (source_color.green() as f64 / a).round() as u8;
-            let b = (source_color.blue() as f64 / a).round() as u8;
+            // RuffleVita: the same sums as before, looked up (three float
+            // divisions and roundings per pixel are slow on the Vita).
+            let unmultiply = &unmultiply_table()[(source_color.alpha() as usize) << 8..][..256];
+            let r = unmultiply[source_color.red() as usize];
+            let g = unmultiply[source_color.green() as usize];
+            let b = unmultiply[source_color.blue() as usize];
             let intermediate_color = Color::rgba(r, g, b, source_color.alpha())
                 .with_alpha(final_alpha)
                 .to_premultiplied_alpha(true);
@@ -1284,6 +1368,50 @@ pub fn apply_filter<'gc>(
     }
 }
 
+/// RuffleVita: sets each pixel of `dest_region` to `pixel(dest, source)`,
+/// or to the source pixel with no `pixel`, row by row (then a `memcpy`).
+/// Was a bounds-checked lookup of both bitmaps' buffers per pixel, the bulk
+/// of a blitting game's frame.
+fn copy_rows<'gc, F: Fn(Color, Color) -> Color>(
+    source: &BitmapRawData<'gc>,
+    dest: &mut BitmapRawData<'gc>,
+    source_region: PixelRegion,
+    dest_region: PixelRegion,
+    pixel: Option<F>,
+) {
+    let (width, height) = (dest_region.width() as usize, dest_region.height() as usize);
+    let source_width = source.width() as usize;
+    let dest_width = dest.width() as usize;
+    let source_pixels = source.pixels_or_fill();
+    let dest_pixels = dest.raw_pixels_mut();
+    for y in 0..height {
+        let d = (dest_region.y_min as usize + y) * dest_width + dest_region.x_min as usize;
+        let dest_row = &mut dest_pixels[d..d + width];
+        match source_pixels {
+            Ok(source_pixels) => {
+                let s = (source_region.y_min as usize + y) * source_width + source_region.x_min as usize;
+                let source_row = &source_pixels[s..s + width];
+                match &pixel {
+                    None => dest_row.copy_from_slice(source_row),
+                    Some(pixel) => {
+                        for (d, &s) in dest_row.iter_mut().zip(source_row) {
+                            *d = pixel(*d, s);
+                        }
+                    }
+                }
+            }
+            Err(fill) => match &pixel {
+                None => dest_row.fill(fill),
+                Some(pixel) => {
+                    for d in dest_row.iter_mut() {
+                        *d = pixel(*d, fill);
+                    }
+                }
+            },
+        }
+    }
+}
+
 fn copy_on_cpu<'gc>(
     context: &Mutation<'gc>,
     renderer: &mut dyn RenderBackend,
@@ -1341,39 +1469,21 @@ fn copy_on_cpu<'gc>(
                     .raw_pixels_mut()
                     .copy_from_slice(source_read.raw_pixels());
             } else {
-                for y in 0..dest_region.height() {
-                    for x in 0..dest_region.width() {
-                        let color = source_read
-                            .get_pixel32_raw(source_region.x_min + x, source_region.y_min + y);
-                        dest_write.set_pixel32_raw(
-                            dest_region.x_min + x,
-                            dest_region.y_min + y,
-                            color,
-                        );
-                    }
-                }
+                // RuffleVita: whole rows at a time, not a pixel lookup each.
+                copy_rows(&source_read, &mut dest_write, source_region, dest_region, None::<fn(Color, Color) -> Color>);
             }
         } else {
             // Copying (not blending) a transparent texture to an opaque texture,
             // or blending anything to anything
 
             let opaque = !dest_write.transparency();
-
-            for y in 0..dest_region.height() {
-                for x in 0..dest_region.width() {
-                    let mut color = source_read
-                        .get_pixel32_raw(source_region.x_min + x, source_region.y_min + y);
-                    if blend {
-                        color = dest_write
-                            .get_pixel32_raw(dest_region.x_min + x, dest_region.y_min + y)
-                            .blend_over(&color);
-                    }
-                    if opaque {
-                        color = color.with_alpha(255);
-                    }
-                    dest_write.set_pixel32_raw(dest_region.x_min + x, dest_region.y_min + y, color);
+            copy_rows(&source_read, &mut dest_write, source_region, dest_region, Some(|d: Color, s: Color| {
+                let mut color = if blend { d.blend_over(&s) } else { s };
+                if opaque {
+                    color = color.with_alpha(255);
                 }
-            }
+                color
+            }));
         }
 
         dest_write.set_cpu_dirty(context, dest_region);

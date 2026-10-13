@@ -1058,6 +1058,12 @@ impl<'gc> BitmapRawData<'gc> {
         self.cpu_pixels()
     }
 
+    /// RuffleVita: the pixels to read, or the one colour they all are,
+    /// without allocating a buffer for that.
+    pub fn pixels_or_fill(&self) -> Result<&[Color], Color> {
+        self.current_pixels().ok_or(self.fill)
+    }
+
     // Updates the data stored with our `BitmapHandle` if this `BitmapRawData`
     // is dirty
     pub fn update_dirty_texture(&mut self, renderer: &mut dyn RenderBackend) {

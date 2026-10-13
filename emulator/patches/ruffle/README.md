@@ -39,6 +39,14 @@ which went from about 3 to about 12 FPS on the Vita.
   buffer, instead of in a second buffer that is then copied (27 MB less at
   once for Papa Louie 3's level).
 
+**Faster `copyPixels`.**
+
+- `core/src/bitmap/operations.rs`: `copy_on_cpu` copies whole rows (a
+  `memcpy` without blending) instead of looking both bitmaps' buffers up per
+  pixel, and `copy_pixels_with_alpha_source` works out its bounds once and
+  takes un-premultiplication from a table of the same float sums. Papa
+  Louie 3's level frame: 136 → 46 M instructions, pixels unchanged.
+
 **Less memory for classes.**
 
 - `core/src/avm2/vtable.rs`, `property_map.rs`, `property.rs`, `class.rs`:
