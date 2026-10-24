@@ -266,6 +266,11 @@ pub struct GlowRenderBackend {
     /// `scratch_texture` (`SCRATCH_SIZE` square) attached once it's needed.
     offscreen_framebuffer: glow::Framebuffer,
     scratch_texture: Option<glow::Texture>,
+    /// Stencil for `offscreen_framebuffer` and the dedicated framebuffers,
+    /// which masks need (`BitmapData.draw` with a `clipRect` is one). Without
+    /// it a desktop GL stencil test always passes, but vitaGL's always fails:
+    /// clipped draws came out empty on the Vita (issue #18).
+    offscreen_stencil: Option<glow::Renderbuffer>,
 
     color_program: ShaderProgram,
     bitmap_program: ShaderProgram,
@@ -418,6 +423,19 @@ impl GlowRenderBackend {
             }
 
             let offscreen_framebuffer = gl.create_framebuffer().map_err(Error::GlCreate)?;
+            // vitaGL only notes that a framebuffer wants a stencil and sizes
+            // it to that framebuffer; desktop GL needs one as big as the scratch.
+            let offscreen_stencil = gl.create_renderbuffer().ok();
+            if offscreen_stencil.is_some() {
+                gl.bind_renderbuffer(glow::RENDERBUFFER, offscreen_stencil);
+                gl.renderbuffer_storage(
+                    glow::RENDERBUFFER,
+                    glow::STENCIL_INDEX8,
+                    SCRATCH_SIZE as i32,
+                    SCRATCH_SIZE as i32,
+                );
+                gl.bind_renderbuffer(glow::RENDERBUFFER, None);
+            }
             let batch = ColorBatch::new(&gl, &batch_program)?;
             let bitmap_batch = BitmapBatch::new(&gl, &bitmap_batch_program)?;
             let gradient_batch = GradientBatch::new(&gl, &gradient_batch_program)?;
@@ -430,6 +448,7 @@ impl GlowRenderBackend {
                 max_texture_size,
                 offscreen_framebuffer,
                 scratch_texture: None,
+                offscreen_stencil,
                 color_program,
                 gradient_program,
                 bitmap_program,
@@ -1096,6 +1115,7 @@ impl GlowRenderBackend {
                 Some(entry.texture),
                 0,
             );
+            self.attach_offscreen_stencil();
             let complete =
                 self.gl.check_framebuffer_status(glow::FRAMEBUFFER) == glow::FRAMEBUFFER_COMPLETE;
             self.gl.bind_framebuffer(glow::FRAMEBUFFER, None);
@@ -1109,6 +1129,26 @@ impl GlowRenderBackend {
         }
     }
 
+    /// Attaches `offscreen_stencil` to the bound framebuffer, unless that
+    /// leaves it incomplete (then masks just don't clip, as before).
+    fn attach_offscreen_stencil(&self) {
+        let Some(stencil) = self.offscreen_stencil else { return };
+        unsafe {
+            let attach = |renderbuffer| {
+                self.gl.framebuffer_renderbuffer(
+                    glow::FRAMEBUFFER,
+                    glow::STENCIL_ATTACHMENT,
+                    glow::RENDERBUFFER,
+                    renderbuffer,
+                )
+            };
+            attach(Some(stencil));
+            if self.gl.check_framebuffer_status(glow::FRAMEBUFFER) != glow::FRAMEBUFFER_COMPLETE {
+                attach(None);
+            }
+        }
+    }
+
     /// Reads `bounds` of a texture into `pixels`, rows `width * 4` bytes
     /// apart, which is the layout `copy_pixels_to_bitmapdata` expects.
     fn read_back(&mut self, entry: &RegistryData, bounds: PixelRegion, pixels: &mut [u8]) {
@@ -1119,7 +1159,7 @@ impl GlowRenderBackend {
                 self.gl.bind_framebuffer(glow::FRAMEBUFFER, Some(framebuffer));
                 self.gl.read_pixels(
                     bounds.x_min as i32,
-                    bounds.y_min as i32,
+                    read_row(bounds.y_min, height, entry.height),
                     width as i32,
                     height as i32,
                     glow::RGBA,
@@ -1135,7 +1175,7 @@ impl GlowRenderBackend {
                     tile_pixels.resize((w * h * 4) as usize, 0);
                     self.gl.read_pixels(
                         0,
-                        0,
+                        read_row(0, h, SCRATCH_SIZE),
                         w as i32,
                         h as i32,
                         glow::RGBA,
@@ -1194,6 +1234,7 @@ impl GlowRenderBackend {
                 Some(texture),
                 0,
             );
+            self.attach_offscreen_stencil();
             if self.gl.check_framebuffer_status(glow::FRAMEBUFFER) != glow::FRAMEBUFFER_COMPLETE {
                 log::error!("Scratch framebuffer incomplete; skipping BitmapData.draw");
                 self.gl.delete_texture(texture);
@@ -1324,7 +1365,7 @@ impl GlowRenderBackend {
                 x as i32,
                 y as i32,
                 0,
-                0,
+                read_row(0, h, SCRATCH_SIZE),
                 w as i32,
                 h as i32,
             );
@@ -1344,6 +1385,14 @@ impl GlowRenderBackend {
             [-1.0 - 2.0 * x as f32 / w, -1.0 - 2.0 * y as f32 / h, 0.0, 1.0],
         ];
         self.reset_gl_state();
+        // Masks leave the stencil as they found it, but start from zero.
+        if self.offscreen_stencil.is_some() {
+            unsafe {
+                self.gl.stencil_mask(0xff);
+                self.gl.clear_stencil(0);
+                self.gl.clear(glow::STENCIL_BUFFER_BIT);
+            }
+        }
         self.set_stencil_state();
         commands.execute(self);
         self.flush_batch();
@@ -1593,6 +1642,19 @@ impl GlowRenderBackend {
             DRAW_CALLS.fetch_add(1, Ordering::Relaxed);
             self.gl.draw_elements(MODE, count, glow::UNSIGNED_INT, 0);
         }
+    }
+}
+
+/// The `y` to pass to `glReadPixels` (or `glCopyTexSubImage2D`, which vitaGL
+/// builds on it) for rows `y..y + h` of a framebuffer `fb_height` rows tall.
+/// vitaGL keeps framebuffer row `y` at memory row `y`, as rendering expects,
+/// but its `glReadPixels` starts at memory row `fb_height - (y + h)`, so a
+/// read that doesn't span the whole height got the wrong rows (issue #18).
+fn read_row(y: u32, h: u32, fb_height: u32) -> i32 {
+    if cfg!(target_os = "vita") {
+        (fb_height - (y + h)) as i32
+    } else {
+        y as i32
     }
 }
 
