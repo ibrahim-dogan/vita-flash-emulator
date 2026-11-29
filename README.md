@@ -69,13 +69,14 @@ RuffleVita keeps its own data in **`ux0:data/rufflevita/`**: settings, per-game 
 
 ### Finding games in Explore
 
-Press **R** in the library to open **Explore**: about 6,000 Flash games from the [Silvergames](https://www.silvergames.com) archive at `files.silvergames.com/flash/`. It needs Wi-Fi.
+Press **R** in the library to open **Explore**: about 6,500 Flash games from the [Internet Archive](https://archive.org/details/softwarelibrary_flash_games)'s Flash games collection. It needs Wi-Fi.
 
 - The catalog downloads the first time you open Explore and is saved on the memory card; it refreshes once a week, or from Options → General → *Refresh the Explore catalog*.
-- Press **△** to search with the Vita's keyboard and **○** to clear the search. **□** sorts by name, newest or smallest.
-- Rest on a game for a moment and RuffleVita reads its first 16 KB to show its ActionScript version, stage size and frame rate before you download it. Only about one in six games still has cover art on Silvergames; the rest get a cover made from their name.
+- Press **△** to search with the Vita's keyboard and **○** to clear the search. **□** sorts by most downloaded, name or newest.
+- Rest on a game for a moment and RuffleVita reads its first 16 KB to show its ActionScript version, stage size, frame rate and size before you download it, along with the archive's picture of it. Until then a game has a cover made from its name.
 - **✕** downloads the game into `ux0:data/FlashGames/`, where it shows up in the library. **✕** again cancels the download, and on a game you already have it starts playing.
 - Games over 20 MB are marked as large: some won't fit in the Vita's memory.
+- A few entries in the archive hold several Flash files. RuffleVita downloads one of them: the one named like the entry, or else the largest.
 
 ### Coming from FlashVita 1.0.0
 
@@ -106,7 +107,7 @@ The *General* tab of Options has what applies everywhere: V-Sync, **Dark mode** 
 
 ## Features
 
-- **Explore.** Browse, search and download about 6,000 games from the Silvergames Flash archive, with each game's details read before you download it.
+- **Explore.** Browse, search and download about 6,500 games from the Internet Archive's Flash games collection, with each game's details read before you download it.
 - **Library with covers.** Covers are pulled from artwork inside each SWF, replaced by a screenshot once you've played for a bit, or set manually from the pause menu. The library also shows SWF details (ActionScript version, stage size, frame rate, file size) and play history.
 - **Fast startup.** Games are read and unpacked on a background thread while an animated loading screen shows progress. SWF analysis is cached between runs.
 - **Pause menu.** Resume, change settings with a live preview, set a cover, restart, or quit to the library.
@@ -197,6 +198,6 @@ RuffleVita is built with AI help. Much of its code, documentation and release no
 - [vita-rust](https://github.com/vita-rust): Rust toolchain for the Vita
 - [VitaShell](https://github.com/TheOfficialFloW/VitaShell) by TheFloW: how to install an app with the system's promoter, and the package header template home screen bubbles use
 - [Lilita One](https://fonts.google.com/specimen/Lilita+One) by Juan Montoreano and [Nunito](https://github.com/googlefonts/nunito) by Vernon Adams, Cyreal and Jacques Le Bailly: UI fonts, with [Inter](https://rsms.me/inter/) for symbols (all SIL Open Font License)
-- [Silvergames](https://www.silvergames.com): hosts the Flash archive Explore browses
+- [Internet Archive](https://archive.org): hosts the Flash games collection Explore browses
 
-Flash games shown in the media and offered in Explore belong to their respective authors; Explore downloads them from Silvergames' public archive, one at a time, the way a browser would. PlayStation and PS Vita are trademarks of Sony Interactive Entertainment. RuffleVita is an independent project and is not affiliated with Sony, the Ruffle project or Silvergames.
+Flash games shown in the media and offered in Explore belong to their respective authors; Explore downloads them from the Internet Archive's public collection, one at a time, the way a browser would. PlayStation and PS Vita are trademarks of Sony Interactive Entertainment. RuffleVita is an independent project and is not affiliated with Sony, the Ruffle project or the Internet Archive.

@@ -264,8 +264,8 @@ mod tests {
 
     #[test]
     fn parses_urls() {
-        let u = parse_url("http://files.silvergames.com/flash/a.swf").unwrap();
-        assert_eq!((u.host, u.port, u.path), ("files.silvergames.com", 80, "/flash/a.swf"));
+        let u = parse_url("http://ia601801.us.archive.org/20/items/a/a.swf").unwrap();
+        assert_eq!((u.host, u.port, u.path), ("ia601801.us.archive.org", 80, "/20/items/a/a.swf"));
         let u = parse_url("http://localhost:8080").unwrap();
         assert_eq!((u.host, u.port, u.path), ("localhost", 8080, "/"));
         assert!(parse_url("https://example.com/").is_err());

@@ -1,5 +1,5 @@
-//! Explore: browse, search and download games from the Silvergames Flash
-//! archive. Same layout as the library: a list on the left, the selected
+//! Explore: browse, search and download games from the Internet Archive's
+//! Flash games collection. Same layout as the library: a list on the left, the selected
 //! game on the right.
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -79,7 +79,7 @@ impl ExploreScreen {
             state: CatalogState::Idle,
             query: String::new(),
             searching: false,
-            sort: Sort::Name,
+            sort: Sort::default(),
             view: Vec::new(),
             selected: 0,
             scroll: 0.0,
@@ -201,7 +201,7 @@ impl ExploreScreen {
             }
             Done::Catalog(Ok(entries)) => {
                 let keep = self.selected_entry().map(|e| e.slug.clone());
-                let c = Catalog { entries, fetched: crate::platform::now_unix() };
+                let c = Catalog::new(entries);
                 c.save();
                 self.catalog = Some(c);
                 self.state = CatalogState::Idle;
@@ -218,8 +218,8 @@ impl ExploreScreen {
             }
             Done::Probe { slug, probe, cover } => {
                 self.pending.remove(&slug);
+                self.probes_dirty |= !probe.passing;
                 self.probes.insert(slug.clone(), probe);
-                self.probes_dirty = true;
                 self.insert_cover(gfx, &slug, cover);
             }
             Done::Cover { slug, cover } => {
@@ -576,9 +576,17 @@ impl ExploreScreen {
         let title = g.ellipsize(FontId::Bold, 16.5, &e.title, max_w);
         let ink = if selected { theme::ON_ACCENT } else { theme::INK };
         g.text_mid(FontId::Bold, 16.5, tx, r.y + r.h * 0.36, ink, &title);
-        let mut sub = vec![ui::human_size(self.probes.get(&e.slug).and_then(|p| p.total).unwrap_or(e.size)), e.year().to_owned()];
-        if let Some(Some(Ok(info))) = self.probes.get(&e.slug).map(|p| &p.info) {
-            sub.insert(0, if info.as3 { "AS3".into() } else { "AS1/2".into() });
+        // The size is only known once the game has been looked at.
+        let probe = self.probes.get(&e.slug);
+        let mut sub: Vec<String> = Vec::new();
+        if let Some(Ok(info)) = probe.and_then(|p| p.info.as_ref()) {
+            sub.push(if info.as3 { "AS3".into() } else { "AS1/2".into() });
+        }
+        if let Some(total) = probe.and_then(|p| p.total) {
+            sub.push(ui::human_size(total));
+        }
+        if !e.year().is_empty() {
+            sub.push(e.year().to_owned());
         }
         let sub_color = if selected { theme::ON_ACCENT.alpha(0.7) } else { theme::MUTED };
         g.text_mid(FontId::Regular, 13.0, tx, r.y + r.h * 0.7, sub_color, &sub.join("  \u{00b7}  "));
@@ -641,17 +649,23 @@ impl ExploreScreen {
             Some(Err(_)) => x += ui::chip(g, x, y, "No details", theme::PAPER) + 7.0,
             None => x += ui::chip(g, x, y, "Checking\u{2026}", theme::PAPER) + 7.0,
         }
-        let size = probe.and_then(|p| p.total).unwrap_or(e.size);
-        ui::chip(g, x, y, &ui::human_size(size), theme::PAPER);
+        let size = probe.and_then(|p| p.total);
+        if let Some(size) = size {
+            ui::chip(g, x, y, &ui::human_size(size), theme::PAPER);
+        }
         y += 46.0;
 
         // Action area.
         let area = Rect::new(DETAIL.x, y, DETAIL.w, 40.0);
         let downloading = self.download.as_ref().filter(|d| d.slug == e.slug);
         let hint = if let Some(d) = downloading {
-            let total = d.total.unwrap_or(size).max(1);
-            let right = format!("{} / {}", ui::human_size(d.done), ui::human_size(total));
-            ui::progress_bar(g, area, d.done as f32 / total as f32, "Downloading\u{2026}", &right);
+            let (p, right) = match d.total.or(size) {
+                Some(total) => {
+                    (d.done as f32 / total.max(1) as f32, format!("{} / {}", ui::human_size(d.done), ui::human_size(total)))
+                }
+                None => (0.0, ui::human_size(d.done)),
+            };
+            ui::progress_bar(g, area, p, "Downloading\u{2026}", &right);
             "Cancel"
         } else if self.owns(e) {
             status_line(g, area, Icon::Check, theme::MINT, "In your library");
@@ -663,13 +677,26 @@ impl ExploreScreen {
             status_line(g, area, Icon::Warning, theme::TOMATO, err);
             "Try again"
         } else {
-            let big = size > 20 * 1024 * 1024;
-            let text = if big { "Large game: it may not fit in the Vita's memory" } else { "Downloads to your library" };
-            status_line(g, area, Icon::Download, if big { theme::SUN } else { theme::PAPER }, text);
+            let big = size.is_some_and(|s| s > 20 * 1024 * 1024);
+            let several = probe.map_or(0, |p| p.files);
+            let text = if big {
+                "Large game: it may not fit in the Vita's memory".to_owned()
+            } else if several > 1 {
+                format!("Has {several} Flash files: only one is downloaded")
+            } else {
+                "Downloads to your library".to_owned()
+            };
+            status_line(g, area, Icon::Download, if big { theme::SUN } else { theme::PAPER }, &text);
             "Download"
         };
         y += 56.0;
-        let added = format!("Added {}", pretty_date(&e.date));
+        let mut added = if e.date.is_empty() { String::new() } else { format!("Added {}", pretty_date(&e.date)) };
+        if e.downloads > 0 {
+            if !added.is_empty() {
+                added.push_str("  \u{00b7}  ");
+            }
+            added.push_str(&format!("{} download{}", group(e.downloads as usize), if e.downloads == 1 { "" } else { "s" }));
+        }
         g.icon(Icon::Clock, DETAIL.x - 2.0, y - 8.0, 16.0, theme::ON_BLUE_DIM);
         g.text_mid(FontId::Bold, 14.0, DETAIL.x + 20.0, y, theme::ON_BLUE_DIM, &added);
         hint
