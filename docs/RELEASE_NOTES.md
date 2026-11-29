@@ -1,31 +1,29 @@
 **RuffleVita** — play Flash games (`.swf`) on your PS Vita. Built on [Ruffle](https://ruffle.rs). Made by İbrahim Doğan.
 
-### What's new in 1.3.0
+### What's new in 1.4.0
 
-**Home screen bubbles.**
+**Explore is back.**
 
-- **Give any game its own bubble.** In a game's **Options → Home screen**, pick *Add to the home screen*. The bubble uses the game's cover as its round icon and LiveArea background, and **Start** goes straight into the game.
-- **Installed for you.** With **Enable Unsafe Homebrew** on (Settings → HENkaku Settings), RuffleVita installs the bubble itself in a few seconds and comes right back. With it off, RuffleVita saves a VPK in `ux0:data/rufflevita/bubbles/` and shows how to install it with VitaShell.
-- Bubbles follow dark mode, share your saves and settings with RuffleVita, and take under 10 MB each. Add them again after updating RuffleVita to bring them up to date.
-- **Direct launch from other launchers.** HexFlow, RetroFlow and Custom Bubbles can open a game with `psgm:play?titleid=RUFFLEVIT&param=ux0:data/FlashGames/<game>.swf`.
+- **A new source.** Silvergames closed its Flash archive, so Explore stopped loading. Explore now browses the [Internet Archive](https://archive.org/details/softwarelibrary_flash_games)'s Flash games collection: about 6,500 games, each with the archive's picture of it.
+- **Sort by most downloaded, name or newest.** A game's size shows once you rest on it.
+- The old catalog on your memory card is replaced the first time Explore opens. Games you already downloaded stay in your library.
 
 **More games work.**
 
-- **Space and letter keys in older games.** Games that wait for a key with `on (keyPress ...)` now react to the buttons bound to it, for example **Press SPACE** in Electric Man 2 and Murder. A letter the game listens for in the other case works too, like **C** for the car in Stick RPG.
-- **Text boxes no longer break the picture.** Drawing a text box's border or cursor turned the rest of the frame into a wireframe, for example on Stick RPG's name, bank and stock screens.
-- **PixelBender effects no longer stop a game.** It runs on without that effect.
-- **Games packed with Apparat's Matryoshka** unpack in under a second instead of timing out.
+- **Pictures a game draws itself are no longer blank.** Rokko Chan's stages were black and Nitrome Must Die's levels showed only the enemies.
+- **Games can connect to a server.** `XMLSocket` and `Socket` open real TCP connections instead of failing right away. So far this has only run on the desktop build, so tell me how it goes on your Vita.
+- **FlashVars and the game's address.** Put a `Game.ini` next to `Game.swf` with `url = ...` and `flashvars = ...` for games that read them.
+- A `%` in a game's file name no longer keeps it from loading.
 
-**Smaller and steadier.**
+**Bubbles and launchers.**
 
-- **Less memory.** Games are unpacked while they're read instead of being held twice, sounds no longer copy the game's data, and the fallback font only loads when a game needs it. Electric Man 2 needs 35 MB instead of 44, A Koopa's Revenge 2 58 MB instead of 73.
-- **Running out of memory ends the game, not RuffleVita.** You're back in the library with a message instead of a crash.
-- **A smaller download.** RuffleVita itself is now under 10 MB instead of 27.
+- **Open any game file.** A bubble's `game.txt` and a launcher's `param=` can name any `.swf` on the Vita, including `app0:game.swf` inside the bubble itself. Games opened from `app0:` keep their saves per bubble.
+- Add your bubbles again after updating to bring them up to date.
 
-**Library.**
+**Less memory, less work.**
 
-- **New games show up by themselves.** Copy `.swf` files over FTP or USB while RuffleVita is open and they appear in the library within a few seconds; no refresh needed.
-- **Options has a General tab** for what applies everywhere: V-Sync, dark mode and refreshing the Explore catalog.
+- **Games with many classes need less memory.** Papa Louie 3: When Sundaes Attack needs about 58 MB less. It still doesn't fit the Vita.
+- `copyPixels` and `perlinNoise` do less work per frame.
 
 ### Install
 
@@ -35,4 +33,4 @@
 
 Requires a Vita with HENkaku / Ensō; Explore also needs Wi-Fi. Saves, settings and `log.txt` live in `ux0:data/rufflevita/`. Please attach `log.txt` to bug reports.
 
-Games offered in Explore belong to their authors and are downloaded from Silvergames' public archive. RuffleVita is not affiliated with Silvergames.
+Games offered in Explore belong to their authors and are downloaded from the Internet Archive's public collection. RuffleVita is not affiliated with the Internet Archive.
