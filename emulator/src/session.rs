@@ -99,6 +99,14 @@ pub struct Session {
 }
 
 impl Session {
+    /// The game's display tree as text (script `tree`).
+    #[cfg_attr(target_os = "vita", allow(dead_code))]
+    pub fn display_tree(&self) -> String {
+        self.player.lock().unwrap().rv_display_tree()
+    }
+}
+
+impl Session {
     pub fn new(
         gl: Arc<glow::Context>,
         audio: &sdl2::AudioSubsystem,

@@ -2265,6 +2265,72 @@ impl Player {
 
     /// Runs the closure `f` with an `UpdateContext`.
     /// This takes cares of populating the `UpdateContext` struct, avoiding borrow issues.
+    /// RuffleVita: the display tree as text, for debugging (script `tree`).
+    pub fn rv_display_tree(&mut self) -> String {
+        use crate::avm2::object::TObject as _;
+        use crate::display_object::{DisplayObject, TDisplayObject, TDisplayObjectContainer};
+        use std::fmt::Write;
+        fn walk<'gc>(o: DisplayObject<'gc>, depth: usize, out: &mut String) {
+            let b = o.world_bounds();
+            let kind = format!("{o:?}");
+            let end = kind.find(|c: char| !c.is_ascii_alphanumeric()).unwrap_or(kind.len());
+            let _ = write!(
+                out,
+                "{}{} #{} [{:.0},{:.0} {:.0}x{:.0}]",
+                "  ".repeat(depth),
+                &kind[..end],
+                o.id(),
+                b.x_min.to_pixels(),
+                b.y_min.to_pixels(),
+                b.width().to_pixels(),
+                b.height().to_pixels(),
+            );
+            if let Some(name) = o.name() {
+                let _ = write!(out, " {name}");
+            }
+            if let Some(object) = o.object2() {
+                let _ = write!(out, " {:?}", object.instance_class().name().local_name());
+            }
+            if !o.visible() {
+                out.push_str(" HIDDEN");
+            }
+            let c = o.base().color_transform();
+            if c != Default::default() {
+                let _ = write!(out, " color={:?}+{:?}", c.mult_rgba_normalized(), c.add_rgba_normalized());
+            }
+            if o.blend_mode() != ruffle_render::blend::ExtendedBlendMode::Normal {
+                let _ = write!(out, " blend={:?}", o.blend_mode());
+            }
+            if let Some(m) = o.masker() {
+                let _ = write!(out, " masked-by=#{}", m.id());
+            }
+            if let Some(m) = o.maskee() {
+                let _ = write!(out, " mask-of=#{}", m.id());
+            }
+            if o.is_bitmap_cached_preference() {
+                out.push_str(" cached");
+            }
+            for f in o.filters().iter() {
+                let f = format!("{f:?}");
+                let _ = write!(out, " filter={}", f.chars().take(400).collect::<String>());
+            }
+            if let Some(clip) = o.as_movie_clip() {
+                let _ = write!(out, " frame={}/{}", clip.current_frame(), clip.header_frames());
+            }
+            out.push('\n');
+            if let Some(container) = o.as_container() {
+                for child in container.iter_render_list() {
+                    walk(child, depth + 1, out);
+                }
+            }
+        }
+        self.mutate_with_update_context(|context| {
+            let mut out = String::new();
+            walk(context.stage.into(), 0, &mut out);
+            out
+        })
+    }
+
     pub fn mutate_with_update_context<F, R>(&mut self, f: F) -> R
     where
         F: for<'a, 'gc> FnOnce(&mut UpdateContext<'gc>) -> R,

@@ -538,6 +538,11 @@ impl App {
                             r.finish();
                         }
                     }
+                    script::Output::Tree(path) => {
+                        if let Some(session) = &self.session {
+                            let _ = std::fs::write(path, session.display_tree());
+                        }
+                    }
                     script::Output::Quit => self.input.quit = true,
                     script::Output::None => {}
                 }

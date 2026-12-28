@@ -22,6 +22,7 @@ enum Step {
     Enter,
     Shot(String),
     Record(Option<String>),
+    Tree(String),
     Quit,
 }
 
@@ -30,6 +31,8 @@ pub enum Output {
     Screenshot(String),
     /// Start recording frames into a directory, or stop (`None`).
     Record(Option<String>),
+    /// Write the game's display tree to a file.
+    Tree(String),
     Quit,
 }
 
@@ -64,6 +67,7 @@ impl Script {
                 ["enter"] => Some(Step::Enter),
                 ["shot", path] => Some(Step::Shot((*path).to_owned())),
                 ["rec", dir] => Some(Step::Record(Some((*dir).to_owned()))),
+                ["tree", path] => Some(Step::Tree((*path).to_owned())),
                 ["stoprec"] => Some(Step::Record(None)),
                 ["quit"] => Some(Step::Quit),
                 _ => None,
@@ -141,6 +145,7 @@ impl Script {
             }
             Some(Step::Shot(p)) => return Output::Screenshot(p),
             Some(Step::Record(d)) => return Output::Record(d),
+            Some(Step::Tree(path)) => return Output::Tree(path),
             Some(Step::Quit) => return Output::Quit,
             None => {}
         }
