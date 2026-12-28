@@ -125,11 +125,32 @@ pub struct BitmapCache {
     /// Whether we warned that this bitmap was too large to be cached
     warned_for_oversize: bool,
 
-    /// RuffleVita: rises when the object changes and falls when it doesn't.
+    /// RuffleVita: the filters changed since the picture was made.
+    rv_filters_changed: bool,
+
+    /// RuffleVita, with `rv_plan` only: the matrix the picture was made with,
+    /// and where its corner is from the object's origin. The `matrix_` and
+    /// `source_` fields are then those of the last frame.
+    rv_picture: Option<(Matrix, Point<Twips>)>,
+
+    /// RuffleVita: rises when the object's content changes, falls when not.
     rv_heat: u8,
 
-    /// RuffleVita: changes too often to filter it each time.
+    /// RuffleVita: the content changes too often to filter it each time.
     rv_hot: bool,
+
+    /// RuffleVita: frames since the picture was made.
+    rv_age: u8,
+}
+
+/// RuffleVita: how to draw a filtered object this frame.
+enum FilterPlan {
+    /// Without its filters.
+    Unfiltered,
+    /// Make a new picture.
+    Fresh,
+    /// Use the picture there is, transformed by this matrix.
+    Picture(Matrix),
 }
 
 impl BitmapCache {
@@ -151,33 +172,69 @@ impl BitmapCache {
             || self.bitmap.is_none()
     }
 
-    /// RuffleVita: whether to filter this object, called once per frame. One
-    /// that changes for several frames goes without until it rests again.
-    fn rv_worth_filtering(&mut self, matrix: &Matrix, width: u16, height: u16) -> bool {
+    /// RuffleVita: decides how to draw a filtered object, once per frame.
+    ///
+    /// Filtering is slow on the Vita, so a picture is used for as long as it
+    /// shows the right content. While the object turns or grows, its picture
+    /// is turned or stretched, and made anew when the object rests. An object
+    /// whose content changes for several frames goes unfiltered until it stops.
+    fn rv_plan(
+        &mut self,
+        matrix: &Matrix,
+        source: (u16, u16),
+        fits: bool,
+        mut take_turn: impl FnMut() -> bool,
+    ) -> FilterPlan {
         const HOT: u8 = 20;
-        let changed = self.matrix_a != matrix.a
+        let content_changed = self.matrix_a.is_nan();
+        let moved = self.matrix_a != matrix.a
             || self.matrix_b != matrix.b
             || self.matrix_c != matrix.c
-            || self.matrix_d != matrix.d
-            || self.source_width != width
-            || self.source_height != height;
-        self.rv_heat = if changed {
-            (self.rv_heat + 4).min(HOT)
+            || self.matrix_d != matrix.d;
+        let content_changed =
+            content_changed || !moved && (self.source_width, self.source_height) != source;
+        (self.matrix_a, self.matrix_b) = (matrix.a, matrix.b);
+        (self.matrix_c, self.matrix_d) = (matrix.c, matrix.d);
+        (self.source_width, self.source_height) = source;
+
+        if content_changed {
+            self.rv_picture = None;
+            self.rv_heat = (self.rv_heat + 4).min(HOT);
         } else {
-            self.rv_heat.saturating_sub(1)
-        };
+            self.rv_heat = self.rv_heat.saturating_sub(1);
+        }
         if self.rv_heat == HOT {
             self.rv_hot = true;
             self.bitmap = None;
         } else if self.rv_heat == 0 {
             self.rv_hot = false;
         }
-        if self.rv_hot {
-            (self.matrix_a, self.matrix_b) = (matrix.a, matrix.b);
-            (self.matrix_c, self.matrix_d) = (matrix.c, matrix.d);
-            (self.source_width, self.source_height) = (width, height);
+        self.rv_age = self.rv_age.saturating_add(1);
+
+        let linear = Matrix { tx: Twips::ZERO, ty: Twips::ZERO, ..*matrix };
+        let stretched = self.rv_picture.filter(|_| self.bitmap.is_some()).and_then(|(made, at)| {
+            let change = linear * made.inverse()?;
+            let at = change * at;
+            Some((Matrix { tx: at.x, ty: at.y, ..change }, made == linear))
+        });
+        let Some((stretch, exact)) = stretched else {
+            return if fits && !self.rv_hot && take_turn() {
+                FilterPlan::Fresh
+            } else {
+                FilterPlan::Unfiltered
+            };
+        };
+        let growth = (stretch.a.hypot(stretch.b)).max(stretch.c.hypot(stretch.d));
+        let refresh = if self.rv_filters_changed {
+            self.rv_age >= 4
+        } else {
+            !exact && (!moved || growth > 1.5)
+        };
+        if refresh && fits && take_turn() {
+            FilterPlan::Fresh
+        } else {
+            FilterPlan::Picture(stretch)
         }
-        !self.rv_hot
     }
 
     /// Clears any dirtiness and ensure there's an appropriately sized texture allocated
@@ -978,6 +1035,8 @@ struct DrawCacheInfo {
     bounds: Rectangle<Twips>,
     draw_offset: Point<i32>,
     filters: Vec<Filter>,
+    /// RuffleVita: draws an older picture of the object in its place.
+    stretch: Option<Matrix>,
 }
 
 // RuffleVita: passing over unchanged subtrees, ported from FlashNX (MIT,
@@ -1145,15 +1204,24 @@ pub fn render_base<'gc>(
                     y_max: filter_rect.y_max.to_pixels().ceil() as i32,
                 };
                 let draw_offset = Point::new(filter_rect.x_min, filter_rect.y_min);
-                let dirty = cache.is_dirty(&base_transform.matrix, width, height);
-                let filter = filter_limit.is_none_or(|(max_width, max_height)| {
-                    !filters.is_empty()
-                        && filter_rect.width() as u32 <= max_width
-                        && filter_rect.height() as u32 <= max_height
-                        && cache.rv_worth_filtering(&base_transform.matrix, width, height)
-                        && (!dirty || context.renderer.rv_take_filter_turn())
+                let matrix = base_transform.matrix;
+                let plan = filter_limit.map(|(max_width, max_height)| {
+                    if filters.is_empty() {
+                        return FilterPlan::Unfiltered;
+                    }
+                    let fits = filter_rect.width() as u32 <= max_width
+                        && filter_rect.height() as u32 <= max_height;
+                    cache.rv_plan(&matrix, (width, height), fits, || {
+                        context.renderer.rv_take_filter_turn()
+                    })
                 });
-                if !filter {
+                let dirty = match plan {
+                    Some(_) => matches!(plan, Some(FilterPlan::Fresh)),
+                    None => {
+                        cache.is_dirty(&matrix, width, height) || cache.rv_filters_changed
+                    }
+                };
+                if matches!(plan, Some(FilterPlan::Unfiltered)) {
                     cache_info = None;
                 } else if dirty {
                     cache.update(
@@ -1166,6 +1234,14 @@ pub fn render_base<'gc>(
                         draw_offset,
                         swf_version,
                     );
+                    cache.rv_filters_changed = false;
+                    cache.rv_age = 0;
+                    let at = Point::new(
+                        bounds.x_min - matrix.tx + Twips::from_pixels_i32(draw_offset.x),
+                        bounds.y_min - matrix.ty + Twips::from_pixels_i32(draw_offset.y),
+                    );
+                    let linear = Matrix { tx: Twips::ZERO, ty: Twips::ZERO, ..matrix };
+                    cache.rv_picture = Some((linear, at));
                     cache_info = cache.handle().map(|handle| DrawCacheInfo {
                         handle,
                         dirty: true,
@@ -1173,6 +1249,7 @@ pub fn render_base<'gc>(
                         bounds,
                         draw_offset,
                         filters,
+                        stretch: None,
                     });
                 } else {
                     cache_info = cache.handle().map(|handle| DrawCacheInfo {
@@ -1182,6 +1259,10 @@ pub fn render_base<'gc>(
                         bounds,
                         draw_offset,
                         filters,
+                        stretch: match plan {
+                            Some(FilterPlan::Picture(m)) => Some(m),
+                            _ => None,
+                        },
                     });
                 }
             } else {
@@ -1247,19 +1328,29 @@ pub fn render_base<'gc>(
             this,
             context,
             |context| {
+                let stretch = cache_info.stretch.unwrap_or(Matrix {
+                    tx: offset_x,
+                    ty: offset_y,
+                    ..Default::default()
+                });
+                let position = context.transform_stack.transform().matrix;
                 context.commands.render_bitmap(
                     cache_info.handle,
                     Transform {
                         matrix: Matrix {
-                            tx: context.transform_stack.transform().matrix.tx + offset_x,
-                            ty: context.transform_stack.transform().matrix.ty + offset_y,
-                            ..Default::default()
+                            tx: position.tx + stretch.tx,
+                            ty: position.ty + stretch.ty,
+                            ..stretch
                         },
                         color_transform: cache_info.base_transform.color_transform,
                         perspective_projection: cache_info.base_transform.perspective_projection,
                     },
                     true,
-                    PixelSnapping::Always, // cacheAsBitmap forces pixel snapping
+                    if cache_info.stretch.is_some() {
+                        PixelSnapping::Auto
+                    } else {
+                        PixelSnapping::Always // cacheAsBitmap forces pixel snapping
+                    },
                 )
             },
             &options,
@@ -1952,7 +2043,13 @@ pub trait TDisplayObject<'gc>:
 
     fn set_filters(self, filters: Box<[Filter]>) {
         if self.base().set_filters(filters) {
-            self.invalidate_cached_bitmap();
+            // RuffleVita: the picture of the object may still be of use.
+            if let Some(cache) = &mut *self.base().bitmap_cache_mut() {
+                cache.rv_filters_changed = true;
+            }
+            if let Some(parent) = self.parent() {
+                parent.invalidate_cached_bitmap();
+            }
         }
     }
 
