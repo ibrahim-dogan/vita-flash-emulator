@@ -4651,6 +4651,10 @@ impl<'gc> MovieClipShared<'gc> {
     }
 
     fn take_eager_tags(&self, frame: FrameNumber) -> Option<EagerTags> {
+        // Every playing clip asks this in every frame.
+        if self.cell.borrow().eager_tags.is_empty() {
+            return None;
+        }
         let mut write = self.cell.borrow_mut();
         let tags = write.eager_tags.remove(&frame);
         // Optimization: free memory when the last tag is removed.

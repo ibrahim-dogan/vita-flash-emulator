@@ -22,7 +22,8 @@ struct AddrQueue(Vec<usize>, FnvHashSet<usize>);
 
 impl AddrQueue {
     fn push(&mut self, addr: usize) {
-        if self.1.insert(addr) {
+        // Mostly the same tree again: each of its clips queues the top.
+        if self.0.last() != Some(&addr) && self.1.insert(addr) {
             self.0.push(addr);
         }
     }
