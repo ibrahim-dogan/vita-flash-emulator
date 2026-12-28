@@ -90,7 +90,15 @@ impl ShapeTessellator {
         self.gradients = IndexSet::new();
         self.lyon_mesh = VertexBuffers::new();
 
+        let mut translucent: Option<(&swf::LineStyle, (usize, usize), swf::Color)> = None;
         for path in shape.paths {
+            // RuffleVita: the end of a run of strokes in one translucent style?
+            if let Some((style, first, color)) = translucent
+                && !matches!(&path, DrawPath::Stroke { style: s, .. } if *s == style)
+            {
+                self.unite_triangles(first, color);
+                translucent = None;
+            }
             // RuffleVita (from FlashNX): the triangles of `drawTriangles` go to
             // the GPU as they are, not through Lyon.
             if let DrawPath::Triangles {
@@ -173,6 +181,14 @@ impl ShapeTessellator {
                 self.mask_index_count = Some(self.lyon_mesh.indices.len() as u32);
             }
             self.is_stroke = next_is_stroke;
+            if let DrawPath::Stroke { style, .. } = &path
+                && translucent.is_none()
+                && !needs_flush
+                && (1..255).contains(&color.a)
+            {
+                let first = (self.lyon_mesh.vertices.len(), self.lyon_mesh.indices.len());
+                translucent = Some((*style, first, color));
+            }
 
             let mut buffers_builder =
                 BuffersBuilder::new(&mut self.lyon_mesh, RuffleVertexCtor { color });
@@ -235,6 +251,10 @@ impl ShapeTessellator {
             }
         }
 
+        if let Some((_, first, color)) = translucent {
+            self.unite_triangles(first, color);
+        }
+
         // Flush the final pending draw.
         self.flush_draw(DrawType::Color);
 
@@ -243,6 +263,53 @@ impl ShapeTessellator {
             draws: std::mem::take(&mut self.mesh),
             gradients: std::mem::take(&mut self.gradients).into_iter().collect(),
         }
+    }
+
+    /// RuffleVita: replaces the triangles from `first` on by ones that cover the
+    /// same area once. Those of a stroke overlap where it turns or crosses
+    /// itself, which shows if it is translucent, and Flash paints it once.
+    fn unite_triangles(&mut self, first: (usize, usize), color: swf::Color) {
+        /// Larger strokes stay as they are, as this takes time.
+        const MAX_TRIANGLES: usize = 3000;
+        let (first_vertex, first_index) = first;
+        let count = (self.lyon_mesh.indices.len() - first_index) / 3;
+        if !(3..=MAX_TRIANGLES).contains(&count) {
+            return;
+        }
+        let corner = |i: u32| {
+            let v = &self.lyon_mesh.vertices[i as usize];
+            lyon::math::point(v.x, v.y)
+        };
+        let mut path = Path::builder();
+        for t in self.lyon_mesh.indices[first_index..].chunks_exact(3) {
+            let (a, mut b, mut c) = (corner(t[0]), corner(t[1]), corner(t[2]));
+            let area = (b - a).cross(c - a);
+            if area == 0.0 {
+                continue;
+            }
+            if area < 0.0 {
+                std::mem::swap(&mut b, &mut c);
+            }
+            path.begin(a);
+            path.line_to(b);
+            path.line_to(c);
+            path.end(true);
+        }
+        let mut united: VertexBuffers<Vertex, u32> = VertexBuffers::new();
+        let result = self.fill_tess.tessellate_path(
+            &path.build(),
+            &FillOptions::non_zero(),
+            &mut BuffersBuilder::new(&mut united, RuffleVertexCtor { color }),
+        );
+        if result.is_err() || united.indices.is_empty() {
+            return;
+        }
+        self.lyon_mesh.vertices.truncate(first_vertex);
+        self.lyon_mesh.indices.truncate(first_index);
+        self.lyon_mesh.vertices.extend(united.vertices);
+        self.lyon_mesh
+            .indices
+            .extend(united.indices.iter().map(|i| i + first_vertex as u32));
     }
 
     fn flush_draw(&mut self, draw: DrawType) {
