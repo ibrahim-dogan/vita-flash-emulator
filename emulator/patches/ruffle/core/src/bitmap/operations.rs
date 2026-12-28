@@ -1460,6 +1460,21 @@ fn copy_on_cpu<'gc>(
         let mut dest_write = dest.borrow_mut(context);
         let source_read = source.read_area(source_region, renderer);
 
+        // RuffleVita: the first copy after clearing a screen is often its
+        // whole background.
+        let plain = if blend {
+            dest_write.transparency() && dest_write.is_cleared()
+        } else {
+            (dest_write.transparency() || !source_read.transparency()) && !dest_write.has_own_pixels()
+        };
+        if plain && dest_region == PixelRegion::for_whole_size(dest_write.width(), dest_write.height()) {
+            if let Ok(pixels) = source_read.pixels_or_fill() {
+                dest_write.replace_pixels(pixels, source_read.width() as usize, source_region);
+                dest_write.set_cpu_dirty(context, dest_region);
+                return;
+            }
+        }
+
         if !blend && (dest_write.transparency() || !source_read.transparency()) {
             // Copying (not blending) anything to a transparent texture,
             // or copying an opaque texture to an opaque texture,

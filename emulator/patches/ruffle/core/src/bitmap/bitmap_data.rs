@@ -174,6 +174,22 @@ impl Color {
         u32::from_le_bytes([self.r, self.g, self.b, self.a])
     }
 
+    /// RuffleVita: `len` pixels of one colour, in the buffer of `reuse` if it
+    /// has one. (`vec![color; len]` writes them one by one.)
+    fn filled(mut reuse: Vec<Self>, color: Self, len: usize) -> Vec<Self> {
+        reuse.clear();
+        reuse.reserve_exact(len);
+        let room = &mut reuse.spare_capacity_mut()[..len];
+        // SAFETY: `Color` is four bytes, aligned to four, and so is `u32`;
+        // `fill` initializes all `len` of them.
+        unsafe {
+            std::slice::from_raw_parts_mut(room.as_mut_ptr().cast::<std::mem::MaybeUninit<u32>>(), len)
+                .fill(std::mem::MaybeUninit::new(color.to_raw()));
+            reuse.set_len(len);
+        }
+        reuse
+    }
+
     /// RuffleVita: the pixels as premultiplied RGBA, one `u32` each.
     pub fn slice_as_raw(slice: &[Self]) -> &[u32] {
         // SAFETY: `Color` is four bytes, aligned to four, of which any value is valid.
@@ -457,6 +473,15 @@ pub struct BitmapRawData<'gc> {
     #[collect(require_static)]
     readbacks: u8,
 
+    /// RuffleVita: the buffer of `pixels` from before the last `fill`, kept
+    /// for a bitmap that is cleared and painted again and again.
+    #[collect(require_static)]
+    spare: Vec<Color>,
+
+    /// How often `fill` threw pixels away (up to 255).
+    #[collect(require_static)]
+    cleared: u8,
+
     /// Holds an egui texture handle, used for rendering this Bitmap in the debug ui.
     /// This is automatically set to `None` when the texture is updated (either from
     /// marking the CPU side dirty, or from performing a GPU -> CPU sync).
@@ -548,6 +573,8 @@ mod wrapper {
                     display_objects: vec![],
                     dirty_state: DirtyState::Clean,
                     readbacks: 0,
+                    spare: Vec::new(),
+                    cleared: 0,
                     #[cfg(feature = "egui")]
                     egui_texture: Default::default(),
                 }
@@ -575,6 +602,8 @@ mod wrapper {
                 // We have no GPU texture, so there's no need to mark as dirty
                 dirty_state: DirtyState::Clean,
                 readbacks: 0,
+                spare: Vec::new(),
+                cleared: 0,
                 #[cfg(feature = "egui")]
                 egui_texture: Default::default(),
             }
@@ -856,6 +885,8 @@ impl<'gc> BitmapRawData<'gc> {
             display_objects: vec![],
             dirty_state: DirtyState::Clean,
             readbacks: 0,
+            spare: Vec::new(),
+            cleared: 0,
             #[cfg(feature = "egui")]
             egui_texture: Default::default(),
         }
@@ -879,6 +910,8 @@ impl<'gc> BitmapRawData<'gc> {
             disposed: false,
             dirty_state: DirtyState::Clean,
             readbacks: 0,
+            spare: Vec::new(),
+            cleared: 0,
             display_objects: vec![],
             #[cfg(feature = "egui")]
             egui_texture: Default::default(),
@@ -893,6 +926,7 @@ impl<'gc> BitmapRawData<'gc> {
         self.width = 0;
         self.height = 0;
         self.pixels = OnceCell::new(); // free the CPU pixel buffer
+        self.spare = Vec::new();
         self.shared = None;
         self.fill = Color::default();
         self.bitmap_handle = None;
@@ -993,7 +1027,32 @@ impl<'gc> BitmapRawData<'gc> {
     }
 
     fn filled_pixels(&self) -> Vec<Color> {
-        vec![self.fill; self.width as usize * self.height as usize]
+        Color::filled(Vec::new(), self.fill, self.width as usize * self.height as usize)
+    }
+
+    /// Whether every pixel is known to be fully transparent.
+    pub fn is_cleared(&self) -> bool {
+        self.current_pixels().is_none() && self.fill == Color::default()
+    }
+
+    pub fn has_own_pixels(&self) -> bool {
+        self.pixels.get().is_some()
+    }
+
+    /// RuffleVita: replaces all the pixels by the rows of `region` in
+    /// `source`, which is `source_width` wide. Cheaper than overwriting them
+    /// when there's no buffer yet, as that would be filled first.
+    pub fn replace_pixels(&mut self, source: &[Color], source_width: usize, region: PixelRegion) {
+        debug_assert_eq!((region.width(), region.height()), (self.width, self.height));
+        let mut pixels = std::mem::take(&mut self.spare);
+        pixels.clear();
+        pixels.reserve_exact(self.width as usize * self.height as usize);
+        for y in region.y_min as usize..region.y_max as usize {
+            let start = y * source_width;
+            pixels.extend_from_slice(&source[start + region.x_min as usize..start + region.x_max as usize]);
+        }
+        self.pixels = OnceCell::from(pixels);
+        self.shared = None;
     }
 
     /// The pixels if there are any (own or shared), `None` while every
@@ -1025,7 +1084,10 @@ impl<'gc> BitmapRawData<'gc> {
             }
             let pixels = match self.shared.take() {
                 Some(shared) => shared.to_vec(),
-                None => self.filled_pixels(),
+                None => {
+                    let len = self.width as usize * self.height as usize;
+                    Color::filled(std::mem::take(&mut self.spare), self.fill, len)
+                }
             };
             let _ = self.pixels.set(pixels);
         }
@@ -1062,13 +1124,20 @@ impl<'gc> BitmapRawData<'gc> {
         let p1 = (x1 + y * self.width) as usize;
         let p2 = (x2 + y * self.width) as usize;
         let slice = &mut self.cpu_pixels_mut()[p1..p2];
-        slice.fill(color);
+        Color::slice_as_raw_mut(slice).fill(color.to_raw());
     }
 
     #[inline]
     pub fn fill(&mut self, color: Color) {
         // Back to a single color: free the pixels until they're needed again.
-        self.pixels = OnceCell::new();
+        if let Some(pixels) = self.pixels.take() {
+            self.cleared = self.cleared.saturating_add(1);
+            // Games that paint their screen this way would get a new buffer
+            // for every frame.
+            if self.cleared > 2 {
+                self.spare = pixels;
+            }
+        }
         self.shared = None;
         self.fill = color;
     }
