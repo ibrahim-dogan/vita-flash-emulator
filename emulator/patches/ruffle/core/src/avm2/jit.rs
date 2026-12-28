@@ -1,6 +1,7 @@
 //! RuffleVita: a baseline JIT for AVM2 methods, for 32-bit ARM.
 //!
-//! The idea (compile a method on its second call, keep the interpreter's
+//! The idea (compile a method on its second call, or its first if it has a
+//! loop, keep the interpreter's
 //! semantics by calling its own op handlers for everything without a fast
 //! path) follows FlashNX's AArch64 JIT (MIT, github.com/Jonathan8520/FlashNX);
 //! the code is written for ARMv7 and this fork's op stream.
@@ -309,6 +310,15 @@ pub fn run<'gc>(act: &mut Activation<'_, 'gc>, method: Method<'gc>) -> Result<Va
     warm_up(act, method, state)
 }
 
+/// Methods with a loop are compiled right away: many a game decodes its data in
+/// a method that's called once, and only ever leaves it seconds later.
+fn has_loop(method: Method<'_>) -> bool {
+    let ops = &method.get_verified_info().parsed_code;
+    ops.iter().enumerate().any(|(ip, op)| {
+        op.clone().branch_offset_mut().is_some_and(|target| *target <= ip)
+    })
+}
+
 #[cold]
 #[inline(never)]
 fn warm_up<'gc>(act: &mut Activation<'_, 'gc>, method: Method<'gc>, state: usize) -> Result<Value<'gc>, Error<'gc>> {
@@ -317,7 +327,7 @@ fn warm_up<'gc>(act: &mut Activation<'_, 'gc>, method: Method<'gc>, state: usize
         method.jit_state().set(NEVER);
         return act.run_actions(method);
     }
-    if old.is_none() && state + 1 < config().threshold {
+    if old.is_none() && state + 1 < config().threshold && !has_loop(method) {
         method.jit_state().set(state + 1);
         return act.run_actions(method);
     }
