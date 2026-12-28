@@ -464,6 +464,17 @@ impl<'gc> Stage<'gc> {
         self.0.show_menu.set(show_menu);
     }
 
+    /// RuffleVita: where the movie sits on the screen. Games align to a corner
+    /// for the web page they were made for, where a movie shown whole filled its
+    /// box; here it would sit at the screen's edge (Stick War 2, Stick Empires).
+    fn rv_align(self) -> StageAlign {
+        if self.forced_scale_mode() && self.0.scale_mode.get() == StageScaleMode::ShowAll {
+            StageAlign::empty()
+        } else {
+            self.0.align.get()
+        }
+    }
+
     /// Determine if we should letterbox the stage content.
     fn should_letterbox(self) -> bool {
         // Only enable letterbox in the default `ShowAll` scale mode.
@@ -471,7 +482,7 @@ impl<'gc> Stage<'gc> {
         // For example, `NoScale` is used to make responsive layouts; don't letterbox over it.
         let letterbox = self.0.letterbox.get();
         self.0.scale_mode.get() == StageScaleMode::ShowAll
-            && self.0.align.get().is_empty()
+            && self.rv_align().is_empty()
             && self.0.window_mode.get() != WindowMode::Transparent
             && (letterbox == Letterbox::On
                 || (letterbox == Letterbox::Fullscreen && self.is_fullscreen()))
@@ -480,7 +491,7 @@ impl<'gc> Stage<'gc> {
     /// Update the stage's transform matrix in response to a root movie change.
     pub fn build_matrices(self, context: &mut UpdateContext<'gc>) {
         let scale_mode = self.0.scale_mode.get();
-        let align = self.0.align.get();
+        let align = self.rv_align();
         let prev_stage_size = self.0.stage_size.get();
         let viewport_size = context.renderer.viewport_dimensions();
 
