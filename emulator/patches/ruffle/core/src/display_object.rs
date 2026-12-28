@@ -1024,6 +1024,17 @@ pub fn settle_lifecycle_dirty(obj: DisplayObject<'_>, unfinished: bool, child_di
     }
 }
 
+/// Whether `filter` leaves nothing of the object it is on.
+fn knocks_out(filter: &Filter) -> bool {
+    match filter {
+        Filter::GlowFilter(f) => f.is_knockout(),
+        Filter::DropShadowFilter(f) => f.is_knockout(),
+        Filter::BevelFilter(f) => f.is_knockout(),
+        Filter::GradientGlowFilter(f) | Filter::GradientBevelFilter(f) => f.is_knockout(),
+        _ => false,
+    }
+}
+
 pub fn render_base<'gc>(
     this: DisplayObject<'gc>,
     context: &mut RenderContext<'_, 'gc>,
@@ -1031,6 +1042,12 @@ pub fn render_base<'gc>(
 ) {
     if options.skip_masks && this.maskee().is_some() {
         // Skip rendering masks (unless we are rendering one explicitly).
+        return;
+    }
+    // RuffleVita: the renderer has no filters, and an object with a knockout
+    // filter is not itself visible, only its glow or shadow (Age of War 2 has
+    // black squares like this over its toolbar icons).
+    if !context.renderer.is_offscreen_supported() && this.filters().iter().any(knocks_out) {
         return;
     }
 
