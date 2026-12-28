@@ -335,6 +335,11 @@ fn run() -> anyhow::Result<()> {
     if std::env::var_os("RUFFLEVITA_BENCH").is_some() {
         let _ = video.gl_set_swap_interval(0);
     }
+    // macOS stops counting frames when the display sleeps; `present` paces them.
+    #[cfg(not(target_os = "vita"))]
+    if hidden {
+        let _ = video.gl_set_swap_interval(0);
+    }
 
     let mut gfx = Gfx::new(gl.clone(), SCREEN_W, SCREEN_H)?;
     #[cfg(not(target_os = "vita"))]
@@ -418,6 +423,9 @@ struct App {
     /// Keep drawing the UI at full rate until this instant.
     busy_until: Instant,
     last_draw: Instant,
+    /// When a hidden window last showed a frame.
+    #[cfg(not(target_os = "vita"))]
+    last_present: Instant,
     script: Option<script::Script>,
     recorder: Option<script::Recorder>,
     /// When the games folder was last looked at for new or removed games.
@@ -468,6 +476,8 @@ impl App {
             capture_cover: false,
             busy_until: Instant::now() + Duration::from_secs(1),
             last_draw: Instant::now(),
+            #[cfg(not(target_os = "vita"))]
+            last_present: Instant::now(),
             script: script::Script::from_env(),
             recorder: None,
             last_rescan: Instant::now(),
@@ -965,6 +975,11 @@ impl App {
             }
             self.gfx.flush();
             self.window.gl_swap_window();
+            #[cfg(not(target_os = "vita"))]
+            if std::env::var_os("RUFFLEVITA_HIDDEN").is_some() && std::env::var_os("RUFFLEVITA_BENCH").is_none() {
+                std::thread::sleep(std::time::Duration::from_micros(16_600).saturating_sub(self.last_present.elapsed()));
+                self.last_present = Instant::now();
+            }
             drop(present_zone);
             session.add_present_time(present.elapsed());
             if !toast {

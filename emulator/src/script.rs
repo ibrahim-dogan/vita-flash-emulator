@@ -37,7 +37,8 @@ pub struct Script {
     steps: VecDeque<Step>,
     wait: u32,
     release: Option<(Btn, u32)>,
-    touch_up: Option<(f32, f32)>,
+    /// Where to lift the finger, and in how many frames.
+    touch_up: Option<(f32, f32, u32)>,
     until: Option<std::time::Instant>,
     at: Option<u64>,
 }
@@ -85,8 +86,12 @@ impl Script {
                 self.release = Some((b, n - 1));
             }
         }
-        if let Some((x, y)) = self.touch_up.take() {
-            input.inject_touch(TouchPhase::Up, x, y);
+        if let Some((x, y, n)) = self.touch_up.take() {
+            if n == 0 {
+                input.inject_touch(TouchPhase::Up, x, y);
+            } else {
+                self.touch_up = Some((x, y, n - 1));
+            }
         }
         if self.wait > 0 {
             self.wait -= 1;
@@ -122,8 +127,9 @@ impl Script {
             }
             Some(Step::Tap(x, y)) => {
                 input.inject_touch(TouchPhase::Down, x, y);
-                self.touch_up = Some((x, y));
-                self.wait = 2;
+                // Longer than a frame of a slow game on a fast screen.
+                self.touch_up = Some((x, y, 5));
+                self.wait = 8;
             }
             Some(Step::Type(text)) => {
                 input.inject_event(crate::input::InputEvent::Text(text));
