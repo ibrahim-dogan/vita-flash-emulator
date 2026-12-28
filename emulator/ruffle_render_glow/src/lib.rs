@@ -1861,6 +1861,79 @@ fn finish_drawing() {
         scene_reset();
         sceGxmFinish(gxm_context);
     }
+    purge_deleted(PURGE_AT);
+}
+
+/// How many deleted or temporary buffers may pile up before a purge.
+const PURGE_AT: i32 = 256;
+
+/// RuffleVita: frees what vitaGL has queued for deletion, if that's at least
+/// `at` buffers in this frame. The GPU must have finished.
+///
+/// vitaGL frees deleted textures and the vertices of each draw four frames
+/// later, and keeps 16384 of them per frame without checking. Loading a level
+/// is a single frame in which a game may draw thousands of times into bitmaps:
+/// that ran out of GPU memory and crashed (Bloons TD 5).
+#[cfg(target_os = "vita")]
+fn purge_deleted(at: i32) {
+    use std::ffi::c_void;
+    const LISTS: usize = 4;
+    const LIST_SIZE: usize = 16384;
+    unsafe extern "C" {
+        static mut frame_purge_list: [[*mut c_void; LIST_SIZE]; LISTS];
+        static mut frame_elem_purge_idx: i32;
+        static gc_mutex: [i32; 2];
+        fn vgl_free(memory: *mut c_void);
+        fn sceKernelWaitSema(sema: i32, count: i32, timeout: *mut u32) -> i32;
+        fn sceKernelSignalSema(sema: i32, count: i32) -> i32;
+        fn sceGxmTransferFinish() -> i32;
+    }
+    // SAFETY: vitaGL is linked in and only used from this thread. Its collector
+    // thread is idle while its semaphore has the full count of `LISTS`, which
+    // is held here. The lists end at the first null.
+    unsafe {
+        if frame_elem_purge_idx < at {
+            return;
+        }
+        sceGxmTransferFinish();
+        if sceKernelWaitSema(gc_mutex[1], LISTS as i32, std::ptr::null_mut()) < 0 {
+            return;
+        }
+        let lists = &raw mut frame_purge_list;
+        for list in 0..LISTS {
+            for i in 0..LIST_SIZE {
+                let slot = &raw mut (*lists)[list][i];
+                if (*slot).is_null() {
+                    break;
+                }
+                vgl_free(*slot);
+                *slot = std::ptr::null_mut();
+            }
+        }
+        frame_elem_purge_idx = 0;
+        sceKernelSignalSema(gc_mutex[1], LISTS as i32);
+    }
+}
+
+/// RuffleVita: purges early if a frame has queued very many buffers, or if
+/// little GPU memory is left and some may be waiting there. Called before
+/// making textures and drawing into bitmaps.
+fn relieve_gpu() {
+    #[cfg(target_os = "vita")]
+    {
+        unsafe extern "C" {
+            static frame_elem_purge_idx: i32;
+        }
+        // SAFETY: as in `purge_deleted`.
+        let queued = unsafe { frame_elem_purge_idx };
+        // Asking how much is free takes a while.
+        static CALLS: AtomicU32 = AtomicU32::new(0);
+        let ask = queued > 0 && CALLS.fetch_add(1, Ordering::Relaxed) % 16 == 0;
+        if queued > 4096 || ask && gpu_free().is_some_and(|free| free < 2 * KEEP_FREE) {
+            finish_drawing();
+            purge_deleted(1);
+        }
+    }
 }
 
 /// The `y` to pass to `glReadPixels` (or `glCopyTexSubImage2D`, which vitaGL
@@ -1960,6 +2033,7 @@ impl RenderBackend for GlowRenderBackend {
         bounds: PixelRegion,
     ) -> Option<Box<dyn SyncHandle>> {
         self.flush_batch();
+        relieve_gpu();
         let entry = as_registry_data(&handle);
         let (width, height) = entry.tex_size;
         log_large_texture("Drawing into", width, height);
@@ -2061,6 +2135,7 @@ impl RenderBackend for GlowRenderBackend {
     }
 
     fn register_bitmap(&mut self, bitmap: Bitmap<'_>) -> Result<BitmapHandle, BitmapError> {
+        relieve_gpu();
         let format = texture_format(bitmap.format());
         let (width, height) = (bitmap.width(), bitmap.height());
         let mut bitmap = if format == glow::RGB {
@@ -2253,6 +2328,7 @@ impl RenderBackend for GlowRenderBackend {
         width: u32,
         height: u32,
     ) -> Result<BitmapHandle, BitmapError> {
+        relieve_gpu();
         let tex_size = offscreen_size(width, height, self.max_texture_size)?;
         unsafe {
             let texture = self
