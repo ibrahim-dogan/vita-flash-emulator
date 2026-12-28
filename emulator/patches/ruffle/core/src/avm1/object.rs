@@ -433,6 +433,9 @@ pub fn search_prototype<'gc>(
         depth += 1;
     }
 
+    if !super::property_map::is_resolve_defined() {
+        return Ok(None);
+    }
     if let Some(resolve) = find_resolve_method(orig_proto, activation)? {
         let result = resolve.call(istr!("__resolve"), activation, this.into(), &[name.into()])?;
         return Ok(Some((result, 0)));

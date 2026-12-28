@@ -448,6 +448,9 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         let data = code.movie.data();
         let mut no_reader = Reader::new(&data[..0], self.swf_version());
         let jump_target = |action: &DecodedAction, offset: i16| -> (usize, Option<usize>) {
+            if let Some(to) = decoded.actions.get(action.target as usize) {
+                return (code.start + to.pos as usize, Some(action.target as usize));
+            }
             // `Reader::seek`: relative to the end of the jump, clamped to the data.
             let target = (code.start + action.end as usize) as isize + offset as isize;
             let target = if target < 0 { data.len() } else { (target as usize).min(data.len()) };

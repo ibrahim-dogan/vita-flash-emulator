@@ -12,7 +12,6 @@ use crate::string::{AvmString, StringContext};
 use crate::tag_utils::{SwfMovie, SwfSlice};
 use crate::{avm1, avm_debug};
 use gc_arena::{Collect, Gc, Mutation};
-use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use swf::avm1::read::Reader;
@@ -667,7 +666,7 @@ pub fn root_error_handler<'gc>(activation: &mut Activation<'_, 'gc>, error: Erro
 /// return the wrong strings: the same bytes always decode the same way.
 #[derive(Default)]
 pub struct ConstantPoolCache<'gc> {
-    map: std::collections::HashMap<(usize, usize, usize), (Box<[u8]>, Gc<'gc, Vec<Value<'gc>>>)>,
+    map: fnv::FnvHashMap<(usize, usize, usize), (Box<[u8]>, Gc<'gc, Vec<Value<'gc>>>)>,
 }
 
 /// Pools kept at most; the cache starts over when it's full.
@@ -734,7 +733,7 @@ impl<'gc> ConstantPoolCache<'gc> {
 /// bytes stay alive (and in place) for as long as the entry exists.
 #[derive(Default)]
 pub struct ActionCache {
-    entries: HashMap<(usize, usize, usize, u8), Rc<DecodedActions>>,
+    entries: fnv::FnvHashMap<(usize, usize, usize, u8), Rc<DecodedActions>>,
     /// Actions held by all entries, to keep memory in check.
     total: usize,
 }
@@ -758,6 +757,9 @@ pub struct DecodedAction {
     pub end: u32,
     /// The action code, for `rv_prof`.
     pub code: u8,
+    /// For `Jump` and `If`: the index of the action they lead to, or
+    /// `u32::MAX` if none starts there.
+    pub target: u32,
     pub action: Action<'static>,
 }
 
@@ -805,7 +807,7 @@ fn decode_actions(code: &SwfSlice, swf_version: u8) -> DecodedActions {
                 // SAFETY: the action borrows `code.movie`'s bytes, which the
                 // entry keeps alive (`_movie`) and which never move.
                 let action = unsafe { std::mem::transmute::<Action<'_>, Action<'static>>(action) };
-                actions.push(DecodedAction { pos: pos as u32, end: end as u32, code: action_code, action });
+                actions.push(DecodedAction { pos: pos as u32, end: end as u32, code: action_code, target: u32::MAX, action });
             }
             Err(_) => {
                 stopped_at = Some(pos);
@@ -814,5 +816,17 @@ fn decode_actions(code: &SwfSlice, swf_version: u8) -> DecodedActions {
         }
     }
     actions.shrink_to_fit();
-    DecodedActions { _movie: code.movie.clone(), actions, stopped_at }
+    let mut decoded = DecodedActions { _movie: code.movie.clone(), actions, stopped_at };
+    for i in 0..decoded.actions.len() {
+        let action = &decoded.actions[i];
+        let offset = match &action.action {
+            Action::Jump(jump) => jump.offset,
+            Action::If(branch) => branch.offset,
+            _ => continue,
+        };
+        if let Some(index) = decoded.index_of(action.end as isize + offset as isize) {
+            decoded.actions[i].target = index as u32;
+        }
+    }
+    decoded
 }

@@ -678,7 +678,11 @@ impl<'gc> Object<'gc> {
             return zuper.proto(activation);
         }
 
-        self.get_data(istr!("__proto__"), activation)
+        self.0
+            .borrow()
+            .properties
+            .get_likely_first(istr!("__proto__"), activation.is_case_sensitive())
+            .map_or(Value::Undefined, |property| property.data())
     }
 
     /// Checks if the object has a given named property.

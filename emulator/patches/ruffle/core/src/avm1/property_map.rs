@@ -9,6 +9,7 @@ use gc_arena::collect::Trace;
 use gc_arena::Collect;
 use indexmap::{Equivalent, IndexMap};
 use std::hash::{BuildHasherDefault, Hash, Hasher};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 type NameMap<K, V> = IndexMap<K, V, BuildHasherDefault<NameHasher>>;
 
@@ -87,6 +88,16 @@ impl<'gc, V> PropertyMap<'gc, V> {
     }
 
     /// Gets a mutable reference to the value for the specified property.
+    /// RuffleVita: `get` for a name that mostly is the first one in the map.
+    pub fn get_likely_first(&self, key: AvmString<'gc>, case_sensitive: bool) -> Option<&V> {
+        if let Some((name, value)) = self.0.get_index(0) {
+            if std::ptr::eq(name.0.as_wstr(), key.as_wstr()) {
+                return Some(value);
+            }
+        }
+        self.get(key, case_sensitive)
+    }
+
     pub fn get_mut<T: PropertyKey>(&mut self, key: T, case_sensitive: bool) -> Option<&mut V> {
         if case_sensitive {
             self.0.get_mut(&CaseSensitive::new(&key))
@@ -175,6 +186,9 @@ pub struct VacantEntry<'gc, 'a, V> {
 
 impl<V> VacantEntry<'_, '_, V> {
     pub fn insert(self, value: V) {
+        if self.key.key_hash() == resolve_hash() {
+            RESOLVE_DEFINED.store(true, Ordering::Relaxed);
+        }
         self.map.insert(PropertyName(self.key), value);
     }
 }
@@ -183,6 +197,20 @@ impl<V> VacantEntry<'_, '_, V> {
 /// `AvmString`s (nearly every lookup) memoize the hash, which is otherwise
 /// recomputed on every property access and for every object on the
 /// prototype chain.
+/// RuffleVita: whether any object ever got a property named `__resolve`. Very
+/// few movies have one, and every read of a missing property looks for it.
+static RESOLVE_DEFINED: AtomicBool = AtomicBool::new(false);
+
+pub fn is_resolve_defined() -> bool {
+    RESOLVE_DEFINED.load(Ordering::Relaxed)
+}
+
+#[inline]
+fn resolve_hash() -> u64 {
+    const HASH: u64 = hash_ascii(b"__resolve") | 1;
+    HASH
+}
+
 pub trait PropertyKey {
     fn key_str(&self) -> &WStr;
     fn key_hash(&self) -> u64;
@@ -337,12 +365,23 @@ impl Hash for PropertyName<'_> {
     }
 }
 
+const HASH_FACTOR: u64 = 0x517c_c1b7_2722_0a95;
+
+/// `swf_hash_string_ignore_case` of a lower-case ASCII name.
+const fn hash_ascii(name: &[u8]) -> u64 {
+    let (mut hash, mut i) = (0u64, 0);
+    while i < name.len() {
+        hash = (hash.rotate_left(5) ^ name[i] as u64).wrapping_mul(HASH_FACTOR);
+        i += 1;
+    }
+    hash
+}
+
 /// RuffleVita: the name folded into one `u64` with a multiply per code unit,
 /// case-insensitive, and the same for the 8-bit and 16-bit representations of
 /// a string. Callers set the low bit (see `AvmString::cached_hash`).
 #[inline]
 fn swf_hash_string_ignore_case(s: &WStr) -> u64 {
-    const K: u64 = 0x517c_c1b7_2722_0a95;
     #[inline(always)]
     fn fold(hash: u64, unit: u16) -> u64 {
         let lower = if unit < 0x80 {
@@ -350,10 +389,20 @@ fn swf_hash_string_ignore_case(s: &WStr) -> u64 {
         } else {
             string_utils::swf_to_lowercase(unit)
         };
-        (hash.rotate_left(5) ^ u64::from(lower)).wrapping_mul(K)
+        (hash.rotate_left(5) ^ u64::from(lower)).wrapping_mul(HASH_FACTOR)
     }
     match s.units() {
         Units::Bytes(units) => units.iter().fold(0, |h, &u| fold(h, u16::from(u))),
         Units::Wide(units) => units.iter().fold(0, |h, &u| fold(h, u)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_hash_is_the_names() {
+        assert_eq!(WStr::from_units(b"__Resolve").key_hash(), resolve_hash());
     }
 }
