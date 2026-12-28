@@ -32,12 +32,13 @@ use ruffle_render::tessellator::{
 use ruffle_render::transform::Transform;
 use std::any::Any;
 use std::borrow::Cow;
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use swf::{BlendMode, Color, Twips};
 use thiserror::Error;
 
+mod light;
 mod filters;
 mod fixed;
 mod lod;
@@ -391,6 +392,10 @@ pub struct GlowRenderBackend {
     blend_modes: Vec<RenderBlendMode>,
     /// Drawing into a bitmap or the picture of one object, not on the screen.
     into_bitmap: bool,
+    /// The current blend mode, if it's one that takes several passes.
+    light: Cell<Option<light::Light>>,
+    /// The programs for those, by `ProgramKind`, made when first needed.
+    light_programs: [OnceCell<Option<ShaderProgram>>; 7],
     mult_color: Option<[f32; 4]>,
     add_color: Option<[f32; 4]>,
 
@@ -637,6 +642,8 @@ impl GlowRenderBackend {
                 active_program: std::ptr::null(),
                 blend_modes: vec![],
                 into_bitmap: false,
+                light: Cell::new(None),
+                light_programs: Default::default(),
                 mult_color: None,
                 add_color: None,
                 viewport_scale_factor: 1.0,
@@ -952,6 +959,7 @@ impl GlowRenderBackend {
         let _zone = rv_prof::zone(rv_prof::Zone::GlFlush);
         let (mult, add) = self.gradient_batch.state.take().expect("a non-empty gradient batch has a colour transform");
         self.use_program(ProgramKind::GradientBatch);
+        let light = self.light();
         let program = &self.gradient_batch_program;
         if Some(mult) != self.mult_color {
             program.uniform4fv(&self.gl, ShaderUniform::MultColor, &mult);
@@ -982,7 +990,7 @@ impl GlowRenderBackend {
             DRAW_CALLS.fetch_add(1, Ordering::Relaxed);
             stat(9);
             RENDER_STATS[11].fetch_add(batch.vertices.len() as u32, Ordering::Relaxed);
-            gl.draw_elements(glow::TRIANGLES, batch.indices.len() as i32, glow::UNSIGNED_SHORT, 0);
+            light::draw(gl, light, self.active_program, glow::TRIANGLES, batch.indices.len() as i32, glow::UNSIGNED_SHORT);
         }
         batch.vertices.clear();
         batch.indices.clear();
@@ -1006,6 +1014,7 @@ impl GlowRenderBackend {
         }
         let _zone = rv_prof::zone(rv_prof::Zone::GlFlush);
         self.use_program(ProgramKind::Batch);
+        let light = self.light();
         let batch = &mut self.batch;
         unsafe {
             let gl = &self.gl;
@@ -1031,7 +1040,7 @@ impl GlowRenderBackend {
             DRAW_CALLS.fetch_add(1, Ordering::Relaxed);
             stat(0);
             RENDER_STATS[11].fetch_add(batch.vertices.len() as u32, Ordering::Relaxed);
-            gl.draw_elements(glow::TRIANGLES, batch.indices.len() as i32, glow::UNSIGNED_SHORT, 0);
+            light::draw(gl, light, self.active_program, glow::TRIANGLES, batch.indices.len() as i32, glow::UNSIGNED_SHORT);
         }
         batch.vertices.clear();
         batch.indices.clear();
@@ -1044,6 +1053,7 @@ impl GlowRenderBackend {
         let _zone = rv_prof::zone(rv_prof::Zone::GlFlush);
         let state = self.bitmap_batch.state.take().expect("a non-empty bitmap batch has a texture");
         self.use_program(ProgramKind::BitmapBatch);
+        let light = self.light();
         let program = &self.bitmap_batch_program;
         if Some(state.mult) != self.mult_color {
             program.uniform4fv(&self.gl, ShaderUniform::MultColor, &state.mult);
@@ -1075,7 +1085,7 @@ impl GlowRenderBackend {
             DRAW_CALLS.fetch_add(1, Ordering::Relaxed);
             stat(5);
             RENDER_STATS[11].fetch_add(batch.vertices.len() as u32, Ordering::Relaxed);
-            gl.draw_elements(glow::TRIANGLES, batch.indices.len() as i32, glow::UNSIGNED_SHORT, 0);
+            light::draw(gl, light, self.active_program, glow::TRIANGLES, batch.indices.len() as i32, glow::UNSIGNED_SHORT);
         }
         batch.vertices.clear();
         batch.indices.clear();
@@ -1197,8 +1207,20 @@ impl GlowRenderBackend {
     }
 
     fn apply_blend_mode(&self, mode: &RenderBlendMode) {
-        // All colours are premultiplied. Modes that need the backdrop in a
-        // shader (overlay, hardlight, difference, ...) fall back to normal.
+        // All colours are premultiplied. (The modes in `light` would leave
+        // transparent parts of a bitmap black, so there they are normal.)
+        let light = match mode {
+            _ if self.into_bitmap => None,
+            RenderBlendMode::Builtin(BlendMode::HardLight) => Some(light::Light::HardLight),
+            RenderBlendMode::Builtin(BlendMode::Overlay) => Some(light::Light::Overlay),
+            RenderBlendMode::Builtin(BlendMode::Invert) => Some(light::Light::Invert),
+            RenderBlendMode::Builtin(BlendMode::Darken) => Some(light::Light::Darken),
+            _ => None,
+        };
+        self.light.set(light);
+        if light.is_some() {
+            return; // `light::draw` sets the rest.
+        }
         let (op, src_rgb, dst_rgb, src_a, dst_a) = match mode {
             RenderBlendMode::Builtin(BlendMode::Add) => {
                 (glow::FUNC_ADD, glow::ONE, glow::ONE, glow::ONE, glow::ONE)
@@ -1220,6 +1242,14 @@ impl GlowRenderBackend {
             RenderBlendMode::Builtin(BlendMode::Screen) => (
                 glow::FUNC_ADD,
                 glow::ONE,
+                glow::ONE_MINUS_SRC_COLOR,
+                glow::ONE,
+                glow::ONE_MINUS_SRC_ALPHA,
+            ),
+            // Close to |s - d|, and the same for a black or white `s` or `d`.
+            RenderBlendMode::Builtin(BlendMode::Difference) if !self.into_bitmap => (
+                glow::FUNC_ADD,
+                glow::ONE_MINUS_DST_COLOR,
                 glow::ONE_MINUS_SRC_COLOR,
                 glow::ONE,
                 glow::ONE_MINUS_SRC_ALPHA,
@@ -1880,6 +1910,16 @@ impl GlowRenderBackend {
             ProgramKind::GradientBatch => &self.gradient_batch_program,
             ProgramKind::Fixed => &self.fixed_program,
         };
+        let program = match self.light.get() {
+            None => program,
+            Some(_) => match self.light_program(which, program) {
+                Some(program) => program,
+                None => {
+                    self.apply_blend_mode(&RenderBlendMode::Builtin(BlendMode::Normal));
+                    program
+                }
+            },
+        };
         if std::ptr::eq(program, self.active_program) {
             return;
         }
@@ -1890,6 +1930,60 @@ impl GlowRenderBackend {
         self.active_program = program as *const ShaderProgram;
         self.mult_color = None;
         self.add_color = None;
+    }
+
+    /// The variant of `program` for `light::draw`.
+    fn light_program(&self, which: ProgramKind, program: &ShaderProgram) -> Option<&ShaderProgram> {
+        let made = self.light_programs[which as usize].get_or_init(|| {
+            let (vertex, fragment) = match which {
+                ProgramKind::Color => (COLOR_VERTEX_GLSL, COLOR_FRAGMENT_GLSL),
+                ProgramKind::Bitmap => (TEXTURE_VERTEX_GLSL, BITMAP_FRAGMENT_GLSL),
+                ProgramKind::Gradient => (TEXTURE_VERTEX_GLSL, GRADIENT_FRAGMENT_GLSL),
+                ProgramKind::Batch => (BATCH_VERTEX_GLSL, COLOR_FRAGMENT_GLSL),
+                ProgramKind::BitmapBatch => (BATCH_BITMAP_VERTEX_GLSL, BITMAP_FRAGMENT_GLSL),
+                ProgramKind::GradientBatch => (BATCH_GRADIENT_VERTEX_GLSL, BATCH_GRADIENT_FRAGMENT_GLSL),
+                ProgramKind::Fixed => (STATIC_VERTEX_GLSL, BATCH_GRADIENT_FRAGMENT_GLSL),
+            };
+            let made = compile_shader(&self.gl, glow::VERTEX_SHADER, vertex).and_then(|vertex| {
+                let fragment = compile_shader(&self.gl, glow::FRAGMENT_SHADER, &light::with_light(fragment))?;
+                let made = ShaderProgram::new(&self.gl, vertex, fragment);
+                unsafe {
+                    self.gl.delete_shader(vertex);
+                    self.gl.delete_shader(fragment);
+                }
+                made
+            });
+            // `ShaderProgram::new` leaves no program in use.
+            unsafe { self.gl.use_program((!self.active_program.is_null()).then(|| (*self.active_program).program)) };
+            let made = made.inspect_err(|e| log::warn!("No overlay shader: {e}")).ok()?;
+            // The meshes' attributes were set up for `program`.
+            let same = made.vertex_position_location == program.vertex_position_location
+                && made.vertex_color_location == program.vertex_color_location
+                && made.vertex_uv_location == program.vertex_uv_location
+                && made.vertex_params_location == program.vertex_params_location;
+            if !same {
+                log::warn!("The overlay shader has other attributes");
+            }
+            same.then_some(made)
+        });
+        made.as_ref()
+    }
+
+    /// Before adding to a batch: things that may overlap can't share one if it
+    /// takes several passes, as all of the first ones would come first.
+    fn split_light_batch(&mut self) {
+        if self.light.get().is_some() {
+            self.flush_batch();
+        }
+    }
+
+    /// The passes to draw with. The stencil of a mask counts each draw, so
+    /// that takes one.
+    fn light(&self) -> Option<light::Light> {
+        match self.mask_state {
+            MaskState::DrawMaskStencil | MaskState::ClearMaskStencil => None,
+            _ => self.light.get(),
+        }
     }
 
     fn set_color_uniforms(&mut self, world_matrix: &[[f32; 4]; 4], mult: [f32; 4], add: [f32; 4]) {
@@ -1938,7 +2032,7 @@ impl GlowRenderBackend {
         unsafe {
             self.gl.bind_vertex_array(Some(quad.vao));
             DRAW_CALLS.fetch_add(1, Ordering::Relaxed);
-            self.gl.draw_elements(MODE, count, glow::UNSIGNED_INT, 0);
+            light::draw(&self.gl, self.light(), self.active_program, MODE, count, glow::UNSIGNED_INT);
         }
     }
 }
@@ -2514,6 +2608,7 @@ impl CommandHandler for GlowRenderBackend {
         let add_color = transform.color_transform.add_rgba_normalized();
 
         if self.batching {
+            self.split_light_batch();
             let filter = if smoothing || entry.is_scaled() { glow::LINEAR } else { glow::NEAREST };
             self.begin_bitmap_batch(&bitmap, filter, false, mult_color, add_color, 4);
             self.bitmap_batch.append_quad(&matrix);
@@ -2537,8 +2632,14 @@ impl CommandHandler for GlowRenderBackend {
         unsafe {
             self.gl.bind_vertex_array(Some(draw.vao));
             DRAW_CALLS.fetch_add(1, Ordering::Relaxed);
-            self.gl
-                .draw_elements(glow::TRIANGLE_FAN, draw.num_indices, glow::UNSIGNED_INT, 0);
+            light::draw(
+                &self.gl,
+                self.light(),
+                self.active_program,
+                glow::TRIANGLE_FAN,
+                draw.num_indices,
+                glow::UNSIGNED_INT,
+            );
         }
     }
 
@@ -2573,12 +2674,20 @@ impl CommandHandler for GlowRenderBackend {
             unsafe {
                 self.gl.bind_vertex_array(Some(fixed.vao));
                 DRAW_CALLS.fetch_add(1, Ordering::Relaxed);
-                self.gl.draw_elements(glow::TRIANGLES, fixed.indices, glow::UNSIGNED_SHORT, 0);
+                light::draw(
+                    &self.gl,
+                    self.light(),
+                    self.active_program,
+                    glow::TRIANGLES,
+                    fixed.indices,
+                    glow::UNSIGNED_SHORT,
+                );
             }
             return;
         }
         let mut color: Option<ColorTransformer> = None;
         for draw in &mesh.draws {
+            self.split_light_batch();
             let draw = match draw {
                 MeshDraw::Cpu(cpu) => {
                     let cpu = cpu.for_size(&transform.matrix);
@@ -2687,7 +2796,14 @@ impl CommandHandler for GlowRenderBackend {
             unsafe {
                 self.gl.bind_vertex_array(Some(draw.vao));
                 DRAW_CALLS.fetch_add(1, Ordering::Relaxed);
-                self.gl.draw_elements(glow::TRIANGLES, num_indices, glow::UNSIGNED_INT, 0);
+                light::draw(
+                    &self.gl,
+                    self.light(),
+                    self.active_program,
+                    glow::TRIANGLES,
+                    num_indices,
+                    glow::UNSIGNED_INT,
+                );
             }
         }
     }
@@ -3603,7 +3719,7 @@ struct ShaderProgram {
     vertex_params_location: Option<u32>,
 }
 
-const NUM_UNIFORMS: usize = 10;
+const NUM_UNIFORMS: usize = 12;
 const UNIFORM_NAMES: [&str; NUM_UNIFORMS] = [
     "world_matrix",
     "view_matrix",
@@ -3615,6 +3731,8 @@ const UNIFORM_NAMES: [&str; NUM_UNIFORMS] = [
     "u_focal_point",
     "u_texture",
     "u_repeat",
+    "u_light",
+    "u_light_offset",
 ];
 
 enum ShaderUniform {
@@ -3628,6 +3746,8 @@ enum ShaderUniform {
     GradientFocalPoint,
     BitmapTexture,
     Repeat,
+    Light,
+    LightOffset,
 }
 
 impl ShaderProgram {
