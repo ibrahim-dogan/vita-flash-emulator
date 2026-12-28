@@ -2876,9 +2876,16 @@ impl CommandHandler for GlowRenderBackend {
         self.pop_blend_mode();
     }
 
-    fn render_alpha_mask(&mut self, maskee_commands: CommandList, _mask_commands: CommandList) {
-        // Alpha masks need offscreen compositing; draw the maskee unmasked.
+    fn render_alpha_mask(&mut self, maskee_commands: CommandList, mask_commands: CommandList) {
+        // Soft edges would need offscreen compositing: cut it out like any
+        // other mask.
+        self.push_mask();
+        mask_commands.clone().execute(self);
+        self.activate_mask();
         maskee_commands.execute(self);
+        self.deactivate_mask();
+        mask_commands.execute(self);
+        self.pop_mask();
     }
 }
 
@@ -2939,7 +2946,8 @@ fn ramp_pixels(gradient: &TessGradient) -> Vec<u8> {
                 if t <= first.0 {
                     first.1
                 } else if t >= last.0 {
-                    last.1
+                    // Of several colours at the very end, Flash goes on with the first.
+                    stops.iter().find(|s| s.0 >= 1.0).map_or(last.1, |s| s.1)
                 } else {
                     let k = stops.windows(2).position(|w| t <= w[1].0).unwrap_or(0);
                     let (r0, c0) = stops[k];
