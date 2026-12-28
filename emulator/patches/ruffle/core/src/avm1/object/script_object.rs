@@ -706,6 +706,61 @@ impl<'gc> Object<'gc> {
         dobj.is_some_and(|o| stage_object::has_display_object_property(o, activation, name))
     }
 
+    /// RuffleVita: `has_property` followed by `get_non_slash_path`, with one
+    /// lookup where the object itself has the property.
+    pub fn get_if_present(
+        self,
+        name: AvmString<'gc>,
+        activation: &mut Activation<'_, 'gc>,
+    ) -> Result<Option<Value<'gc>>, Error<'gc>> {
+        let native = self.native_no_super();
+        let dobj = native.as_display_object();
+        if !matches!(native, NativeObject::Super(_)) && dobj.is_none_or(|o| !o.avm1_removed()) {
+            let own = self
+                .0
+                .borrow()
+                .properties
+                .get(name, activation.is_case_sensitive())
+                .map(|property| {
+                    let plain = property.getter().is_none()
+                        && property.allow_swf_version(activation.swf_version());
+                    plain.then(|| property.data())
+                });
+            let present = match own {
+                Some(Some(value)) => return Ok(Some(value)),
+                Some(None) => true,
+                None => {
+                    if let Some(value) =
+                        dobj.and_then(|o| stage_object::get_property(o, name, activation, false))
+                    {
+                        return Ok(Some(value));
+                    }
+                    self.has_property_beyond_own(activation, name, dobj)
+                }
+            };
+            if !present {
+                return Ok(None);
+            }
+        } else if !self.has_property(activation, name) {
+            return Ok(None);
+        }
+        self.get_non_slash_path(name, activation).map(Some)
+    }
+
+    fn has_property_beyond_own(
+        self,
+        activation: &mut Activation<'_, 'gc>,
+        name: AvmString<'gc>,
+        dobj: Option<DisplayObject<'gc>>,
+    ) -> bool {
+        if let Value::Object(proto) = self.proto(activation) {
+            if proto.has_property(activation, name) {
+                return true;
+            }
+        }
+        dobj.is_some_and(|o| stage_object::has_display_object_property(o, activation, name))
+    }
+
     /// Checks if the object has a given named property on itself (and not,
     /// say, the object's prototype or superclass)
     pub fn has_own_property(
