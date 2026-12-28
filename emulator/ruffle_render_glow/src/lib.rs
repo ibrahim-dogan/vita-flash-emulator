@@ -38,6 +38,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use swf::{BlendMode, Color, Twips};
 use thiserror::Error;
 
+mod filters;
+
 #[derive(Error, Debug)]
 pub enum Error {
     #[error("Couldn't compile shader: {0}")]
@@ -389,6 +391,7 @@ pub struct GlowRenderBackend {
     view_matrix: [[f32; 4]; 4],
 
     viewport_scale_factor: f64,
+    filter_state: filters::FilterState,
 }
 
 #[derive(Debug)]
@@ -574,6 +577,7 @@ impl GlowRenderBackend {
                 mult_color: None,
                 add_color: None,
                 viewport_scale_factor: 1.0,
+                filter_state: Default::default(),
             };
 
             renderer.push_blend_mode(RenderBlendMode::Builtin(BlendMode::Normal));
@@ -1409,6 +1413,25 @@ impl GlowRenderBackend {
 
     /// Copies the rendered tile from the scratch texture into `entry`.
     fn copy_scratch_to_texture(&self, entry: &RegistryData, x: u32, y: u32, w: u32, h: u32) {
+        if let Some(scratch) = self.scratch_texture {
+            self.copy_to_texture(scratch, (SCRATCH_SIZE, SCRATCH_SIZE), entry, x, y, w, h);
+        }
+    }
+
+    /// Copies the first `w` x `h` texels of `source`, the texture of the bound
+    /// framebuffer, to `x`, `y` in `entry`.
+    #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(not(target_os = "vita"), allow(unused_variables))]
+    fn copy_to_texture(
+        &self,
+        source: glow::Texture,
+        source_size: (u32, u32),
+        entry: &RegistryData,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+    ) {
         // vitaGL's glCopyTexSubImage2D goes through glTexSubImage2D, which
         // reallocates the *whole* texture when the GPU used it recently (as
         // the tile copy just did): a full copy of a huge bitmap per tile.
@@ -1449,13 +1472,13 @@ impl GlowRenderBackend {
             const TRANSFER_LINEAR: u32 = 0;
             const COLORKEY_NONE: u32 = 0;
             let row_stride = |width: u32| (width.div_ceil(8) * 8 * 4) as usize;
-            self.gl.finish();
-            self.gl.bind_texture(glow::TEXTURE_2D, self.scratch_texture);
+            finish_drawing();
+            self.gl.bind_texture(glow::TEXTURE_2D, Some(source));
             let src = vglGetTexDataPointer(glow::TEXTURE_2D);
             entry.bind(&self.gl, glow::NEAREST, glow::CLAMP_TO_EDGE);
             let dst = vglGetTexDataPointer(glow::TEXTURE_2D);
             if !src.is_null() && !dst.is_null() {
-                let (src_stride, dst_stride) = (row_stride(SCRATCH_SIZE), row_stride(entry.tex_size.0));
+                let (src_stride, dst_stride) = (row_stride(source_size.0), row_stride(entry.tex_size.0));
                 let result = sceGxmTransferCopy(
                     w,
                     h,
@@ -1500,7 +1523,7 @@ impl GlowRenderBackend {
                 x as i32,
                 y as i32,
                 0,
-                read_row(0, h, SCRATCH_SIZE),
+                read_row(0, h, source_size.1),
                 w as i32,
                 h as i32,
             );
@@ -1789,6 +1812,27 @@ impl GlowRenderBackend {
     }
 }
 
+/// Waits until the GPU has drawn everything so far. vitaGL's `glFinish` does
+/// so only once per framebuffer: it starts a new scene but marks it as already
+/// finished, so later draws into the same framebuffer aren't waited for, and
+/// copies of it got the picture before (Happy Wheels' levels lost their sky and
+/// ground). This is what its `glReadPixels` does.
+#[cfg(target_os = "vita")]
+fn finish_drawing() {
+    unsafe extern "C" {
+        static mut dirty_framebuffer: u8;
+        static gxm_context: *mut std::ffi::c_void;
+        fn scene_reset();
+        fn sceGxmFinish(context: *mut std::ffi::c_void);
+    }
+    // SAFETY: vitaGL is linked in and only used from this thread.
+    unsafe {
+        dirty_framebuffer = 1;
+        scene_reset();
+        sceGxmFinish(gxm_context);
+    }
+}
+
 /// The `y` to pass to `glReadPixels` (or `glCopyTexSubImage2D`, which vitaGL
 /// builds on it) for rows `y..y + h` of a framebuffer `fb_height` rows tall.
 /// vitaGL keeps framebuffer row `y` at memory row `y`, as rendering expects,
@@ -1922,6 +1966,14 @@ impl RenderBackend for GlowRenderBackend {
         drawn.then(|| Box::new(QueueSyncHandle { texture: handle, bounds }) as Box<dyn SyncHandle>)
     }
 
+    fn rv_filter_limit(&self) -> Option<(u32, u32)> {
+        Some(filters::FILTER_SIZE)
+    }
+
+    fn rv_take_filter_turn(&mut self) -> bool {
+        self.take_filter_turn()
+    }
+
     fn viewport_dimensions(&self) -> ViewportDimensions {
         ViewportDimensions {
             width: self.renderbuffer_width as u32,
@@ -1970,9 +2022,9 @@ impl RenderBackend for GlowRenderBackend {
         &mut self,
         clear: Color,
         commands: CommandList,
-        _cache_entries: Vec<BitmapCacheEntry>,
+        cache_entries: Vec<BitmapCacheEntry>,
     ) {
-        // `is_offscreen_supported` is false, so the core never produces cache entries.
+        self.render_cache_entries(cache_entries);
         self.begin_frame(clear);
         commands.execute(self);
         self.end_frame();

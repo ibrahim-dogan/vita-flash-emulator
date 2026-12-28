@@ -124,6 +124,12 @@ pub struct BitmapCache {
 
     /// Whether we warned that this bitmap was too large to be cached
     warned_for_oversize: bool,
+
+    /// RuffleVita: rises when the object changes and falls when it doesn't.
+    rv_heat: u8,
+
+    /// RuffleVita: changes too often to filter it each time.
+    rv_hot: bool,
 }
 
 impl BitmapCache {
@@ -143,6 +149,35 @@ impl BitmapCache {
             || self.source_width != source_width
             || self.source_height != source_height
             || self.bitmap.is_none()
+    }
+
+    /// RuffleVita: whether to filter this object, called once per frame. One
+    /// that changes for several frames goes without until it rests again.
+    fn rv_worth_filtering(&mut self, matrix: &Matrix, width: u16, height: u16) -> bool {
+        const HOT: u8 = 20;
+        let changed = self.matrix_a != matrix.a
+            || self.matrix_b != matrix.b
+            || self.matrix_c != matrix.c
+            || self.matrix_d != matrix.d
+            || self.source_width != width
+            || self.source_height != height;
+        self.rv_heat = if changed {
+            (self.rv_heat + 4).min(HOT)
+        } else {
+            self.rv_heat.saturating_sub(1)
+        };
+        if self.rv_heat == HOT {
+            self.rv_hot = true;
+            self.bitmap = None;
+        } else if self.rv_heat == 0 {
+            self.rv_hot = false;
+        }
+        if self.rv_hot {
+            (self.matrix_a, self.matrix_b) = (matrix.a, matrix.b);
+            (self.matrix_c, self.matrix_d) = (matrix.c, matrix.d);
+            (self.source_width, self.source_height) = (width, height);
+        }
+        !self.rv_hot
     }
 
     /// Clears any dirtiness and ensure there's an appropriately sized texture allocated
@@ -176,7 +211,7 @@ impl BitmapCache {
         } else {
             actual_width < 2880 && actual_height < 2880
         };
-        if renderer.is_offscreen_supported()
+        if (renderer.is_offscreen_supported() || renderer.rv_filter_limit().is_some())
             && actual_width > 0
             && actual_height > 0
             && acceptable_size
@@ -1024,6 +1059,17 @@ pub fn settle_lifecycle_dirty(obj: DisplayObject<'_>, unfinished: bool, child_di
     }
 }
 
+/// RuffleVita: the filters our renderer has.
+fn rv_supported(filter: &Filter) -> bool {
+    matches!(
+        filter,
+        Filter::BlurFilter(_)
+            | Filter::ColorMatrixFilter(_)
+            | Filter::DropShadowFilter(_)
+            | Filter::GlowFilter(_)
+    )
+}
+
 /// Whether `filter` leaves nothing of the object it is on.
 fn knocks_out(filter: &Filter) -> bool {
     match filter {
@@ -1044,13 +1090,6 @@ pub fn render_base<'gc>(
         // Skip rendering masks (unless we are rendering one explicitly).
         return;
     }
-    // RuffleVita: the renderer has no filters, and an object with a knockout
-    // filter is not itself visible, only its glow or shadow (Age of War 2 has
-    // black squares like this over its toolbar icons).
-    if !context.renderer.is_offscreen_supported() && this.filters().iter().any(knocks_out) {
-        return;
-    }
-
     if options.apply_transform {
         let transform = this.base().transform(options.apply_matrix);
         context.transform_stack.push(&transform);
@@ -1063,7 +1102,12 @@ pub fn render_base<'gc>(
         None
     };
 
-    let cache_info = if context.use_bitmap_cache && this.is_bitmap_cached() {
+    // RuffleVita: this backend keeps pictures of filtered objects only.
+    let filter_limit = context.renderer.rv_filter_limit();
+    let use_cache = context.use_bitmap_cache
+        && this.is_bitmap_cached()
+        && (filter_limit.is_none() || this.filters().iter().any(rv_supported));
+    let cache_info = if use_cache {
         let mut cache_info: Option<DrawCacheInfo> = None;
         let base_transform = context.transform_stack.transform();
         let bounds: Rectangle<Twips> = this.render_bounds_with_transform(
@@ -1074,7 +1118,7 @@ pub fn render_base<'gc>(
         let name = this.name();
         let mut filters: Vec<Filter> = this.filters().to_owned();
         let swf_version = this.swf_version();
-        filters.retain(|f| !f.impotent());
+        filters.retain(|f| !f.impotent() && (filter_limit.is_none() || rv_supported(f)));
 
         if let Some(cache) = &mut *this.base().bitmap_cache_mut() {
             let width = bounds.width().to_pixels().ceil().max(0.0);
@@ -1101,7 +1145,17 @@ pub fn render_base<'gc>(
                     y_max: filter_rect.y_max.to_pixels().ceil() as i32,
                 };
                 let draw_offset = Point::new(filter_rect.x_min, filter_rect.y_min);
-                if cache.is_dirty(&base_transform.matrix, width, height) {
+                let dirty = cache.is_dirty(&base_transform.matrix, width, height);
+                let filter = filter_limit.is_none_or(|(max_width, max_height)| {
+                    !filters.is_empty()
+                        && filter_rect.width() as u32 <= max_width
+                        && filter_rect.height() as u32 <= max_height
+                        && cache.rv_worth_filtering(&base_transform.matrix, width, height)
+                        && (!dirty || context.renderer.rv_take_filter_turn())
+                });
+                if !filter {
+                    cache_info = None;
+                } else if dirty {
                     cache.update(
                         context.renderer,
                         base_transform.matrix,
@@ -1210,6 +1264,10 @@ pub fn render_base<'gc>(
             },
             &options,
         );
+    } else if filter_limit.is_some() && this.filters().iter().any(knocks_out) {
+        // RuffleVita: an object with a knockout filter is not itself visible,
+        // only its glow or shadow, so without the filter there is nothing to
+        // draw (Age of War 2 has black squares like this over its icons).
     } else {
         if let Some(background) = this.opaque_background() {
             // This is intended for use with cacheAsBitmap, but can be set for non-cached objects too

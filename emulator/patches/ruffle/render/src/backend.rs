@@ -69,6 +69,17 @@ pub trait RenderBackend: Any {
         false
     }
 
+    /// RuffleVita: the largest object this backend filters, if it wants cache
+    /// entries only for objects with a filter it knows.
+    fn rv_filter_limit(&self) -> Option<(u32, u32)> {
+        None
+    }
+
+    /// RuffleVita: asks for a cache entry of a filtered object in this frame.
+    fn rv_take_filter_turn(&mut self) -> bool {
+        true
+    }
+
     fn submit_frame(
         &mut self,
         clear: swf::Color,
