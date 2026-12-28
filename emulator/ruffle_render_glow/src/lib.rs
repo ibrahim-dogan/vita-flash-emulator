@@ -402,6 +402,41 @@ pub struct GlowRenderBackend {
     filter_state: filters::FilterState,
 }
 
+/// RuffleVita: a session runs many games, each with a renderer of its own.
+impl Drop for GlowRenderBackend {
+    fn drop(&mut self) {
+        self.delete_filters();
+        let gl = self.gl.as_ref();
+        // SAFETY: these objects belong to this renderer alone.
+        unsafe {
+            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            gl.bind_vertex_array(None);
+            gl.delete_framebuffer(self.offscreen_framebuffer);
+            if let Some(stencil) = self.offscreen_stencil.take() {
+                gl.delete_renderbuffer(stencil);
+            }
+            if let Some(texture) = self.scratch_texture.take() {
+                gl.delete_texture(texture);
+            }
+            gl.delete_texture(self.ramp_atlas.texture);
+            for (vao, buffers) in [
+                (self.batch.vao, [self.batch.vertex_buffer, self.batch.index_buffer]),
+                (
+                    self.bitmap_batch.vao,
+                    [self.bitmap_batch.vertex_buffer, self.bitmap_batch.index_buffer],
+                ),
+                (
+                    self.gradient_batch.vao,
+                    [self.gradient_batch.vertex_buffer, self.gradient_batch.index_buffer],
+                ),
+            ] {
+                gl.delete_vertex_array(vao);
+                buffers.map(|buffer| gl.delete_buffer(buffer));
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 struct RegistryData {
     gl: Arc<glow::Context>,
