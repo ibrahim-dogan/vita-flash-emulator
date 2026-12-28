@@ -316,15 +316,18 @@ pub enum ClipEvent<'gc> {
 
 impl ClipEvent<'_> {
     /// Method names for button event handles.
-    pub const BUTTON_EVENT_METHODS: [&'static str; 7] = [
-        "onDragOver",
-        "onDragOut",
-        "onPress",
-        "onRelease",
-        "onReleaseOutside",
-        "onRollOut",
-        "onRollOver",
-    ];
+    /// The names of the handlers that put a movie clip in button mode.
+    pub fn button_event_methods<'gc>(ctx: &StringContext<'gc>) -> [AvmString<'gc>; 7] {
+        [
+            istr!(ctx, "onDragOver"),
+            istr!(ctx, "onDragOut"),
+            istr!(ctx, "onPress"),
+            istr!(ctx, "onRelease"),
+            istr!(ctx, "onReleaseOutside"),
+            istr!(ctx, "onRollOut"),
+            istr!(ctx, "onRollOver"),
+        ]
+    }
 
     pub const BUTTON_EVENT_FLAGS: ClipEventFlag = ClipEventFlag::from_bits_truncate(
         ClipEventFlag::DRAG_OUT.bits()

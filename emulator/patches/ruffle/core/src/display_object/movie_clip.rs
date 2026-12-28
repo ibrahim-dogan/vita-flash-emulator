@@ -2216,6 +2216,274 @@ impl<'gc> MovieClip<'gc> {
         self.0.drawing.get().map(|d| d.borrow())
     }
 
+    fn pick_avm1(
+        self,
+        context: &mut UpdateContext<'gc>,
+        point: Point<Twips>,
+        require_button_mode: bool,
+    ) -> Option<InteractiveObject<'gc>> {
+        // Don't do anything if run in an AVM2 context.
+        if self.movie().is_action_script_3() {
+            return None;
+        }
+
+        if self.visible() {
+            let this: InteractiveObject<'gc> = self.into();
+
+            if let Some(masker) = self.masker() {
+                // FIXME - should this really use `SKIP_INVISIBLE`? Avm2 doesn't.
+                if !masker.hit_test_shape(context, point, HitTestOptions::SKIP_INVISIBLE) {
+                    return None;
+                }
+            }
+
+            // In AVM2, mouse_enabled should only impact the ability to select the current clip
+            // but it should still be possible to select any children where child.mouse_enabled() is
+            // true.
+            // InteractiveObject.mouseEnabled:
+            // "Any children of this instance on the display list are not affected."
+            // RuffleVita: the bounds of all descendants cost much more than the
+            // check for button mode, which few clips are in.
+            if self.mouse_enabled() {
+                // This MovieClip operates in "button mode" if it has a mouse handler,
+                // either via on(..) or via property mc.onRelease, etc.
+                if self.is_button_mode(context) && self.world_bounds().contains(point) {
+                    let mut options = HitTestOptions::SKIP_INVISIBLE;
+                    options.set(HitTestOptions::SKIP_MASK, self.maskee().is_none());
+                    if self.hit_test_shape(context, point, options) {
+                        return Some(this);
+                    }
+                }
+            }
+
+            // Maybe we could skip recursing down at all if !world_bounds.contains(point),
+            // but a child button can have an invisible hit area outside the parent's bounds.
+            let mut hit_depth = 0;
+            let mut result = None;
+            let mut options = HitTestOptions::SKIP_INVISIBLE;
+            options.set(HitTestOptions::SKIP_MASK, self.maskee().is_none());
+            // AVM2 allows movie clips to receive mouse events without explicitly enabling button mode.
+            let check_non_interactive = !require_button_mode;
+
+            for child in self.iter_render_list().rev() {
+                if child.clip_depth() > 0 {
+                    if result.is_some() && child.clip_depth() >= hit_depth {
+                        if child.hit_test_shape(context, point, HitTestOptions::MOUSE_PICK) {
+                            return result;
+                        } else {
+                            result = None;
+                        }
+                    } else if result.is_none() {
+                        // RuffleVita: Flash Player still sends mouse events to
+                        // buttons inside a clip used as a timeline mask (Stick
+                        // War draws its "Start" button as a mask over a colour
+                        // fill, and it must stay clickable).
+                        if let Some(mask) = child.as_interactive() {
+                            if !child.movie().is_action_script_3() {
+                                result = mask.mouse_pick_avm1(context, point, require_button_mode);
+                                if result.is_some() {
+                                    hit_depth = child.depth();
+                                }
+                            }
+                        }
+                    }
+                } else if result.is_none() {
+                    if let Some(child) = child.as_interactive() {
+                        result = if !child.as_displayobject().movie().is_action_script_3() {
+                            child.mouse_pick_avm1(context, point, require_button_mode)
+                        } else {
+                            let avm2_result =
+                                child.mouse_pick_avm2(context, point, require_button_mode);
+                            if let Avm2MousePick::Hit(result) = avm2_result {
+                                Some(result)
+                            } else {
+                                None
+                            }
+                        }
+                    } else if check_non_interactive
+                        && self.mouse_enabled()
+                        && child.hit_test_shape(context, point, options)
+                    {
+                        result = Some(this);
+                    }
+
+                    if result.is_some() {
+                        hit_depth = child.depth();
+                    }
+                }
+            }
+
+            if result.is_some() {
+                return result;
+            }
+
+            // Check drawing, because this selects the current clip, it must have mouse enabled
+            if self.mouse_enabled() && check_non_interactive {
+                if let Some(drawing) = self.drawing() {
+                    let local_matrix = self.global_to_local_matrix()?;
+                    let point = local_matrix * point;
+                    if drawing.hit_test(point, &local_matrix) {
+                        return Some(this);
+                    }
+                }
+            }
+        }
+
+        None
+    }
+
+    fn pick_avm2(
+        self,
+        context: &mut UpdateContext<'gc>,
+        point: Point<Twips>,
+        require_button_mode: bool,
+    ) -> Avm2MousePick<'gc> {
+        // Don't do anything if run in an AVM1 context.
+        if !self.movie().is_action_script_3() {
+            return Avm2MousePick::Miss;
+        }
+
+        if self.visible() {
+            let this: InteractiveObject<'gc> = self.into();
+
+            if let Some(masker) = self.masker() {
+                if !masker.hit_test_shape(context, point, HitTestOptions::empty()) {
+                    return Avm2MousePick::Miss;
+                }
+            }
+
+            if self.maskee().is_some() {
+                // If we're masking another object, we can't be hit.
+                return Avm2MousePick::Miss;
+            }
+
+            // Maybe we could skip recursing down at all if !world_bounds.contains(point),
+            // but a child button can have an invisible hit area outside the parent's bounds.
+            let mut options = HitTestOptions::SKIP_INVISIBLE;
+            options.set(HitTestOptions::SKIP_MASK, self.maskee().is_none());
+
+            let mut found_propagate = None;
+
+            let mut clip_layers = self
+                .iter_render_list()
+                .flat_map(|child| {
+                    if child.clip_depth() > 0 {
+                        // Note - we intentionally use 'child.depth()' here insteado
+                        // of the position in the render list - this matches Flash's
+                        // behavior. The 'depth' value comes from the PlaceObject tag
+                        Some((child, (child.depth() + 1)..=(child.clip_depth())))
+                    } else {
+                        None
+                    }
+                })
+                .rev()
+                .peekable();
+
+            // Interactive children run first, followed by non-interactive children.
+            // Depth is considered within each group.
+
+            let interactive = self
+                .iter_render_list()
+                .rev()
+                .filter(|child| child.as_interactive().is_some());
+            let non_interactive = self
+                .iter_render_list()
+                .rev()
+                .filter(|child| child.as_interactive().is_none());
+
+            for child in interactive.into_iter().chain(non_interactive) {
+                // Mask children are not clickable
+                if child.clip_depth() > 0 || child.maskee().is_some() {
+                    continue;
+                }
+
+                let mut res = if let Some(child) = child.as_interactive() {
+                    if child.as_displayobject().movie().is_action_script_3() {
+                        child.mouse_pick_avm2(context, point, require_button_mode)
+                    } else {
+                        let avm1_result =
+                            child.mouse_pick_avm1(context, point, require_button_mode);
+                        if let Some(result) = avm1_result {
+                            Avm2MousePick::Hit(result)
+                        } else {
+                            Avm2MousePick::Miss
+                        }
+                    }
+                } else if child.hit_test_shape(context, point, options)
+                    && child
+                        .masker()
+                        .map(|mask| mask.hit_test_shape(context, point, options))
+                        .unwrap_or(true)
+                {
+                    if self.mouse_enabled() {
+                        Avm2MousePick::Hit(this)
+                    } else {
+                        Avm2MousePick::PropagateToParent
+                    }
+                } else {
+                    Avm2MousePick::Miss
+                };
+
+                while let Some((clip, clip_range)) = clip_layers.peek() {
+                    // This clip layer no longer applies to the remaining children (which all have lower depth values).
+                    // This is a rare case where we actually use 'child.depth()' in AVM2 - child.depth()
+                    // gets set from a PlaceObject tag, and may be *greater* than position in the render list.
+                    if *clip_range.start() > child.depth() {
+                        clip_layers.next();
+                        continue;
+                    }
+
+                    if clip_range.contains(&child.depth()) {
+                        // If the clip layer applies to the current child, check if the child is masked by the clip.
+                        // If the position isn't within the mask region, then treat this as a miss unconditionally.
+                        // We'll continue the outer loop over the children, as another child may be hit.
+                        if !matches!(res, Avm2MousePick::Miss)
+                            && !clip.hit_test_shape(context, point, options)
+                        {
+                            res = Avm2MousePick::Miss;
+                        }
+                    }
+                    break;
+                }
+
+                match res {
+                    Avm2MousePick::Hit(_) => {
+                        return res.combine_with_parent(self.into());
+                    }
+                    Avm2MousePick::PropagateToParent => {
+                        found_propagate = Some(res);
+                    }
+                    Avm2MousePick::Miss => {}
+                }
+            }
+
+            // A 'propagated' event from a child seems to have lower 'priority' than anything else.
+            if let Some(propagate) = found_propagate {
+                return propagate.combine_with_parent(self.into());
+            }
+
+            // Check drawing, because this selects the current clip, it must have mouse enabled
+            // RuffleVita: which few clips have, and the bounds are costly.
+            if let Some(drawing) = self.drawing() {
+                if self.world_bounds().contains(point) {
+                    let Some(local_matrix) = self.global_to_local_matrix() else {
+                        return Avm2MousePick::Miss;
+                    };
+                    let point = local_matrix * point;
+                    if drawing.hit_test(point, &local_matrix) {
+                        return if self.mouse_enabled() {
+                            Avm2MousePick::Hit(self.into())
+                        } else {
+                            Avm2MousePick::PropagateToParent
+                        };
+                    }
+                }
+            }
+        }
+
+        Avm2MousePick::Miss
+    }
+
     pub fn is_button_mode(self, context: &mut UpdateContext<'gc>) -> bool {
         if self.forced_button_mode()
             || self
@@ -2234,13 +2502,9 @@ impl<'gc> MovieClip<'gc> {
                 self.avm1_root(),
             );
 
-            ClipEvent::BUTTON_EVENT_METHODS
-                .iter()
-                .copied()
-                .any(|handler| {
-                    let handler = AvmString::new_utf8(activation.gc(), handler);
-                    object.has_property(&mut activation, handler)
-                })
+            ClipEvent::button_event_methods(&activation.context.strings)
+                .into_iter()
+                .any(|handler| object.has_property(&mut activation, handler))
         } else {
             false
         }
@@ -2907,114 +3171,10 @@ impl<'gc> TInteractiveObject<'gc> for MovieClip<'gc> {
         point: Point<Twips>,
         require_button_mode: bool,
     ) -> Option<InteractiveObject<'gc>> {
-        // Don't do anything if run in an AVM2 context.
-        if self.movie().is_action_script_3() {
-            return None;
-        }
-
-        if self.visible() {
-            let this: InteractiveObject<'gc> = self.into();
-            let local_matrix = self.global_to_local_matrix()?;
-
-            if let Some(masker) = self.masker() {
-                // FIXME - should this really use `SKIP_INVISIBLE`? Avm2 doesn't.
-                if !masker.hit_test_shape(context, point, HitTestOptions::SKIP_INVISIBLE) {
-                    return None;
-                }
-            }
-
-            // In AVM2, mouse_enabled should only impact the ability to select the current clip
-            // but it should still be possible to select any children where child.mouse_enabled() is
-            // true.
-            // InteractiveObject.mouseEnabled:
-            // "Any children of this instance on the display list are not affected."
-            if self.mouse_enabled() && self.world_bounds().contains(point) {
-                // This MovieClip operates in "button mode" if it has a mouse handler,
-                // either via on(..) or via property mc.onRelease, etc.
-                let is_button_mode = self.is_button_mode(context);
-
-                if is_button_mode {
-                    let mut options = HitTestOptions::SKIP_INVISIBLE;
-                    options.set(HitTestOptions::SKIP_MASK, self.maskee().is_none());
-                    if self.hit_test_shape(context, point, options) {
-                        return Some(this);
-                    }
-                }
-            }
-
-            // Maybe we could skip recursing down at all if !world_bounds.contains(point),
-            // but a child button can have an invisible hit area outside the parent's bounds.
-            let mut hit_depth = 0;
-            let mut result = None;
-            let mut options = HitTestOptions::SKIP_INVISIBLE;
-            options.set(HitTestOptions::SKIP_MASK, self.maskee().is_none());
-            // AVM2 allows movie clips to receive mouse events without explicitly enabling button mode.
-            let check_non_interactive = !require_button_mode;
-
-            for child in self.iter_render_list().rev() {
-                if child.clip_depth() > 0 {
-                    if result.is_some() && child.clip_depth() >= hit_depth {
-                        if child.hit_test_shape(context, point, HitTestOptions::MOUSE_PICK) {
-                            return result;
-                        } else {
-                            result = None;
-                        }
-                    } else if result.is_none() {
-                        // RuffleVita: Flash Player still sends mouse events to
-                        // buttons inside a clip used as a timeline mask (Stick
-                        // War draws its "Start" button as a mask over a colour
-                        // fill, and it must stay clickable).
-                        if let Some(mask) = child.as_interactive() {
-                            if !child.movie().is_action_script_3() {
-                                result = mask.mouse_pick_avm1(context, point, require_button_mode);
-                                if result.is_some() {
-                                    hit_depth = child.depth();
-                                }
-                            }
-                        }
-                    }
-                } else if result.is_none() {
-                    if let Some(child) = child.as_interactive() {
-                        result = if !child.as_displayobject().movie().is_action_script_3() {
-                            child.mouse_pick_avm1(context, point, require_button_mode)
-                        } else {
-                            let avm2_result =
-                                child.mouse_pick_avm2(context, point, require_button_mode);
-                            if let Avm2MousePick::Hit(result) = avm2_result {
-                                Some(result)
-                            } else {
-                                None
-                            }
-                        }
-                    } else if check_non_interactive
-                        && self.mouse_enabled()
-                        && child.hit_test_shape(context, point, options)
-                    {
-                        result = Some(this);
-                    }
-
-                    if result.is_some() {
-                        hit_depth = child.depth();
-                    }
-                }
-            }
-
-            if result.is_some() {
-                return result;
-            }
-
-            // Check drawing, because this selects the current clip, it must have mouse enabled
-            if self.mouse_enabled() && check_non_interactive {
-                let point = local_matrix * point;
-                if let Some(drawing) = self.drawing() {
-                    if drawing.hit_test(point, &local_matrix) {
-                        return Some(this);
-                    }
-                }
-            }
-        }
-
-        None
+        // A clip with zero scale can't be hit. RuffleVita: checked for hits
+        // only, as it takes the matrices of all ancestors.
+        self.pick_avm1(context, point, require_button_mode)
+            .filter(|_| self.global_to_local_matrix().is_some())
     }
 
     fn mouse_pick_avm2(
@@ -3023,148 +3183,12 @@ impl<'gc> TInteractiveObject<'gc> for MovieClip<'gc> {
         point: Point<Twips>,
         require_button_mode: bool,
     ) -> Avm2MousePick<'gc> {
-        // Don't do anything if run in an AVM1 context.
-        if !self.movie().is_action_script_3() {
-            return Avm2MousePick::Miss;
+        // As in `mouse_pick_avm1`.
+        match self.pick_avm2(context, point, require_button_mode) {
+            Avm2MousePick::Miss => Avm2MousePick::Miss,
+            _ if self.global_to_local_matrix().is_none() => Avm2MousePick::Miss,
+            hit => hit,
         }
-
-        if self.visible() {
-            let this: InteractiveObject<'gc> = self.into();
-            let Some(local_matrix) = self.global_to_local_matrix() else {
-                return Avm2MousePick::Miss;
-            };
-
-            if let Some(masker) = self.masker() {
-                if !masker.hit_test_shape(context, point, HitTestOptions::empty()) {
-                    return Avm2MousePick::Miss;
-                }
-            }
-
-            if self.maskee().is_some() {
-                // If we're masking another object, we can't be hit.
-                return Avm2MousePick::Miss;
-            }
-
-            // Maybe we could skip recursing down at all if !world_bounds.contains(point),
-            // but a child button can have an invisible hit area outside the parent's bounds.
-            let mut options = HitTestOptions::SKIP_INVISIBLE;
-            options.set(HitTestOptions::SKIP_MASK, self.maskee().is_none());
-
-            let mut found_propagate = None;
-
-            let mut clip_layers = self
-                .iter_render_list()
-                .flat_map(|child| {
-                    if child.clip_depth() > 0 {
-                        // Note - we intentionally use 'child.depth()' here insteado
-                        // of the position in the render list - this matches Flash's
-                        // behavior. The 'depth' value comes from the PlaceObject tag
-                        Some((child, (child.depth() + 1)..=(child.clip_depth())))
-                    } else {
-                        None
-                    }
-                })
-                .rev()
-                .peekable();
-
-            // Interactive children run first, followed by non-interactive children.
-            // Depth is considered within each group.
-
-            let interactive = self
-                .iter_render_list()
-                .rev()
-                .filter(|child| child.as_interactive().is_some());
-            let non_interactive = self
-                .iter_render_list()
-                .rev()
-                .filter(|child| child.as_interactive().is_none());
-
-            for child in interactive.into_iter().chain(non_interactive) {
-                // Mask children are not clickable
-                if child.clip_depth() > 0 || child.maskee().is_some() {
-                    continue;
-                }
-
-                let mut res = if let Some(child) = child.as_interactive() {
-                    if child.as_displayobject().movie().is_action_script_3() {
-                        child.mouse_pick_avm2(context, point, require_button_mode)
-                    } else {
-                        let avm1_result =
-                            child.mouse_pick_avm1(context, point, require_button_mode);
-                        if let Some(result) = avm1_result {
-                            Avm2MousePick::Hit(result)
-                        } else {
-                            Avm2MousePick::Miss
-                        }
-                    }
-                } else if child.hit_test_shape(context, point, options)
-                    && child
-                        .masker()
-                        .map(|mask| mask.hit_test_shape(context, point, options))
-                        .unwrap_or(true)
-                {
-                    if self.mouse_enabled() {
-                        Avm2MousePick::Hit(this)
-                    } else {
-                        Avm2MousePick::PropagateToParent
-                    }
-                } else {
-                    Avm2MousePick::Miss
-                };
-
-                while let Some((clip, clip_range)) = clip_layers.peek() {
-                    // This clip layer no longer applies to the remaining children (which all have lower depth values).
-                    // This is a rare case where we actually use 'child.depth()' in AVM2 - child.depth()
-                    // gets set from a PlaceObject tag, and may be *greater* than position in the render list.
-                    if *clip_range.start() > child.depth() {
-                        clip_layers.next();
-                        continue;
-                    }
-
-                    if clip_range.contains(&child.depth()) {
-                        // If the clip layer applies to the current child, check if the child is masked by the clip.
-                        // If the position isn't within the mask region, then treat this as a miss unconditionally.
-                        // We'll continue the outer loop over the children, as another child may be hit.
-                        if !clip.hit_test_shape(context, point, options) {
-                            res = Avm2MousePick::Miss;
-                        }
-                    }
-                    break;
-                }
-
-                match res {
-                    Avm2MousePick::Hit(_) => {
-                        return res.combine_with_parent(self.into());
-                    }
-                    Avm2MousePick::PropagateToParent => {
-                        found_propagate = Some(res);
-                    }
-                    Avm2MousePick::Miss => {}
-                }
-            }
-
-            // A 'propagated' event from a child seems to have lower 'priority' than anything else.
-            if let Some(propagate) = found_propagate {
-                return propagate.combine_with_parent(self.into());
-            }
-
-            // Check drawing, because this selects the current clip, it must have mouse enabled
-            if self.world_bounds().contains(point) {
-                let point = local_matrix * point;
-
-                if let Some(drawing) = self.drawing() {
-                    if drawing.hit_test(point, &local_matrix) {
-                        return if self.mouse_enabled() {
-                            Avm2MousePick::Hit(self.into())
-                        } else {
-                            Avm2MousePick::PropagateToParent
-                        };
-                    }
-                }
-            }
-        }
-
-        Avm2MousePick::Miss
     }
 
     fn mouse_cursor(self, context: &mut UpdateContext<'gc>) -> MouseCursor {
