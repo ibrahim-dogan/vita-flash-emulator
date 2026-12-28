@@ -59,6 +59,54 @@ pub struct ArrayObjectData<'gc> {
     array: RefLock<ArrayStorage<'gc>>,
 }
 
+/// RuffleVita: where compiled code finds the elements of a dense array, as
+/// offsets from the object's data. Rust doesn't promise a layout, so it's
+/// looked up in an array of known contents.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ArrayLayout {
+    /// 0 for a dense array, 1 for a sparse one.
+    pub tag: u32,
+    pub elements: u32,
+    pub len: u32,
+}
+
+impl ArrayLayout {
+    pub(crate) fn find(activation: &mut Activation<'_, '_>) -> Option<Self> {
+        let words = |array: ArrayObject<'_>| {
+            let start = array.0.array.as_ptr().cast::<std::mem::MaybeUninit<u32>>();
+            let offset = start as usize - Gc::as_ptr(array.0) as usize;
+            let count = size_of::<ArrayStorage<'_>>() / 4;
+            // SAFETY: inside the storage; words are only compared.
+            let words: Vec<u32> = (0..count).map(|i| unsafe { start.add(i).read().assume_init() }).collect();
+            (offset as u32, words)
+        };
+        let mut storage = Vec::with_capacity(5);
+        storage.extend([Some(Value::Null), None, Some(Value::Null)]);
+        let elements = storage.as_ptr() as usize as u32;
+        // SAFETY: the vector has three elements of four words.
+        let hole = unsafe { storage.as_ptr().add(1).cast::<u32>().read() };
+        if size_of::<Option<Value<'_>>>() != 16 || hole != u32::MAX {
+            return None;
+        }
+        let dense = ArrayStorage::Dense { storage, occupied_count: 2 };
+        let (offset, dense) = words(ArrayObject::from_storage(activation, dense));
+        let sparse = ArrayStorage::Sparse { storage: Default::default(), length: 7 };
+        let (_, sparse) = words(ArrayObject::from_storage(activation, sparse));
+        let find = |word: u32| {
+            let mut found = (0..dense.len()).filter(|&i| dense[i] == word);
+            found.next().filter(|_| found.next().is_none())
+        };
+        if (dense[0], sparse[0]) != (0, 1) {
+            return None;
+        }
+        Some(Self {
+            tag: offset,
+            elements: offset + find(elements)? as u32 * 4,
+            len: offset + find(3)? as u32 * 4,
+        })
+    }
+}
+
 impl<'gc> ArrayObject<'gc> {
     /// Construct an empty array.
     pub fn empty(activation: &mut Activation<'_, 'gc>) -> ArrayObject<'gc> {

@@ -75,6 +75,7 @@ mod worker_object;
 mod xml_list_object;
 mod xml_object;
 
+pub(crate) use crate::avm2::object::array_object::ArrayLayout;
 pub use crate::avm2::object::array_object::{array_allocator, ArrayObject, ArrayObjectWeak};
 pub use crate::avm2::object::bitmapdata_object::{
     bitmap_data_allocator, BitmapDataObject, BitmapDataObjectWeak,

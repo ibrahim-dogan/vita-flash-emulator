@@ -212,6 +212,10 @@ impl Asm {
     pub fn dp(&mut self, op: Dp, rd: Reg, rn: Reg, rm: Reg) {
         self.dp_c(Cond::Al, op, rd, rn, rm);
     }
+    /// `add rd, rn, rm, lsl #amount`
+    pub fn add_lsl(&mut self, rd: Reg, rn: Reg, rm: Reg, amount: u32) {
+        self.emit(0xE080_0000 | u32::from(rn) << 16 | u32::from(rd) << 12 | (amount & 31) << 7 | u32::from(rm));
+    }
     /// `op rd, rn, rm, asr #31`
     pub fn dp_asr31(&mut self, op: Dp, rd: Reg, rn: Reg, rm: Reg) {
         let s = u32::from(op.sets_only_flags());

@@ -30,7 +30,7 @@ mod types;
 
 use crate::avm2::activation::Activation;
 use crate::avm2::method::Method;
-use crate::avm2::object::{script_object_jit_layout as object_layout, Object, TObject};
+use crate::avm2::object::{script_object_jit_layout as object_layout, ArrayLayout, ArrayObject, Object, TObject};
 use crate::avm2::op::Op;
 use crate::avm2::value::Value;
 use crate::avm2::Error;
@@ -127,6 +127,8 @@ struct Layout {
     xml_tag: u32,
     xml_list_tag: u32,
     script_tag: u32,
+    array_tag: u32,
+    array: Option<ArrayLayout>,
 }
 
 /// What went wrong with the guesses at one op.
@@ -433,6 +435,15 @@ fn layout(act: &mut Activation<'_, '_>) -> Result<Layout, String> {
     if !ok {
         return Err("unexpected value layout".into());
     }
+    static ARRAY: std::sync::OnceLock<(u32, Option<ArrayLayout>)> = std::sync::OnceLock::new();
+    let (array_tag, array) = *ARRAY.get_or_init(|| {
+        let object: Object<'_> = ArrayObject::empty(act).into();
+        let layout = ArrayLayout::find(act);
+        if config().log {
+            eprintln!("JIT: arrays {layout:?}");
+        }
+        (value_words(object.into())[1], layout)
+    });
     Ok(Layout {
         slots: header + object_layout::SLOTS as u32,
         vtable: header + object_layout::VTABLE as u32,
@@ -440,6 +451,8 @@ fn layout(act: &mut Activation<'_, '_>) -> Result<Layout, String> {
         xml_tag: object_layout::XML_TAG,
         xml_list_tag: object_layout::XML_LIST_TAG,
         script_tag: object_layout::SCRIPT_TAG,
+        array_tag,
+        array: array.map(|a| ArrayLayout { tag: header + a.tag, elements: header + a.elements, len: header + a.len }),
     })
 }
 

@@ -1053,6 +1053,7 @@ impl<'a, 'gc> Gen<'a, 'gc> {
                 let e = Ent { kind: Kind::Local(index), ty: self.types[index as usize] };
                 self.get_slot(e, slot);
             }
+            Op::GetPropertyFast { multiname } if !multiname.has_lazy_ns() && self.on(MASK_MISC) => return self.get_element(),
             Op::GetSlot { index } => {
                 if !self.on(MASK_SLOTS) || self.mode() >= 2 || !is_object_like(top(self, 0)) {
                     return false;
@@ -1430,6 +1431,82 @@ impl<'a, 'gc> Gen<'a, 'gc> {
     pub(super) fn get_slot(&mut self, e: Ent, slot: u32) {
         let r = self.slots_of(e, slot);
         self.push(Kind::Ref(r, slot * 16), Ty::Any);
+    }
+
+    /// The number `e` as an array index, or anything over `i32::MAX` if it's
+    /// negative.
+    fn to_index(&mut self, e: Ent) -> Reg {
+        if e.ty.is_int() {
+            return self.to_int(e);
+        }
+        let slow = self.slow();
+        let (r, ok) = (self.alloc_i(), self.asm.label());
+        let d = if e.ty == Ty::Num {
+            self.to_f64(e, false)
+        } else {
+            let (base, off) = self.mem_of(e).expect("untyped values are in memory");
+            self.cmp_tag(base, off, TAG_INTEGER);
+            self.asm.ldr(r, base, off + 4);
+            self.asm.b(Cond::Eq, ok);
+            self.asm.dp_imm(Dp::Cmp, 0, 0, TAG_NUMBER);
+            self.asm.b(Cond::Ne, slow);
+            self.asm.vldr(0, base, off + 8);
+            0
+        };
+        self.asm.vcvt_s32_f64(2, d);
+        self.asm.vcvt_f64_s32(2, 2);
+        self.asm.vcmp(d, 2);
+        self.asm.vmrs();
+        self.asm.b(Cond::Ne, slow);
+        self.asm.vcvt_s32_f64(2, d);
+        self.asm.vmov_r_s(r, 2);
+        self.asm.bind(ok);
+        r
+    }
+
+    /// `array[index]` of a dense array; everything else is left to the helper.
+    fn get_element(&mut self) -> bool {
+        let Some(array) = self.layout.array else { return false };
+        let [.., object, index] = self.stack[..] else { return false };
+        let is_index = index.ty.is_numeric() || index.ty == Ty::Any;
+        if self.mode() == MODE_HELPER
+            || !is_object_like(object)
+            || matches!(object.kind, Kind::Const(_))
+            || !is_index
+            || index.ty == Ty::Any && matches!(index.kind, Kind::Const(_))
+        {
+            return false;
+        }
+        self.pop();
+        self.pop();
+        let index = self.cached(index);
+        self.pin(index);
+        let slow = self.slow();
+        let i = self.to_index(index);
+        self.pins_i |= 1 << i;
+        let r = self.alloc_i();
+        let (base, off) = self.mem_of(object).expect("objects are in memory");
+        if object.ty != Ty::Obj {
+            self.cmp_tag(base, off, TAG_OBJECT);
+            self.asm.b(Cond::Ne, slow);
+        }
+        self.cmp_tag(base, off + 4, self.layout.array_tag);
+        self.asm.b(Cond::Ne, slow);
+        self.asm.ldr(0, base, off + 8);
+        self.asm.ldr(LR, 0, array.tag);
+        self.asm.dp_imm(Dp::Cmp, 0, LR, 0);
+        self.asm.b(Cond::Ne, slow);
+        self.asm.ldr(LR, 0, array.len);
+        self.asm.dp(Dp::Cmp, 0, i, LR);
+        self.asm.b(Cond::Hs, slow);
+        self.asm.ldr(r, 0, array.elements);
+        self.asm.add_lsl(r, r, i, 4);
+        // A hole?
+        self.asm.ldr(0, r, 0);
+        self.asm.dp_imm(Dp::Cmn, 0, 0, 1);
+        self.asm.b(Cond::Eq, slow);
+        self.push(Kind::Ref(r, 0), Ty::Any);
+        true
     }
 
     pub(super) fn set_slot(&mut self, slot: u32) -> bool {
