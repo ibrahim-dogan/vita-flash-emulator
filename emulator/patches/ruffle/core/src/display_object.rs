@@ -1163,7 +1163,10 @@ pub fn render_base<'gc>(
 
     // RuffleVita: this backend keeps pictures of filtered objects only.
     let filter_limit = context.renderer.rv_filter_limit();
-    let use_cache = context.use_bitmap_cache
+    // `BitmapData.draw` gets a picture of its own of each: the one for the
+    // screen may have another size, and be out of date.
+    let in_draw = context.is_offscreen && !context.use_bitmap_cache && filter_limit.is_some();
+    let use_cache = (context.use_bitmap_cache || in_draw)
         && this.is_bitmap_cached()
         && (filter_limit.is_none() || this.filters().iter().any(rv_supported));
     let cache_info = if use_cache {
@@ -1179,7 +1182,14 @@ pub fn render_base<'gc>(
         let swf_version = this.swf_version();
         filters.retain(|f| !f.impotent() && (filter_limit.is_none() || rv_supported(f)));
 
-        if let Some(cache) = &mut *this.base().bitmap_cache_mut() {
+        let mut own_cache = in_draw.then(BitmapCache::default);
+        let base = this.base();
+        let mut kept_cache = (!in_draw).then(|| base.bitmap_cache_mut());
+        let cache = match &mut kept_cache {
+            Some(cache) => cache.as_mut(),
+            None => own_cache.as_mut(),
+        };
+        if let Some(cache) = cache {
             let width = bounds.width().to_pixels().ceil().max(0.0);
             let height = bounds.height().to_pixels().ceil().max(0.0);
             if width <= u16::MAX as f64 && height <= u16::MAX as f64 {
@@ -1191,7 +1201,8 @@ pub fn render_base<'gc>(
                     y_min: Twips::ZERO,
                     y_max: Twips::from_pixels_i32(height as i32),
                 };
-                let stage_matrix = context.stage.view_matrix();
+                let stage_matrix =
+                    if in_draw { Matrix::IDENTITY } else { context.stage.view_matrix() };
                 for filter in &mut filters {
                     // Scaling is done by *stage view matrix* only, nothing in-between
                     filter.scale(stage_matrix.a, stage_matrix.d);
@@ -1211,8 +1222,15 @@ pub fn render_base<'gc>(
                     }
                     let fits = filter_rect.width() as u32 <= max_width
                         && filter_rect.height() as u32 <= max_height;
+                    if in_draw {
+                        return if fits && context.renderer.rv_take_filter_turn(true) {
+                            FilterPlan::Fresh
+                        } else {
+                            FilterPlan::Unfiltered
+                        };
+                    }
                     cache.rv_plan(&matrix, (width, height), fits, || {
-                        context.renderer.rv_take_filter_turn()
+                        context.renderer.rv_take_filter_turn(false)
                     })
                 });
                 let dirty = match plan {
@@ -1311,7 +1329,7 @@ pub fn render_base<'gc>(
                 library: context.library,
                 transform_stack: &mut transform_stack,
                 is_offscreen: true,
-                use_bitmap_cache: true,
+                use_bitmap_cache: !in_draw,
                 stage: context.stage,
             };
             this.render_self(&mut offscreen_context);

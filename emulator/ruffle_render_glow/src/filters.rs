@@ -14,6 +14,11 @@ pub(crate) const FILTER_SIZE: (u32, u32) = (1024, 512);
 /// Filtered pictures made in one frame; other objects wait their turn, drawn
 /// without the filter.
 const PER_FRAME: u32 = 4;
+/// Filtered pictures `BitmapData.draw` may make at once, and how many more
+/// with each frame. Bloons TD 5 makes 383 for a level; Endless War 5 wants
+/// 19200, which would take minutes, and draws the rest without its shadows.
+const IN_DRAWS: u32 = 800;
+const IN_DRAWS_PER_FRAME: u32 = 4;
 /// Memory for the targets.
 const TARGET_BYTES: usize = 3 * FILTER_SIZE.0 as usize * FILTER_SIZE.1 as usize * 4;
 
@@ -91,6 +96,8 @@ pub(crate) struct FilterState {
     /// `None` before the first filter, `Some(None)` if filters don't work here.
     filters: Option<Option<Filters>>,
     started: u32,
+    /// Pictures made for `BitmapData.draw`, less those allowed since.
+    drawn: u32,
 }
 
 impl Filters {
@@ -317,10 +324,24 @@ const IDENTITY: [f32; 20] = [
 
 impl GlowRenderBackend {
     /// Whether the core may have one more object filtered this frame.
-    pub(crate) fn take_filter_turn(&mut self) -> bool {
-        if self.filter_state.started >= PER_FRAME {
+    /// Those for `BitmapData.draw` count separately.
+    pub(crate) fn take_filter_turn(&mut self, in_draw: bool) -> bool {
+        if in_draw {
+            if self.filter_state.drawn >= IN_DRAWS || !self.prepare_filters() {
+                return false;
+            }
+            self.filter_state.drawn += 1;
+            return true;
+        }
+        if self.filter_state.started >= PER_FRAME || !self.prepare_filters() {
             return false;
         }
+        self.filter_state.started += 1;
+        true
+    }
+
+    /// Whether there are targets and programs to filter with.
+    fn prepare_filters(&mut self) -> bool {
         let gl = self.gl.clone();
         let filters = self.filter_state.filters.get_or_insert_with(|| {
             if gpu_free().is_some_and(|free| free < TARGET_BYTES + 2 * KEEP_FREE) {
@@ -331,19 +352,24 @@ impl GlowRenderBackend {
                 .inspect_err(|e| log::error!(target: "rufflevita", "No filters: {e}"))
                 .ok()
         });
-        if filters.is_none() {
-            return false;
-        }
-        self.filter_state.started += 1;
-        true
+        filters.is_some()
     }
 
     /// Draws and filters what the core wants to keep.
     pub(crate) fn render_cache_entries(&mut self, entries: Vec<BitmapCacheEntry>) {
         self.filter_state.started = 0;
-        if entries.is_empty() {
-            return;
+        self.filter_state.drawn = self.filter_state.drawn.saturating_sub(IN_DRAWS_PER_FRAME);
+        if !entries.is_empty() {
+            self.filter_entries(entries);
         }
+    }
+
+    /// Same, but in the middle of a frame.
+    pub(crate) fn render_now(&mut self, entries: Vec<BitmapCacheEntry>) {
+        self.filter_entries(entries);
+    }
+
+    fn filter_entries(&mut self, entries: Vec<BitmapCacheEntry>) {
         let Some(Some(filters)) = self.filter_state.filters.take() else {
             return;
         };

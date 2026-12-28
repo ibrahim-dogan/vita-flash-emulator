@@ -1,5 +1,6 @@
 pub mod bitmap_data;
 pub mod cpu_draw;
+pub mod cpu_filter;
 pub mod operations;
 pub mod turbulence;
 

@@ -7,6 +7,7 @@ use crate::bitmap::bitmap_data::{
     LehmerRng, ThresholdOperation,
 };
 use crate::bitmap::cpu_draw;
+use crate::bitmap::cpu_filter;
 use crate::bitmap::turbulence::{Noise, Turbulence};
 use crate::context::{RenderContext, UpdateContext};
 use crate::display_object::{RenderOptions, TDisplayObject};
@@ -1306,6 +1307,38 @@ pub fn copy_pixels_with_alpha_source<'gc>(
     write.set_cpu_dirty(context.gc(), dirty_region);
 }
 
+/// RuffleVita: replaces `dest_region` by the filtered `source_region`.
+fn filter_on_cpu<'gc>(
+    context: &mut UpdateContext<'gc>,
+    target: BitmapData<'gc>,
+    source: BitmapData<'gc>,
+    source_region: PixelRegion,
+    dest_region: PixelRegion,
+    filter: &Filter,
+) {
+    let (width, height) = (dest_region.width() as usize, dest_region.height() as usize);
+    let mut picture = cpu_filter::Picture { width, height, pixels: Vec::with_capacity(width * height) };
+    {
+        let read = source.read_area(source_region, context.renderer);
+        for y in 0..height as u32 {
+            picture.pixels.extend((0..width as u32).map(|x| {
+                let c = read.get_pixel32_raw(source_region.x_min + x, source_region.y_min + y);
+                [c.red(), c.green(), c.blue(), c.alpha()]
+            }));
+        }
+    }
+    cpu_filter::apply(&mut picture, filter);
+
+    let mut write = target.sync(context.renderer).borrow_mut(context.gc());
+    let transparency = write.transparency();
+    for (y, row) in (dest_region.y_min..).zip(picture.pixels.chunks_exact(width)) {
+        for (x, &[r, g, b, a]) in (dest_region.x_min..).zip(row) {
+            write.set_pixel32_raw(x, y, Color::rgba(r, g, b, if transparency { a } else { 255 }));
+        }
+    }
+    write.set_cpu_dirty(context.gc(), dest_region);
+}
+
 pub fn apply_filter<'gc>(
     context: &mut UpdateContext<'gc>,
     target: BitmapData<'gc>,
@@ -1337,6 +1370,11 @@ pub fn apply_filter<'gc>(
         );
 
         if dest_region.width() == 0 || dest_region.height() == 0 {
+            return;
+        }
+
+        if cpu_filter::supports(&filter) {
+            filter_on_cpu(context, target, source, source_region, dest_region, &filter);
             return;
         }
 
@@ -1650,7 +1688,14 @@ pub fn draw<'gc>(
     quality: StageQuality,
 ) -> Result<(), BitmapDataDrawError> {
     // Calculate the maximum potential area that this draw call will affect
-    let bounds = transform.matrix * source.bounds();
+    let mut bounds = transform.matrix * source.bounds();
+    if let IBitmapDrawable::DisplayObject(object) = &source {
+        // RuffleVita: filters reach further.
+        if context.renderer.rv_filter_limit().is_some() {
+            let filtered = object.render_bounds_with_transform(&transform.matrix, true, &Matrix::IDENTITY);
+            bounds = bounds.union(&filtered);
+        }
+    }
     let mut dirty_region = PixelRegion::from(bounds);
     dirty_region.clamp(target.width(), target.height());
     if dirty_region.width() == 0 || dirty_region.height() == 0 {
@@ -1823,10 +1868,10 @@ pub fn draw<'gc>(
         dirty_region.union(old);
     }
 
-    assert!(
-        cache_draws.is_empty(),
-        "BitmapData.draw() should not use cacheAsBitmap"
-    );
+    // RuffleVita: the pictures of filtered objects, drawn below.
+    if !cache_draws.is_empty() {
+        context.renderer.rv_render_cache_entries(cache_draws);
+    }
     let image = context
         .renderer
         .render_offscreen(handle, commands, quality, dirty_region);

@@ -75,10 +75,14 @@ pub trait RenderBackend: Any {
         None
     }
 
-    /// RuffleVita: asks for a cache entry of a filtered object in this frame.
-    fn rv_take_filter_turn(&mut self) -> bool {
+    /// RuffleVita: asks for a cache entry of a filtered object in this frame,
+    /// or for `BitmapData.draw`, which can't wait for the next one.
+    fn rv_take_filter_turn(&mut self, _in_draw: bool) -> bool {
         true
     }
+
+    /// RuffleVita: draws and filters `entries` now, for `BitmapData.draw`.
+    fn rv_render_cache_entries(&mut self, _entries: Vec<BitmapCacheEntry>) {}
 
     fn submit_frame(
         &mut self,

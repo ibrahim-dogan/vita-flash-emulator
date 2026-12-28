@@ -2271,8 +2271,14 @@ impl RenderBackend for GlowRenderBackend {
         Some(filters::FILTER_SIZE)
     }
 
-    fn rv_take_filter_turn(&mut self) -> bool {
-        self.take_filter_turn()
+    fn rv_take_filter_turn(&mut self, in_draw: bool) -> bool {
+        self.take_filter_turn(in_draw)
+    }
+
+    fn rv_render_cache_entries(&mut self, entries: Vec<BitmapCacheEntry>) {
+        self.flush_batch();
+        relieve_gpu();
+        self.render_now(entries);
     }
 
     fn viewport_dimensions(&self) -> ViewportDimensions {
