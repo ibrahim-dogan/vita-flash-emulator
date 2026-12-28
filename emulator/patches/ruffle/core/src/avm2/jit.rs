@@ -14,11 +14,13 @@
 //!   one that's compiled wrongly).
 //! - `RUFFLEVITA_JIT_MASK=bits`: which groups of fast paths to use.
 //! - `RUFFLEVITA_JIT_LEAVES=0`: call tiny methods the usual way (see `leaf`).
+//! - `RUFFLEVITA_JIT_BODIES=0`: inline only the tiniest methods (see `body`).
 //! - `RUFFLEVITA_JIT_WATCH=n`: calls to watch per call site before inlining (default 32).
 //! - `RUFFLEVITA_JIT_AOT=1`: methods with AOT code keep it.
 //! - `RUFFLEVITA_JIT_LOG=1`: log every method.
 
 mod asm;
+pub(crate) mod body;
 mod codegen;
 mod inline;
 pub(crate) mod leaf;
@@ -54,6 +56,7 @@ struct Config {
     mask: u32,
     leaves: bool,
     watch: u32,
+    bodies: bool,
     log: bool,
 }
 
@@ -68,6 +71,7 @@ fn config() -> &'static Config {
             mask: var("RUFFLEVITA_JIT_MASK").unwrap_or(u32::MAX),
             leaves: var("RUFFLEVITA_JIT_LEAVES") != Some(0),
             watch: var("RUFFLEVITA_JIT_WATCH").unwrap_or(32),
+            bodies: var("RUFFLEVITA_JIT_BODIES") != Some(0),
             log: var("RUFFLEVITA_JIT_LOG").is_some_and(|v| v != 0),
         }
     })
@@ -84,10 +88,11 @@ pub fn summary() -> Option<String> {
     enabled().then(|| {
         let failure = rt::failure().map(|(call, code)| format!(", {call} {code:#x}")).unwrap_or_default();
         format!(
-            "JIT {} compiled, {} not, {} KB, {} deopts{failure}",
+            "JIT {} compiled, {} not, {} of {} KB, {} deopts{failure}",
             COMPILED.load(Ordering::Relaxed),
             REFUSED.load(Ordering::Relaxed),
             rt::code_size() / 1024,
+            rt::code_room() / 1024,
             DEOPTS.load(Ordering::Relaxed),
         )
     })
@@ -130,6 +135,8 @@ struct Site {
     /// 0: guess numbers are `Number`s; 1: guess they're `Integer`s;
     /// 2: don't guess (additions etc.: see `codegen::MODE_MIXED`).
     mode: u8,
+    /// It's an addition etc., where `mode` 1 has a meaning.
+    arithmetic: bool,
     /// For a call: the receivers' vtable, as an index in `Avm2::jit_vtables`.
     vtable: Option<u32>,
 }
@@ -158,6 +165,13 @@ pub struct Compiled {
     seen: RefCell<HashMap<u32, Seen>>,
     /// Whether it may be worth inlining.
     tiny: bool,
+    /// Whether `body` may inline it.
+    inlinable: bool,
+    /// The method's ops and those of inlined bodies, if there are any: what
+    /// its code's op indices refer to.
+    ops: Option<Box<[Op<'static>]>>,
+    pub(crate) real_ops: usize,
+    pub(crate) inlined: Box<[body::Inlined<'static>]>,
     pub(crate) num_locals: usize,
     pub(crate) frame_size: usize,
     /// If a call needs nothing but its declared arguments, as many as these.
@@ -178,11 +192,27 @@ pub(crate) fn compiled(method: Method<'_>) -> Option<&'static Compiled> {
     (!compiled.stale.get()).then_some(compiled)
 }
 
+/// Like `compiled`, even if the code is about to be replaced.
+fn any_compiled(method: Method<'_>) -> Option<&'static Compiled> {
+    let state = method.jit_state().get();
+    // SAFETY: as in `compiled`.
+    (state > NEVER).then(|| unsafe { &*(state as *const Compiled) })
+}
+
 impl Compiled {
-    fn note_deopt(&self, ip: u32) {
+    /// The method's own op that `ip` is, or is inlined in.
+    pub(crate) fn real_ip(&self, mut ip: usize) -> usize {
+        while let Some(i) = body::find(&self.inlined, ip) {
+            ip = i.parent;
+        }
+        ip
+    }
+
+    fn note_deopt(&self, ip: u32, op: &Op<'_>) {
         DEOPTS.fetch_add(1, Ordering::Relaxed);
         let mut sites = self.sites.borrow_mut();
-        let site = sites.entry(ip).or_default();
+        let site = sites.entry(body::site_key(&self.inlined, ip as usize)).or_default();
+        site.arithmetic = matches!(op, Op::Add | Op::Subtract | Op::Multiply);
         site.deopts = site.deopts.saturating_add(1);
         if site.deopts >= DEOPTS_PER_SITE && self.version < MAX_VERSIONS && !self.last.get() {
             self.stale.set(true);
@@ -200,7 +230,7 @@ pub(crate) fn watch<'gc>(act: &mut Activation<'_, 'gc>, compiled: &Compiled, ip:
         Value::Object(object) => Some(object.vtable()),
         _ => None,
     };
-    let tiny = vtable.is_some_and(|v| v.get_full_method(index).and_then(|m| self::compiled(m.method)).is_some_and(|c| c.tiny));
+    let tiny = vtable.is_some_and(|v| v.get_full_method(index).and_then(|m| self::compiled(m.method)).is_some_and(|c| c.tiny || c.inlinable));
     let mut seen = compiled.seen.borrow_mut();
     let address = vtable.map_or(0, |v| codegen::gc_word(&v) as usize);
     let site = seen.entry(ip).or_insert(Seen { vtable: address, calls: 0 });
@@ -276,6 +306,9 @@ fn warm_up<'gc>(act: &mut Activation<'_, 'gc>, method: Method<'gc>, state: usize
             let n = COMPILED.fetch_add(1, Ordering::Relaxed) + 1;
             if config().log {
                 eprintln!("JIT: {n} {} v{}", name(), compiled.version);
+                if !compiled.inlined.is_empty() {
+                    eprintln!("JIT: {n} took in {} bodies, {} ops", compiled.inlined.len(), compiled.ops.as_ref().map_or(0, |o| o.len() - compiled.real_ops));
+                }
             }
             let compiled: &'static Compiled = Box::leak(Box::new(compiled));
             method.jit_state().set(std::ptr::from_ref(compiled) as usize);
@@ -302,12 +335,19 @@ fn warm_up<'gc>(act: &mut Activation<'_, 'gc>, method: Method<'gc>, state: usize
 
 pub(crate) fn execute<'gc>(act: &mut Activation<'_, 'gc>, method: Method<'gc>, compiled: &Compiled) -> Result<Value<'gc>, Error<'gc>> {
     act.aot_timeout_check()?;
+    if !act.jit_grow_frame(compiled.frame_size) {
+        return act.run_actions(method);
+    }
     let (frame, sp) = act.jit_frame();
     let mut ctx = rt::Ctx {
         ret: MaybeUninit::uninit(),
         timeout_counter: act.jit_timeout_counter(),
         act: std::ptr::from_mut(act).cast(),
-        ops: method.get_verified_info().parsed_code.as_ptr(),
+        ops: match &compiled.ops {
+            // SAFETY: the ops' pointers are kept alive by the methods they're from.
+            Some(ops) => ops.as_ptr().cast(),
+            None => method.get_verified_info().parsed_code.as_ptr(),
+        },
         method,
         compiled,
         result: None,
@@ -371,9 +411,9 @@ fn compile<'gc>(act: &mut Activation<'_, 'gc>, method: Method<'gc>, old: Option<
     // method fills the arena.
     let patient = old.is_none_or(|c| c.version < 2);
     let arithmetic = |ip: usize| matches!(ops[ip], Op::Add | Op::Subtract | Op::Multiply);
-    for (ip, site) in &mut sites {
+    for site in sites.values_mut() {
         if site.deopts > 0 {
-            site.mode = match arithmetic(*ip as usize) {
+            site.mode = match site.arithmetic {
                 true if patient => (site.mode + 1).min(codegen::MODE_HELPER),
                 true => (site.mode + 1).clamp(codegen::MODE_MIXED, codegen::MODE_HELPER),
                 false => (site.mode + 1).clamp(2, codegen::MODE_HELPER),
@@ -397,8 +437,12 @@ fn compile<'gc>(act: &mut Activation<'_, 'gc>, method: Method<'gc>, old: Option<
     // A method whose numbers keep being of the wrong kind, somewhere else each
     // time, stops guessing about them.
     let mixed = old.is_some_and(|c| c.version >= GUESSING_VERSIONS);
-    let modes = |ip: usize| {
-        let mode = sites.get(&(ip as u32)).map_or(0, |s: &Site| s.mode);
+    let modes = |key: u32| {
+        let mode = sites.get(&key).map_or(0, |s: &Site| s.mode);
+        let ip = key as usize;
+        if ip >= ops.len() {
+            return mode; // In an inlined body.
+        }
         match mixed {
             true if arithmetic(ip) => mode.max(codegen::MODE_MIXED),
             true if matches!(ops[ip], Op::CallMethod { .. }) => mode,
@@ -406,12 +450,12 @@ fn compile<'gc>(act: &mut Activation<'_, 'gc>, method: Method<'gc>, old: Option<
             false => mode,
         }
     };
-    let vtables: HashMap<usize, _> = sites
-        .iter()
-        .filter_map(|(ip, s)| Some((*ip as usize, act.context.avm2.jit_vtables[s.vtable? as usize])))
-        .collect();
-    let callees = |ip: usize| vtables.get(&ip).copied();
-    let output = codegen::Gen::compile(ops, num_locals, &states, &layout, &modes, &callees, &mut |t| act.jit_return_void(t), config().mask)?;
+    let vtables = act.context.avm2.jit_vtables.clone();
+    // What's left of the code memory is for methods that have no code yet.
+    let roomy = rt::code_size() <= rt::code_room() / 4 * 3;
+    let callees = |ip: usize| sites.get(&(ip as u32)).filter(|_| roomy).and_then(|s| s.vtable).map(|i| vtables[i as usize]);
+    let domain = act.jit_domain();
+    let output = codegen::Gen::compile(ops, num_locals, max_stack, &states, &layout, &modes, &vtables, domain, &callees, &mut |t| act.jit_return_void(t), config().mask)?;
     let address = rt::install(&output.code).ok_or("no executable memory left")?;
     if std::env::var_os("RUFFLEVITA_JIT_DUMP").is_some() {
         eprintln!("JIT: {} at {address:#x}", crate::avm2::aot::method_name(method));
@@ -437,7 +481,12 @@ fn compile<'gc>(act: &mut Activation<'_, 'gc>, method: Method<'gc>, old: Option<
         version: old.map_or(1, |c| c.version + u8::from(!c.learned.get())),
         learned: Cell::new(false),
         num_locals,
-        frame_size: num_locals + max_stack,
+        frame_size: output.frame_size.max(num_locals + max_stack),
+        inlinable: simple && config().bodies && method.get_verified_info().exceptions.is_empty() && body::fits(ops),
+        // SAFETY: only lifetimes change; see `execute`.
+        ops: (!output.ops.is_empty()).then(|| unsafe { std::mem::transmute::<Box<[Op<'gc>]>, Box<[Op<'static>]>>(output.ops.into()) }),
+        real_ops: ops.len(),
+        inlined: unsafe { std::mem::transmute::<Box<[body::Inlined<'gc>]>, Box<[body::Inlined<'static>]>>(output.inlined.into()) },
         fast_params: simple.then(|| method.resolved_param_config().len()),
         watching: Cell::new(old.map_or(calls * config().watch, |c| c.watching.get())),
         seen: RefCell::default(),

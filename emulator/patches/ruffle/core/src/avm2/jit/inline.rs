@@ -43,8 +43,9 @@ impl Effects {
 impl<'gc> Gen<'_, 'gc> {
     /// Compiles the method called by the current `CallMethod` in its place.
     pub(super) fn inline_call(&mut self, index: u32, num_args: u32, push_return_value: bool) -> bool {
-        let Some(vtable) = (self.callees)(self.ip) else { return false };
-        if (self.modes)(self.ip) > 1 {
+        let receiver = self.stack[self.stack.len() - 1 - num_args as usize];
+        let Some(vtable) = self.callee_at(self.ip, receiver) else { return false };
+        if self.site_mode(self.ip) > 1 {
             return false;
         }
         let asm = self.asm.mark();
@@ -73,7 +74,7 @@ impl<'gc> Gen<'_, 'gc> {
                         // Only for this method: the slow path may call another one.
                         self.materialise(base);
                     }
-                    if (self.modes)(self.ip) == 1 {
+                    if self.site_mode(self.ip) == 1 {
                         // The type was guessed wrongly before.
                         self.materialise(base);
                         self.stack[base].ty = Ty::Any;
@@ -92,12 +93,12 @@ impl<'gc> Gen<'_, 'gc> {
                 self.slow = None;
                 self.pins_f = 0;
                 self.pins_i = 0;
-                false
+                self.inline_method(vtable, index, num_args, push_return_value)
             }
         }
     }
 
-    fn check_vtable(&mut self, receiver: usize, vtable: VTable<'gc>) {
+    pub(super) fn check_vtable(&mut self, receiver: usize, vtable: VTable<'gc>) {
         let slow = self.slow();
         let e = self.stack[receiver];
         let (base, off) = self.mem_of(e).expect("operands are in the frame");
@@ -114,7 +115,7 @@ impl<'gc> Gen<'_, 'gc> {
     }
 
     /// Pushes the result of a body whose operands are gone.
-    fn place(&mut self, e: Ent) {
+    pub(super) fn place(&mut self, e: Ent) {
         let home = self.home(self.stack.len());
         match e.kind {
             // It's in the part of the frame that's now free.
@@ -137,7 +138,7 @@ impl<'gc> Gen<'_, 'gc> {
 
     /// `e` as a parameter or result of type `class`, if that takes no
     /// more than a check.
-    fn typed(&mut self, e: Ent, class: Option<Class<'gc>>) -> Option<Ent> {
+    pub(super) fn typed(&mut self, e: Ent, class: Option<Class<'gc>>) -> Option<Ent> {
         let Some(class) = class else { return Some(e) };
         if class.is_builtin_number() {
             if e.ty == Ty::Num {
@@ -199,8 +200,9 @@ impl<'gc> Gen<'_, 'gc> {
         let known = |k: u32| (k < num_locals).then_some(k);
         let mut last_read = None;
         for op in ops {
-            if self.stack.len() > base + 40 {
-                return None; // See `ROOM_AFTER_FRAME`.
+            let room = if self.types.len() > self.num_locals { self.room } else { base + 40 };
+            if self.stack.len() + 2 > room {
+                return None; // The frame's end, or see `ROOM_AFTER_FRAME`.
             }
             self.reserve();
             let read = last_read.take();
@@ -326,7 +328,7 @@ impl<'gc> Gen<'_, 'gc> {
         self.reserve();
         let (a, b) = (self.body_local(base, *first), self.body_local(base, *second));
         // Without a guess the result's type isn't known.
-        if (self.modes)(self.ip) != 0 && (a.ty != Ty::Num || b.ty != Ty::Num) || !may_be_number(a) || !may_be_number(b) {
+        if self.site_mode(self.ip) != 0 && (a.ty != Ty::Num || b.ty != Ty::Num) || !may_be_number(a) || !may_be_number(b) {
             return Some(None);
         }
         if a.ty.is_int() != b.ty.is_int() || a.ty.is_int() {

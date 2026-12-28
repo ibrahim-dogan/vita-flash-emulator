@@ -93,6 +93,22 @@ impl<'gc> Stack<'gc> {
         StackFrame::for_data(subslice)
     }
 
+    /// RuffleVita: makes room for `size` values in `frame`, which must be the
+    /// last one. Returns false, with nothing done, if it isn't.
+    #[cfg(target_arch = "arm")]
+    pub fn grow_stack_frame(&self, frame: &mut StackFrame<'_, 'gc>, size: usize) -> bool {
+        let end = self.0.stack_pointer.get();
+        let Some(start) = end.checked_sub(frame.data.len()) else { return false };
+        if !std::ptr::eq(self.0.stack[start..].as_ptr(), frame.data.as_ptr()) || size < frame.data.len() {
+            return false;
+        }
+        let grown = &self.0.stack[..PREALLOCATED_STACK_SIZE][start..start + size];
+        // SAFETY: the same allocation as the frame's values, which outlives it.
+        frame.data = unsafe { std::slice::from_raw_parts(grown.as_ptr(), size) };
+        self.0.stack_pointer.set(start + size);
+        true
+    }
+
     #[cfg_attr(feature = "rv_outline", inline(never))]
     pub fn dispose_stack_frame(self, stack_frame: StackFrame<'_, 'gc>) {
         self.0
@@ -200,6 +216,11 @@ impl<'a, 'gc> StackFrame<'a, 'gc> {
             *arg = self.pop();
         }
         args
+    }
+
+    /// RuffleVita: how many values the frame has room for.
+    pub fn capacity(&self) -> usize {
+        self.data.len()
     }
 
     pub fn set_stack_pointer(&self, size: usize) {

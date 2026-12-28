@@ -13,12 +13,16 @@ when the game starts. It only exists on 32-bit ARM; desktop builds interpret.
 - Tiny methods run without an interpreter activation (`jit/leaf.rs`). A call
   site that always meets the same receiver class gets a tiny method compiled
   into it (`jit/inline.rs`), behind a check of the receiver's vtable.
-- Code goes into a 4 MB VM-domain block. When it's full, or can't be had,
-  the rest is interpreted.
+- Methods of up to 64 ops are taken in whole (`jit/body.rs`): their ops follow
+  the caller's, their locals are at the end of its frame. After a wrong guess
+  the interpreter finishes the body, then the caller.
+- Code goes into one VM-domain block, 8 MB or what the system has, at least 4 MB
+  (all the Vita gave so far; both games below nearly fill it). When it's three
+  quarters full, inlining stops; when it's full, the rest is interpreted.
 
 Variables: `RUFFLEVITA_JIT=0/1` (overrides the setting), `_JIT_THRESHOLD`,
 `_JIT_LOG=1`, `_JIT_MAX` and `_JIT_MASK` (to bisect), `_JIT_DUMP`, `_JIT_AOT=1`
-(keep AOT code), `_JIT_LEAVES=0`, `_JIT_WATCH=n` (calls per site to watch before
+(keep AOT code), `_JIT_LEAVES=0`, `_JIT_BODIES=0`, `_JIT_WATCH=n` (calls per site to watch before
 inlining; use 1 for tests, which are too short to get there otherwise).
 
 ## On a Vita (2026-12-28)
@@ -28,8 +32,8 @@ where repeated:
 
 | Game | JIT off | JIT on |
 |---|---|---|
-| Happy Wheels, in a level (frames 1000-1200) | 88.8 | 51.0 |
-| 3D Taxi Racing, race (frames 1550-1650) | 226 | 107.2 |
+| Happy Wheels, in a level (frames 1000-1200) | 88.8 | 45.1 |
+| 3D Taxi Racing, race (frames 1550-1650) | 226 | 101.6 |
 
 About 8 ms (Happy Wheels) and 18 ms (Taxi) of that came with the small-object
 pool (`core/src/rv_alloc.rs`), which every game uses.

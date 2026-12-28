@@ -3597,6 +3597,72 @@ impl<'gc> Activation<'_, 'gc> {
         self.stack.raw()
     }
 
+    /// Makes sure the frame has room for `size` values; false if it can't.
+    #[inline(always)]
+    pub(crate) fn jit_grow_frame(&mut self, size: usize) -> bool {
+        self.stack.capacity() >= size || self.context.avm2.stack.grow_stack_frame(&mut self.stack, size)
+    }
+
+    /// The running method's application domain.
+    pub(crate) fn jit_domain(&self) -> crate::avm2::domain::Domain<'gc> {
+        self.outer.domain()
+    }
+
+    /// Op `ip` of an inlined body has run: interprets the rest of the body,
+    /// and leaves this activation as after the call.
+    pub(crate) fn jit_finish_inlined(&mut self, i: &crate::avm2::jit::body::Inlined<'gc>, ip: usize) -> Result<(), Error<'gc>> {
+        let callee = i.vtable.get_full_method(i.index).expect("it was inlined");
+        let method = callee.method;
+        let base = self.num_locals + i.base;
+        let value = if let Op::ReturnValue { .. } = method.get_verified_info().parsed_code[ip] {
+            self.stack.peek(0) // Coerced by the op.
+        } else {
+            let mut operands = vec![];
+            while self.stack.len() > base {
+                operands.push(self.pop_stack());
+            }
+            let body = method.body().expect("it was inlined");
+            let num_locals = body.num_locals as usize;
+            let stack = self.context.avm2.stack;
+            let outer = callee.scope();
+            let locals: Vec<_> = i.map.iter().map(|l| self.stack.value_at(*l as usize)).collect();
+            let mut act = Activation {
+                num_locals,
+                outer,
+                caller_domain: Some(outer.domain()),
+                caller_movie: CallerMovie::Unit(method.translation_unit()),
+                bound_superclass_object: callee.super_class_obj,
+                stack: stack.get_sized_frame(num_locals, num_locals + body.max_stack as usize),
+                scope_depth: self.context.avm2.scope_stack.len(),
+                is_interpreter: method.is_interpreted(),
+                context: &mut *self.context,
+            };
+            for (k, value) in locals.iter().enumerate() {
+                act.stack.set_value_at(k, *value);
+            }
+            act.reset_stack();
+            let mut result = Ok(());
+            if i.push_scope.is_some_and(|push| ip >= push) {
+                act.push_stack(locals[0]);
+                result = act.op_push_scope();
+            }
+            for value in operands.into_iter().rev() {
+                act.push_stack(value);
+            }
+            let mc = act.gc();
+            act.context.avm2.push_call(mc, method);
+            let result = result.and_then(|()| act.run_actions_from(method, ip + 1));
+            act.cleanup();
+            act.context.avm2.pop_call(mc);
+            result?
+        };
+        self.stack.set_stack_pointer(base);
+        if i.push_return_value {
+            self.push_stack(value);
+        }
+        Ok(())
+    }
+
     pub(crate) fn jit_timeout_counter(&mut self) -> *mut u32 {
         &raw mut *self.context.actions_since_timeout_check
     }

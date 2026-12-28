@@ -62,7 +62,8 @@ unsafe fn guarded<'gc>(ctx: *mut Ctx<'gc>, f: impl FnOnce(&mut Ctx<'gc>, &mut Ac
 #[cold]
 #[inline(never)]
 fn threw<'gc>(ctx: &mut Ctx<'gc>, act: &mut Activation<'gc, 'gc>, ip: u32, error: Error<'gc>) -> u32 {
-    ctx.result = Some(match act.jit_handle_err(ctx.method, ip as usize, error) {
+    let ip = unsafe { (*ctx.compiled).real_ip(ip as usize) };
+    ctx.result = Some(match act.jit_handle_err(ctx.method, ip, error) {
         Ok(target) => act.run_actions_from(ctx.method, target),
         Err(error) => Err(error),
     });
@@ -92,7 +93,7 @@ pub unsafe extern "C" fn h_call_method<'gc>(ctx: *mut Ctx<'gc>, ip: u32) -> u32 
         guarded(ctx, |ctx, act| {
             let op = &*ctx.ops.add(ip as usize);
             let compiled = &*ctx.compiled;
-            if compiled.watching.get() != 0 {
+            if compiled.watching.get() != 0 && (ip as usize) < compiled.real_ops {
                 act.jit_watch_call(compiled, ip, op);
             }
             match act.jit_call_method_op(op) {
@@ -226,16 +227,33 @@ pub unsafe extern "C" fn h_lookup_switch<'gc>(ctx: *mut Ctx<'gc>, ip: u32) -> us
 pub unsafe extern "C" fn h_deopt<'gc>(ctx: *mut Ctx<'gc>, ip: u32) -> u32 {
     unsafe {
         guarded(ctx, |ctx, act| {
-            (*ctx.compiled).note_deopt(ip);
-            ctx.result = Some(act.run_actions_from(ctx.method, ip as usize + 1));
-            STATUS_RESULT
+            (*ctx.compiled).note_deopt(ip, &*ctx.ops.add(ip as usize));
+            finish(ctx, act, ip as usize)
         })
     }
 }
 
+/// Interprets what's left of the method after op `ip`, starting with the
+/// inlined bodies that the op is in.
+#[cold]
+#[inline(never)]
+fn finish<'gc>(ctx: &mut Ctx<'gc>, act: &mut Activation<'gc, 'gc>, mut ip: usize) -> u32 {
+    let compiled = unsafe { &*ctx.compiled };
+    while let Some(i) = super::body::find(&compiled.inlined, ip) {
+        // SAFETY: only the lifetime differs (see `Compiled::inlined`).
+        let i = unsafe { std::mem::transmute::<&super::body::Inlined<'static>, &super::body::Inlined<'gc>>(i) };
+        if let Err(error) = act.jit_finish_inlined(i, ip - i.first) {
+            return threw(ctx, act, i.parent as u32, error);
+        }
+        ip = i.parent;
+    }
+    ctx.result = Some(act.run_actions_from(ctx.method, ip + 1));
+    STATUS_RESULT
+}
+
 // --- Executable memory -----------------------------------------------------
 
-/// Room for code; `MIN_ARENA_SIZE` if there's no block that big. The Vita seems
+/// Room for code; down to `MIN_ARENA_SIZE` if there's no block that big. The Vita seems
 /// to give an app only one. Never freed: a method's code lives as long as the
 /// app runs. When it's full, methods keep the code they have or stay interpreted.
 const ARENA_SIZE: usize = 8 << 20;
@@ -274,6 +292,11 @@ static ARENAS: Mutex<Arenas> = Mutex::new(Arenas { blocks: Vec::new(), full: fal
 /// Bytes of code installed so far.
 pub fn code_size() -> usize {
     ARENAS.lock().unwrap_or_else(|e| e.into_inner()).blocks.iter().map(|a| a.used).sum()
+}
+
+/// How much room for code there is in all; 0 before the first method.
+pub fn code_room() -> usize {
+    ARENAS.lock().unwrap_or_else(|e| e.into_inner()).blocks.iter().map(|a| a.size).sum()
 }
 
 /// Copies `code` to executable memory and returns its address.
@@ -319,11 +342,12 @@ mod sys {
 
     pub fn allocate() -> Option<Arena> {
         unsafe {
+            // As big as the system allows, in whole megabytes.
             let mut size = ARENA_SIZE;
             let mut block = sceKernelAllocMemBlockForVM(c"rufflevita_jit".as_ptr(), size as u32);
-            if block < 0 {
+            while block < 0 && size > MIN_ARENA_SIZE {
                 failed("sceKernelAllocMemBlockForVM", block);
-                size = MIN_ARENA_SIZE;
+                size -= 1 << 20;
                 block = sceKernelAllocMemBlockForVM(c"rufflevita_jit".as_ptr(), size as u32);
             }
             if block < 0 {

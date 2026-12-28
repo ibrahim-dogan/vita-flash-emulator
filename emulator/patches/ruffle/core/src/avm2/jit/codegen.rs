@@ -18,6 +18,7 @@
 //! lr and d0-d7 are scratch.
 
 use super::asm::{imm12, Asm, Cond, DReg, Dp, Label, Reg, Shift, LR, PC};
+use super::body::{Inlined, BODY_LOCALS, MORE_OPERANDS};
 use super::rt;
 use super::types::{effect, transfer, State, Ty};
 use super::Layout;
@@ -25,6 +26,7 @@ use crate::avm2::aot::translate::Flow;
 use crate::avm2::class::Class;
 use crate::avm2::op::Op;
 use crate::avm2::value::Value;
+use crate::avm2::domain::Domain;
 use crate::avm2::vtable::VTable;
 
 const CTX: Reg = 4;
@@ -117,12 +119,25 @@ pub(super) enum Ool {
 
 pub struct Gen<'a, 'gc> {
     pub asm: Asm,
-    pub(super) ops: &'a [Op<'gc>],
+    /// The method's ops, then those of inlined bodies (see `body`).
+    pub(super) ops: Vec<Op<'gc>>,
+    pub(super) real_ops: usize,
+    pub(super) inlined: Vec<Inlined<'gc>>,
+    /// The next frame index for a local of an inlined body.
+    pub(super) next_local: usize,
+    /// Where the locals of inlined bodies end at most; 0 if there are none.
+    pub(super) last_local: usize,
+    /// How many operands the frame has room for.
+    pub(super) room: usize,
+    /// `Avm2::jit_vtables`.
+    pub(super) vtables: &'a [VTable<'gc>],
+    /// The method's application domain.
+    pub(super) domain: Domain<'gc>,
     pub(super) num_locals: usize,
     pub(super) states: &'a [Option<State>],
     pub(super) layout: &'a Layout,
     /// What earlier versions of the code learned about each op (see `Site`).
-    pub(super) modes: &'a dyn Fn(usize) -> u8,
+    pub(super) modes: &'a dyn Fn(u32) -> u8,
     /// The vtable of a `CallMethod`'s receivers, if its method may be inlined.
     pub(super) callees: &'a dyn Fn(usize) -> Option<VTable<'gc>>,
     /// `ip` is a call whose method is being compiled in its place.
@@ -163,31 +178,50 @@ pub const MASK_INT: u32 = 8;
 pub const MASK_MISC: u32 = 16;
 pub const MASK_INLINE: u32 = 32;
 
-pub struct Output {
+pub struct Output<'gc> {
     pub code: Vec<u32>,
     /// Code offset (in words) of every op that is a branch target.
     pub op_offsets: Vec<u32>,
+    /// The ops including those of inlined bodies, if there are any.
+    pub ops: Vec<Op<'gc>>,
+    pub inlined: Vec<Inlined<'gc>>,
+    /// How many values the frame needs room for.
+    pub frame_size: usize,
 }
 
 impl<'a, 'gc> Gen<'a, 'gc> {
     pub fn compile(
         ops: &'a [Op<'gc>],
         num_locals: usize,
+        max_stack: usize,
         states: &'a [Option<State>],
         layout: &'a Layout,
-        modes: &'a dyn Fn(usize) -> u8,
+        modes: &'a dyn Fn(u32) -> u8,
+        vtables: &'a [VTable<'gc>],
+        domain: Domain<'gc>,
         callees: &'a dyn Fn(usize) -> Option<VTable<'gc>>,
         void_value: &'a mut dyn FnMut(Option<Class<'gc>>) -> Value<'gc>,
         mask: u32,
-    ) -> Result<Output, String> {
+    ) -> Result<Output<'gc>, String> {
         let mut asm = Asm::default();
         let op_labels = ops.iter().map(|_| asm.label()).collect();
         let exit = asm.label();
         let exit_minus_1 = asm.label();
         let empty = Snapshot { stack: vec![], types: vec![], cache: vec![] };
+        // Only a method that may take in others needs to track more than its locals.
+        let inlines = (0..ops.len()).any(|ip| callees(ip).is_some());
+        let first_local = num_locals + max_stack + MORE_OPERANDS;
+        let extent = if inlines { first_local + BODY_LOCALS } else { num_locals };
         let gen_ = Gen {
             asm,
-            ops,
+            ops: ops.to_vec(),
+            real_ops: ops.len(),
+            inlined: vec![],
+            next_local: first_local,
+            last_local: 0,
+            room: if inlines { max_stack + MORE_OPERANDS } else { max_stack },
+            vtables,
+            domain,
             num_locals,
             states,
             layout,
@@ -201,9 +235,9 @@ impl<'a, 'gc> Gen<'a, 'gc> {
             ools: vec![],
             mask,
             stack: vec![],
-            types: vec![Ty::Any; num_locals],
-            cache: vec![Cache::None; num_locals],
-            used: vec![0; num_locals],
+            types: vec![Ty::Any; extent],
+            cache: vec![Cache::None; extent],
+            used: vec![0; extent],
             clock: 0,
             pins_f: 0,
             pins_i: 0,
@@ -217,7 +251,7 @@ impl<'a, 'gc> Gen<'a, 'gc> {
         gen_.run()
     }
 
-    fn run(mut self) -> Result<Output, String> {
+    fn run(mut self) -> Result<Output<'gc>, String> {
         let mut is_target = vec![false; self.ops.len()];
         for (i, op) in self.ops.iter().enumerate() {
             if self.states[i].is_some() {
@@ -243,7 +277,7 @@ impl<'a, 'gc> Gen<'a, 'gc> {
         self.asm.mov(SP_CELL, 2);
 
         let mut falls_through = false;
-        for i in 0..self.ops.len() {
+        for i in 0..self.real_ops {
             let Some(state) = &self.states[i] else {
                 falls_through = false;
                 continue;
@@ -255,7 +289,9 @@ impl<'a, 'gc> Gen<'a, 'gc> {
                     self.pins_i = 0;
                     self.materialise_all();
                 }
+                let extent = self.types.len();
                 self.types.clone_from(&state.locals);
+                self.types.resize(extent, Ty::Any);
                 self.cache.fill(Cache::None);
                 self.stack = state
                     .stack
@@ -266,7 +302,7 @@ impl<'a, 'gc> Gen<'a, 'gc> {
             }
             let label = self.op_labels[i];
             self.asm.bind(label);
-            let op = &self.ops[i];
+            let op = &self.ops[i].clone();
             let effect = effect(op)?;
             self.op(op, &effect)?;
             falls_through = matches!(effect.2, Flow::Next | Flow::Branch);
@@ -298,7 +334,16 @@ impl<'a, 'gc> Gen<'a, 'gc> {
         self.asm.finish();
         match self.asm.failed {
             Some(why) => Err(why.to_owned()),
-            None => Ok(Output { code: self.asm.code, op_offsets }),
+            None => Ok(Output {
+                code: self.asm.code,
+                op_offsets,
+                ops: if self.inlined.is_empty() { vec![] } else { self.ops },
+                frame_size: self.last_local.max(match self.inlined.is_empty() {
+                    true => 0,
+                    false => self.num_locals + self.room,
+                }),
+                inlined: self.inlined,
+            }),
         }
     }
 
@@ -548,7 +593,7 @@ impl<'a, 'gc> Gen<'a, 'gc> {
     }
 
     /// `e`, with a register in place of memory if one holds the value.
-    fn cached(&self, e: Ent) -> Ent {
+    pub(super) fn cached(&self, e: Ent) -> Ent {
         if let Kind::Local(k) = e.kind {
             match self.cache[k as usize] {
                 Cache::F(d) if e.ty == Ty::Num => return Ent { kind: Kind::F(d), ty: e.ty },
@@ -865,7 +910,7 @@ impl<'a, 'gc> Gen<'a, 'gc> {
         }
     }
 
-    fn op(&mut self, op: &Op<'gc>, effect: &super::types::Effect) -> Result<(), String> {
+    pub(super) fn op(&mut self, op: &Op<'gc>, effect: &super::types::Effect) -> Result<(), String> {
         self.reserve();
         self.slow = None;
         self.pre = self.snapshot();
@@ -925,7 +970,7 @@ impl<'a, 'gc> Gen<'a, 'gc> {
     }
 
     fn mode(&self) -> u8 {
-        match (self.modes)(self.ip) {
+        match self.site_mode(self.ip) {
             1 if self.inlining => MODE_MIXED,
             mode => mode,
         }
@@ -1273,7 +1318,7 @@ impl<'a, 'gc> Gen<'a, 'gc> {
         self.push(Kind::Local(k), self.types[k as usize]);
     }
 
-    fn set_local(&mut self, k: u32, mut e: Ent) {
+    pub(super) fn set_local(&mut self, k: u32, mut e: Ent) {
         if e.kind == Kind::Local(k) {
             return;
         }
@@ -1919,7 +1964,7 @@ impl<'a, 'gc> Gen<'a, 'gc> {
         }
 
         // What the code at `back` takes for granted and the op didn't promise.
-        for k in 0..self.num_locals {
+        for k in 0..post.types.len() {
             if post.types[k] != pre.types[k] && post.types[k] != Ty::Any {
                 self.check_type(k as u32, post.types[k], deopt);
                 deopts = true;
@@ -1933,7 +1978,7 @@ impl<'a, 'gc> Gen<'a, 'gc> {
         }
 
         let mut slot_regs = 0u32;
-        for k in 0..self.num_locals {
+        for k in 0..post.types.len() {
             let (base, off) = match post.cache[k] {
                 Cache::None => continue,
                 _ => self.frame_addr(k as u32),
