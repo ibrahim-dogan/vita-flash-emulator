@@ -16,9 +16,9 @@ when the game starts. It only exists on 32-bit ARM; desktop builds interpret.
 - Methods of up to 64 ops are taken in whole (`jit/body.rs`): their ops follow
   the caller's, their locals are at the end of its frame. After a wrong guess
   the interpreter finishes the body, then the caller.
-- Code goes into one VM-domain block, 8 MB or what the system has, at least 4 MB
-  (all the Vita gave so far; both games below nearly fill it). When it's three
-  quarters full, inlining stops; when it's full, the rest is interpreted.
+- Code goes into one VM-domain block of 8 MB, or 4 MB (all the Vita gave so
+  far). Code that was replaced makes room. When it's three quarters full,
+  inlining stops; when it's full, the rest is interpreted.
 
 Variables: `RUFFLEVITA_JIT=0/1` (overrides the setting), `_JIT_THRESHOLD`,
 `_JIT_LOG=1`, `_JIT_MAX` and `_JIT_MASK` (to bisect), `_JIT_DUMP`, `_JIT_AOT=1`

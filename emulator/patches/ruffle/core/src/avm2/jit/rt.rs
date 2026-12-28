@@ -253,11 +253,12 @@ fn finish<'gc>(ctx: &mut Ctx<'gc>, act: &mut Activation<'gc, 'gc>, mut ip: usize
 
 // --- Executable memory -----------------------------------------------------
 
-/// Room for code; down to `MIN_ARENA_SIZE` if there's no block that big. The Vita seems
-/// to give an app only one. Never freed: a method's code lives as long as the
-/// app runs. When it's full, methods keep the code they have or stay interpreted.
+/// Room for code; `MIN_ARENA_SIZE` if there's no block that big, and in tests.
+/// The Vita seems to give an app only one. Code that was replaced makes room
+/// (see `Compiled::retire`). When it's full, methods keep the code they have or
+/// stay interpreted.
+#[cfg_attr(not(target_os = "vita"), allow(dead_code))]
 const ARENA_SIZE: usize = 8 << 20;
-#[cfg(target_os = "vita")]
 const MIN_ARENA_SIZE: usize = 4 << 20;
 const MAX_ARENAS: usize = 1;
 
@@ -276,7 +277,10 @@ fn failed(call: &'static str, code: i32) {
 struct Arena {
     base: usize,
     size: usize,
+    /// Up to here it was used at least once.
     used: usize,
+    /// Address and size of what's free again below that, by address.
+    free: Vec<(usize, usize)>,
     #[cfg(target_os = "vita")]
     block: i32,
 }
@@ -291,7 +295,31 @@ static ARENAS: Mutex<Arenas> = Mutex::new(Arenas { blocks: Vec::new(), full: fal
 
 /// Bytes of code installed so far.
 pub fn code_size() -> usize {
-    ARENAS.lock().unwrap_or_else(|e| e.into_inner()).blocks.iter().map(|a| a.used).sum()
+    ARENAS.lock().unwrap_or_else(|e| e.into_inner()).blocks.iter().map(|a| a.used - a.free.iter().map(|f| f.1).sum::<usize>()).sum()
+}
+
+/// Makes the room of `words` words of code at `address` available again.
+///
+/// # Safety
+/// `install` returned the address, and nothing runs that code any more.
+pub unsafe fn free(address: usize, words: usize) {
+    let size = (words * 4).next_multiple_of(32);
+    let mut arenas = ARENAS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(arena) = arenas.blocks.iter_mut().find(|a| (a.base..a.base + a.size).contains(&address)) else { return };
+    // In tests, whoever still runs it is to notice: undefined instructions.
+    #[cfg(not(target_os = "vita"))]
+    unsafe {
+        sys::write(arena, address, &vec![0xE7F0_00F0; words]);
+    }
+    let i = arena.free.partition_point(|f| f.0 < address);
+    arena.free.insert(i, (address, size));
+    // Joins it with its neighbours.
+    if i + 1 < arena.free.len() && address + size == arena.free[i + 1].0 {
+        arena.free[i].1 += arena.free.remove(i + 1).1;
+    }
+    if i > 0 && arena.free[i - 1].0 + arena.free[i - 1].1 == address {
+        arena.free[i - 1].1 += arena.free.remove(i).1;
+    }
 }
 
 /// How much room for code there is in all; 0 before the first method.
@@ -305,6 +333,17 @@ pub fn install(code: &[u32]) -> Option<usize> {
     let size = std::mem::size_of_val(code).next_multiple_of(32);
     if size > ARENA_SIZE {
         return None;
+    }
+    for arena in &mut arenas.blocks {
+        // The smallest hole that's big enough.
+        let Some(i) = (0..arena.free.len()).filter(|&i| arena.free[i].1 >= size).min_by_key(|&i| arena.free[i].1) else { continue };
+        let address = arena.free[i].0;
+        if !unsafe { sys::write(arena, address, code) } {
+            return None;
+        }
+        arena.free[i] = (address + size, arena.free[i].1 - size);
+        arena.free.retain(|f| f.1 > 0);
+        return Some(address);
     }
     if arenas.blocks.last().is_none_or(|a| a.used + size > a.size) {
         if arenas.full || arenas.blocks.len() == MAX_ARENAS {
@@ -342,12 +381,13 @@ mod sys {
 
     pub fn allocate() -> Option<Arena> {
         unsafe {
-            // As big as the system allows, in whole megabytes.
+            // Nothing in between: after failures at 7, 6 and 5 MB, a Vita
+            // didn't give 4 MB either.
             let mut size = ARENA_SIZE;
             let mut block = sceKernelAllocMemBlockForVM(c"rufflevita_jit".as_ptr(), size as u32);
-            while block < 0 && size > MIN_ARENA_SIZE {
+            if block < 0 {
                 failed("sceKernelAllocMemBlockForVM", block);
-                size -= 1 << 20;
+                size = MIN_ARENA_SIZE;
                 block = sceKernelAllocMemBlockForVM(c"rufflevita_jit".as_ptr(), size as u32);
             }
             if block < 0 {
@@ -360,7 +400,7 @@ mod sys {
                 failed("sceKernelGetMemBlockBase", r);
                 return None;
             }
-            Some(Arena { base: base as usize, size, used: 0, block })
+            Some(Arena { base: base as usize, size, used: 0, free: vec![], block })
         }
     }
 
@@ -385,7 +425,7 @@ mod sys {
 
 #[cfg(not(target_os = "vita"))]
 mod sys {
-    use super::{Arena, ARENA_SIZE};
+    use super::{Arena, MIN_ARENA_SIZE};
     use std::ffi::{c_int, c_void};
 
     unsafe extern "C" {
@@ -395,8 +435,8 @@ mod sys {
 
     pub fn allocate() -> Option<Arena> {
         // PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS
-        let base = unsafe { mmap(std::ptr::null_mut(), ARENA_SIZE, 7, 0x22, -1, 0) };
-        (base as isize != -1).then_some(Arena { base: base as usize, size: ARENA_SIZE, used: 0 })
+        let base = unsafe { mmap(std::ptr::null_mut(), MIN_ARENA_SIZE, 7, 0x22, -1, 0) };
+        (base as isize != -1).then_some(Arena { base: base as usize, size: MIN_ARENA_SIZE, used: 0, free: vec![] })
     }
 
     pub unsafe fn write(_arena: &Arena, address: usize, code: &[u32]) -> bool {

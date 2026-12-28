@@ -148,11 +148,16 @@ struct Seen {
     calls: u32,
 }
 
-/// A method's compiled code. Never freed (activations may still be in it).
+/// A method's compiled code. This is never freed, but the machine code is once
+/// it was replaced and no activation is in it.
 pub struct Compiled {
     entry: unsafe extern "C" fn(*mut rt::Ctx<'static>, *mut Value<'static>, *mut usize) -> u32,
     /// The address of each op's code, for `LookupSwitch`; else empty.
     op_addresses: Box<[u32]>,
+    /// Words of machine code; 0 once it's gone.
+    code_len: Cell<usize>,
+    /// How many activations are in it.
+    active: Cell<u32>,
     sites: RefCell<HashMap<u32, Site>>,
     stale: Cell<bool>,
     /// It couldn't be compiled anew: keep this code, deopts and all.
@@ -199,7 +204,27 @@ fn any_compiled(method: Method<'_>) -> Option<&'static Compiled> {
     (state > NEVER).then(|| unsafe { &*(state as *const Compiled) })
 }
 
+thread_local! {
+    /// Replaced code that activations were still in.
+    static RETIRED: RefCell<Vec<&'static Compiled>> = const { RefCell::new(Vec::new()) };
+}
+
 impl Compiled {
+    /// `self` was replaced: frees its machine code, and what was retired
+    /// before, as soon as nothing runs it.
+    fn retire(&'static self) {
+        RETIRED.with_borrow_mut(|retired| {
+            retired.push(self);
+            retired.retain(|c| {
+                if c.active.get() == 0 {
+                    // SAFETY: `execute` counts who is in it, and refuses it from now on.
+                    unsafe { rt::free(c.entry as usize, c.code_len.replace(0)) };
+                }
+                c.code_len.get() != 0
+            });
+        });
+    }
+
     /// The method's own op that `ip` is, or is inlined in.
     pub(crate) fn real_ip(&self, mut ip: usize) -> usize {
         while let Some(i) = body::find(&self.inlined, ip) {
@@ -307,11 +332,14 @@ fn warm_up<'gc>(act: &mut Activation<'_, 'gc>, method: Method<'gc>, state: usize
             if config().log {
                 eprintln!("JIT: {n} {} v{}", name(), compiled.version);
                 if !compiled.inlined.is_empty() {
-                    eprintln!("JIT: {n} took in {} bodies, {} ops", compiled.inlined.len(), compiled.ops.as_ref().map_or(0, |o| o.len() - compiled.real_ops));
+                    eprintln!("JIT: {n} took in {} bodies, {} ops; {} KB", compiled.inlined.len(), compiled.ops.as_ref().map_or(0, |o| o.len() - compiled.real_ops), rt::code_size() / 1024);
                 }
             }
             let compiled: &'static Compiled = Box::leak(Box::new(compiled));
             method.jit_state().set(std::ptr::from_ref(compiled) as usize);
+            if let Some(old) = old {
+                old.retire();
+            }
             execute(act, method, compiled)
         }
         Err(why) => {
@@ -335,7 +363,9 @@ fn warm_up<'gc>(act: &mut Activation<'_, 'gc>, method: Method<'gc>, state: usize
 
 pub(crate) fn execute<'gc>(act: &mut Activation<'_, 'gc>, method: Method<'gc>, compiled: &Compiled) -> Result<Value<'gc>, Error<'gc>> {
     act.aot_timeout_check()?;
-    if !act.jit_grow_frame(compiled.frame_size) {
+    // Its code may have been replaced since the caller looked, by what
+    // converting the arguments ran.
+    if compiled.code_len.get() == 0 || !act.jit_grow_frame(compiled.frame_size) {
         return act.run_actions(method);
     }
     let (frame, sp) = act.jit_frame();
@@ -355,7 +385,10 @@ pub(crate) fn execute<'gc>(act: &mut Activation<'_, 'gc>, method: Method<'gc>, c
     };
     // SAFETY: the code was generated for this method, and the frame has room
     // for all of its locals and operands.
+    // Panics don't unwind through it (see `rt::guarded`).
+    compiled.active.set(compiled.active.get() + 1);
     let status = unsafe { (compiled.entry)((&raw mut ctx).cast(), frame.cast(), sp) };
+    compiled.active.set(compiled.active.get() - 1);
     match status {
         0 => Ok(unsafe { ctx.ret.assume_init() }),
         rt::STATUS_PANIC => std::panic::resume_unwind(ctx.panic.take().expect("a panic leaves its payload")),
@@ -474,6 +507,8 @@ fn compile<'gc>(act: &mut Activation<'_, 'gc>, method: Method<'gc>, old: Option<
         // SAFETY: `install` copied complete A32 code there (the address is even: ARM state).
         entry: unsafe { std::mem::transmute::<usize, unsafe extern "C" fn(*mut rt::Ctx<'static>, *mut Value<'static>, *mut usize) -> u32>(address) },
         op_addresses: if has_switch { output.op_offsets.iter().map(|o| address as u32 + o * 4).collect() } else { Box::default() },
+        code_len: Cell::new(output.code.len()),
+        active: Cell::new(0),
         sites: RefCell::new(sites),
         stale: Cell::new(false),
         last: Cell::new(false),
