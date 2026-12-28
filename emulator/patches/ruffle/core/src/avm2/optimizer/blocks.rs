@@ -1,7 +1,7 @@
 use crate::avm2::op::Op;
 
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use fnv::{FnvHashMap as HashMap, FnvHashSet as HashSet};
 
 // Represents non-overlapping slices of ops with
 // a single entry point and many exit points.
@@ -46,7 +46,7 @@ pub fn assemble_blocks<'a, 'gc>(
     }
 
     // Create a table mapping op indices to block indices.
-    let mut op_index_to_block_index_table = HashMap::new();
+    let mut op_index_to_block_index_table = HashMap::default();
     for (i, block) in block_list.iter().enumerate() {
         op_index_to_block_index_table.insert(block.start_index, i);
     }

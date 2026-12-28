@@ -1,7 +1,7 @@
 use crate::avm2::op::Op;
 
 use std::cell::Cell;
-use std::collections::HashSet;
+use fnv::FnvHashSet as HashSet;
 
 pub fn eliminate_dead_code(ops: &[Cell<Op<'_>>], jump_targets: &HashSet<usize>) {
     // Remove jumps and the code that they jump over when the code inside the

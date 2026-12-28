@@ -2,7 +2,7 @@ use crate::avm2::op::Op;
 use crate::avm2::verify::Exception;
 
 use std::cell::Cell;
-use std::collections::HashSet;
+use fnv::FnvHashSet as HashSet;
 
 /// A peephole optimizer to run before type-aware optimizations. This should be
 /// called once on the entire code slice.

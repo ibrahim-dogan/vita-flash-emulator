@@ -13,7 +13,7 @@ use crate::string::{AvmAtom, AvmString};
 
 use gc_arena::{Collect, Gc};
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use fnv::{FnvHashMap as HashMap, FnvHashSet as HashSet};
 use swf::avm2::read::Reader;
 use swf::avm2::types::{
     Class as AbcClass, Index, Method as AbcMethod, MethodFlags as AbcMethodFlags,
@@ -97,12 +97,12 @@ pub fn verify_method<'gc>(
     let resolved_return_type = method.resolved_return_type();
     let resolved_param_config = method.resolved_param_config();
 
-    let mut seen_exception_indices = HashSet::new();
+    let mut seen_exception_indices = HashSet::default();
 
     let mut worklist = vec![0];
 
     let mut byte_info = vec![ByteInfo::NotYetReached; body.code.len()];
-    let mut seen_targets = HashSet::new();
+    let mut seen_targets = HashSet::default();
 
     let mut reader = Reader::new(&body.code);
     while let Some(i) = worklist.pop() {
@@ -291,7 +291,7 @@ pub fn verify_method<'gc>(
         }
     }
 
-    let mut byte_offset_to_idx = HashMap::new();
+    let mut byte_offset_to_idx = HashMap::default();
     let mut idx_to_byte_offset = Vec::new();
 
     let mut verified_code = Vec::new();
@@ -305,7 +305,7 @@ pub fn verify_method<'gc>(
 
     // Record a target->sources mapping of all jump
     // targets- this will be used in the optimizer.
-    let mut jump_targets = HashSet::new();
+    let mut jump_targets = HashSet::default();
 
     // Handle exceptions
     let mut new_exceptions = Vec::new();

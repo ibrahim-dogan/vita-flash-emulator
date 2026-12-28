@@ -11,7 +11,7 @@ use crate::avm2::op::Op;
 use crate::avm2::verify::Exception;
 
 use std::cell::Cell;
-use std::collections::HashSet;
+use fnv::FnvHashSet as HashSet;
 
 /// Run all the optimizer passes on the given code. This method should be
 /// run regardless of whether or not the "disable AVM2 optimizer" player option

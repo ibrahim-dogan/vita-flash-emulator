@@ -12,7 +12,7 @@ use crate::avm2::{Activation, Class, Error};
 
 use gc_arena::Gc;
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use fnv::{FnvHashMap as HashMap, FnvHashSet as HashSet};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum ConstantValue {
@@ -2378,7 +2378,7 @@ fn recalculate_jump_targets<'gc>(
     exceptions: &[Exception<'gc>],
     jump_targets: &mut HashSet<usize>,
 ) {
-    *jump_targets = HashSet::with_capacity(jump_targets.len());
+    *jump_targets = HashSet::with_capacity_and_hasher(jump_targets.len(), Default::default());
 
     for exception in exceptions {
         jump_targets.insert(exception.target_offset);
