@@ -1038,7 +1038,7 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         // object in the same way as Action::SetVariable, if the variable doesn't already exist on the mentioned object.
         let name_val = self.context.avm1.pop();
         let name = name_val.coerce_to_string(self)?;
-        if !self.in_local_scope() && name.find(b":.".as_ref()).is_some() {
+        if !self.in_local_scope() && !is_plain_name(&name) && name.find(b":.".as_ref()).is_some() {
             if matches!(
                 self.get_variable(name)?,
                 CallableValue::UnCallable(Value::Undefined)
@@ -2870,6 +2870,11 @@ impl<'a, 'gc> Activation<'a, 'gc> {
     /// Finally, if none of the above applies, it is a normal variable name resolved via the
     /// scope chain.
     pub fn get_variable(&mut self, path: AvmString<'gc>) -> Result<CallableValue<'gc>, Error<'gc>> {
+        // RuffleVita: nearly all names are plain ones.
+        if is_plain_name(&path) {
+            return self.resolve(path);
+        }
+
         // Resolve a variable path for a GetVariable action.
         let start = self.target_clip_or_root();
 
@@ -2963,7 +2968,11 @@ impl<'a, 'gc> Activation<'a, 'gc> {
 
         // Find the right-most : or . in the path.
         // If we have one, we must resolve as a target path.
-        let separator = path.rfind(b":.".as_ref());
+        let separator = if is_plain_name(&path) {
+            None
+        } else {
+            path.rfind(b":.".as_ref())
+        };
 
         if let Some(sep) = separator {
             // We have a . or :, so this is a path to an object plus a variable name.
@@ -3151,7 +3160,7 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         name: AvmString<'gc>,
         value: Value<'gc>,
     ) -> Result<(), Error<'gc>> {
-        if !self.in_local_scope() && name.find(b":.".as_ref()).is_some() {
+        if !self.in_local_scope() && !is_plain_name(&name) && name.find(b":.".as_ref()).is_some() {
             self.set_variable(name, value)
         } else {
             self.scope().define_local(name, value, self)
@@ -3245,4 +3254,17 @@ enum CachedFlow<'gc> {
     Return(ReturnType<'gc>),
     /// Continue with the byte reader at this position in the movie data.
     Resume(usize),
+}
+
+/// RuffleVita: whether a name has none of the characters of a path (`:`, `.`
+/// and `/`), found in one pass without setting up a search.
+fn is_plain_name(name: &WStr) -> bool {
+    match name.units() {
+        crate::string::Units::Bytes(units) => {
+            !units.iter().any(|&u| matches!(u, b'.' | b'/' | b':'))
+        }
+        crate::string::Units::Wide(units) => {
+            !units.iter().any(|&u| matches!(u8::try_from(u), Ok(b'.' | b'/' | b':')))
+        }
+    }
 }

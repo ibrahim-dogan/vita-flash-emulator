@@ -239,6 +239,31 @@ impl<'gc> Object<'gc> {
             })
     }
 
+    /// RuffleVita: `getter` and `get_local_stored` in one lookup.
+    pub(super) fn getter_and_local_stored(
+        self,
+        name: AvmString<'gc>,
+        activation: &mut Activation<'_, 'gc>,
+        is_slash_path: bool,
+    ) -> (Option<Object<'gc>>, Option<Value<'gc>>) {
+        if self.as_super_object().is_some() {
+            return (self.getter(name, activation), None);
+        }
+
+        let read = self.0.borrow();
+        if let Some(property) = read
+            .properties
+            .get(name, activation.is_case_sensitive())
+            .filter(|property| property.allow_swf_version(activation.swf_version()))
+        {
+            return (property.getter(), Some(property.data()));
+        }
+        let value = read.native.as_display_object().and_then(|dobj| {
+            stage_object::get_property(dobj, name, activation, is_slash_path)
+        });
+        (None, value)
+    }
+
     /// Set a named property on the object.
     pub(super) fn set_local(
         self,

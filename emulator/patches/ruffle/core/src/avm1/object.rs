@@ -404,7 +404,8 @@ pub fn search_prototype<'gc>(
             return Err(Error::PrototypeRecursionLimit);
         }
 
-        if let Some(getter) = p.getter(name, activation) {
+        let (getter, stored) = p.getter_and_local_stored(name, activation, is_slash_path);
+        if let Some(getter) = getter {
             if let Some(exec) = getter.as_function() {
                 let result = exec.exec(
                     ExecutionName::Static("[Getter]"),
@@ -424,7 +425,7 @@ pub fn search_prototype<'gc>(
             }
         }
 
-        if let Some(value) = p.get_local_stored(name, activation, is_slash_path) {
+        if let Some(value) = stored {
             return Ok(Some((value, depth)));
         }
 

@@ -5,21 +5,41 @@
 //! enumeration order.
 
 use crate::string::{utils as string_utils, AvmString, Units, WStr, WString};
-use fnv::FnvBuildHasher;
 use gc_arena::collect::Trace;
 use gc_arena::Collect;
 use indexmap::{Equivalent, IndexMap};
-use std::hash::{Hash, Hasher};
+use std::hash::{BuildHasherDefault, Hash, Hasher};
 
-type FnvIndexMap<K, V> = IndexMap<K, V, FnvBuildHasher>;
+type NameMap<K, V> = IndexMap<K, V, BuildHasherDefault<NameHasher>>;
+
+/// RuffleVita: passes on the hash that a name already has (`key_hash`), with
+/// its upper half mixed in, as 32-bit CPUs only use the lower one.
+#[derive(Default)]
+struct NameHasher(u64);
+
+impl Hasher for NameHasher {
+    fn write(&mut self, _: &[u8]) {
+        unreachable!("names write their hash only");
+    }
+
+    #[inline]
+    fn write_u64(&mut self, hash: u64) {
+        self.0 = hash ^ (hash >> 32);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
 
 /// A map from property names to values.
 #[derive(Default, Clone, Debug)]
-pub struct PropertyMap<'gc, V>(FnvIndexMap<PropertyName<'gc>, V>);
+pub struct PropertyMap<'gc, V>(NameMap<PropertyName<'gc>, V>);
 
 impl<'gc, V> PropertyMap<'gc, V> {
     pub fn new() -> Self {
-        Self(FnvIndexMap::default())
+        Self(NameMap::default())
     }
 
     pub fn contains_key<T: PropertyKey>(&self, key: T, case_sensitive: bool) -> bool {
@@ -125,7 +145,7 @@ pub enum Entry<'gc, 'a, V> {
 }
 
 pub struct OccupiedEntry<'gc, 'a, V> {
-    map: &'a mut FnvIndexMap<PropertyName<'gc>, V>,
+    map: &'a mut NameMap<PropertyName<'gc>, V>,
     index: usize,
 }
 
@@ -149,7 +169,7 @@ impl<'gc, V> OccupiedEntry<'gc, '_, V> {
 }
 
 pub struct VacantEntry<'gc, 'a, V> {
-    map: &'a mut FnvIndexMap<PropertyName<'gc>, V>,
+    map: &'a mut NameMap<PropertyName<'gc>, V>,
     key: AvmString<'gc>,
 }
 
@@ -166,6 +186,16 @@ impl<V> VacantEntry<'_, '_, V> {
 pub trait PropertyKey {
     fn key_str(&self) -> &WStr;
     fn key_hash(&self) -> u64;
+
+    #[inline]
+    fn is_same(&self, name: &AvmString<'_>) -> bool {
+        name == self.key_str()
+    }
+
+    #[inline]
+    fn is_same_ignore_case(&self, name: &AvmString<'_>) -> bool {
+        name.eq_ignore_case(self.key_str())
+    }
 }
 
 impl PropertyKey for AvmString<'_> {
@@ -178,6 +208,17 @@ impl PropertyKey for AvmString<'_> {
     fn key_hash(&self) -> u64 {
         self.cached_hash(swf_hash_string_ignore_case)
     }
+
+    #[inline]
+    fn is_same(&self, name: &AvmString<'_>) -> bool {
+        // Mostly the very same string, or both are interned.
+        std::ptr::eq(self.key_str(), name.key_str()) || self.key_str() == name.key_str()
+    }
+
+    #[inline]
+    fn is_same_ignore_case(&self, name: &AvmString<'_>) -> bool {
+        std::ptr::eq(self.key_str(), name.key_str()) || name.eq_ignore_case(self.key_str())
+    }
 }
 
 impl<T: PropertyKey + ?Sized> PropertyKey for &T {
@@ -189,6 +230,16 @@ impl<T: PropertyKey + ?Sized> PropertyKey for &T {
     #[inline]
     fn key_hash(&self) -> u64 {
         (**self).key_hash()
+    }
+
+    #[inline]
+    fn is_same(&self, name: &AvmString<'_>) -> bool {
+        (**self).is_same(name)
+    }
+
+    #[inline]
+    fn is_same_ignore_case(&self, name: &AvmString<'_>) -> bool {
+        (**self).is_same_ignore_case(name)
     }
 }
 
@@ -217,53 +268,57 @@ impl PropertyKey for WString {
 }
 
 /// Wraps a str-like type, causing the hash map to use a case insensitive hash and equality.
-struct CaseInsensitive<'a> {
-    name: &'a WStr,
+struct CaseInsensitive<'a, T> {
+    key: &'a T,
     hash: u64,
 }
 
-impl<'a> CaseInsensitive<'a> {
+impl<'a, T: PropertyKey> CaseInsensitive<'a, T> {
     #[inline]
-    fn new<T: PropertyKey>(key: &'a T) -> Self {
-        Self { name: key.key_str(), hash: key.key_hash() }
+    fn new(key: &'a T) -> Self {
+        Self { key, hash: key.key_hash() }
     }
 }
 
-impl Hash for CaseInsensitive<'_> {
+impl<T> Hash for CaseInsensitive<'_, T> {
+    #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
         state.write_u64(self.hash);
     }
 }
 
-impl<'gc> Equivalent<PropertyName<'gc>> for CaseInsensitive<'_> {
+impl<'gc, T: PropertyKey> Equivalent<PropertyName<'gc>> for CaseInsensitive<'_, T> {
+    #[inline]
     fn equivalent(&self, key: &PropertyName<'gc>) -> bool {
-        key.0.eq_ignore_case(self.name)
+        self.key.is_same_ignore_case(&key.0)
     }
 }
 
 /// Wraps an str-like type, causing the property map to use a case insensitive hash lookup,
 /// but case sensitive equality.
-struct CaseSensitive<'a> {
-    name: &'a WStr,
+struct CaseSensitive<'a, T> {
+    key: &'a T,
     hash: u64,
 }
 
-impl<'a> CaseSensitive<'a> {
+impl<'a, T: PropertyKey> CaseSensitive<'a, T> {
     #[inline]
-    fn new<T: PropertyKey>(key: &'a T) -> Self {
-        Self { name: key.key_str(), hash: key.key_hash() }
+    fn new(key: &'a T) -> Self {
+        Self { key, hash: key.key_hash() }
     }
 }
 
-impl Hash for CaseSensitive<'_> {
+impl<T> Hash for CaseSensitive<'_, T> {
+    #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
         state.write_u64(self.hash);
     }
 }
 
-impl<'gc> Equivalent<PropertyName<'gc>> for CaseSensitive<'_> {
+impl<'gc, T: PropertyKey> Equivalent<PropertyName<'gc>> for CaseSensitive<'_, T> {
+    #[inline]
     fn equivalent(&self, key: &PropertyName<'gc>) -> bool {
-        key.0 == self.name
+        self.key.is_same(&key.0)
     }
 }
 
