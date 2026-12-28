@@ -18,6 +18,7 @@ use crate::display_object::{
     TDisplayObject,
 };
 use crate::orphan_manager::{self, OrphanManager};
+use crate::rv_prof::{zone, Zone};
 use tracing::instrument;
 
 /// Which phase of the frame we're currently in.
@@ -80,8 +81,14 @@ pub fn run_all_phases_avm2(context: &mut UpdateContext<'_>) {
     }
 
     *context.frame_phase = FramePhase::Enter;
-    enter_orphans(context);
-    stage.enter_frame(context);
+    {
+        let _zone = zone(Zone::EnterOrphans);
+        enter_orphans(context);
+    }
+    {
+        let _zone = zone(Zone::EnterStage);
+        stage.enter_frame(context);
+    }
 
     // RuffleVita: these walks pass over unchanged subtrees and orphans (see
     // `display_object::mark_lifecycle_dirty`), only around the walks: the
@@ -90,15 +97,21 @@ pub fn run_all_phases_avm2(context: &mut UpdateContext<'_>) {
 
     *context.frame_phase = FramePhase::Construct;
     let was_skipping = context.orphan_manager.set_skipping_clean(skip);
-    construct_orphans(context, skip);
-    stage.construct_frame(context);
+    {
+        let _zone = zone(Zone::Construct);
+        construct_orphans(context, skip);
+        stage.construct_frame(context);
+    }
     context.orphan_manager.set_skipping_clean(was_skipping);
     stage.frame_constructed(context);
 
     *context.frame_phase = FramePhase::FrameScripts;
     let was_skipping = context.orphan_manager.set_skipping_clean(skip);
-    run_orphan_frame_scripts(context, skip);
-    stage.run_frame_scripts(context);
+    {
+        let _zone = zone(Zone::FrameScripts);
+        run_orphan_frame_scripts(context, skip);
+        stage.run_frame_scripts(context);
+    }
     context.orphan_manager.set_skipping_clean(was_skipping);
     MovieClip::run_frame_script_cleanup(context);
 
@@ -110,7 +123,10 @@ pub fn run_all_phases_avm2(context: &mut UpdateContext<'_>) {
     // Instead, we do one cleanup at the end of the frame.
     // This performs special handling of clips which became orphaned as
     // a result of a RemoveObject tag - see `cleanup_dead_orphans` for details.
-    context.orphan_manager.cleanup_dead_orphans(context.gc());
+    {
+        let _zone = zone(Zone::OrphanCleanup);
+        context.orphan_manager.cleanup_dead_orphans(context.gc());
+    }
 
     *context.frame_phase = FramePhase::Idle;
 }

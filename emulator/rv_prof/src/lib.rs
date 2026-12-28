@@ -75,9 +75,22 @@ pub enum Zone {
     Avm2Native,
     /// An AOT-compiled AVM2 method.
     Avm2Aot,
+    // The parts of `Avm2Phases`:
+    /// Advancing the clips that aren't on the stage.
+    EnterOrphans,
+    /// Advancing the clips on the stage.
+    EnterStage,
+    Construct,
+    FrameScripts,
+    /// Taking dead entries off the orphan list.
+    OrphanCleanup,
+    /// Frame events sent to every listener.
+    Broadcast,
+    /// Running queued PlaceObject tags.
+    PlaceTags,
 }
 
-const ZONE_NAMES: [&str; 30] = [
+const ZONE_NAMES: [&str; 37] = [
     "other",
     "tick",
     "input",
@@ -108,6 +121,13 @@ const ZONE_NAMES: [&str; 30] = [
     "avm2 call setup",
     "avm2 native",
     "avm2 aot",
+    "enter orphans",
+    "enter stage",
+    "construct",
+    "frame scripts",
+    "orphan cleanup",
+    "broadcast",
+    "place tags",
 ];
 
 const MAX_DEPTH: usize = 32;
@@ -134,11 +154,20 @@ struct FunctionTable {
     by_key: HashMap<(usize, usize), u16>,
 }
 
+/// A count per zone.
+struct Zones([u64; 64]);
+
+impl Default for Zones {
+    fn default() -> Self {
+        Self([0; 64])
+    }
+}
+
 #[derive(Default)]
 struct Samples {
     total: u64,
-    zone_self: [u64; 32],
-    zone_incl: [u64; 32],
+    zone_self: Zones,
+    zone_incl: Zones,
     avm1_ops: HashMap<u8, u64>,
     avm2_ops: HashMap<u8, u64>,
     functions: HashMap<u16, u64>,
@@ -280,12 +309,12 @@ fn sample_loop() {
         s.total += 1;
         let top = if depth > 0 { stack[depth - 1] } else { 0 };
         let parent = if depth > 1 { stack[depth - 2] } else { 0 };
-        s.zone_self[top as usize & 31] += 1;
-        let mut seen = 0u32;
+        s.zone_self.0[top as usize & 63] += 1;
+        let mut seen = 0u64;
         for &z in &stack[..depth] {
-            if seen & (1 << (z & 31)) == 0 {
-                seen |= 1 << (z & 31);
-                s.zone_incl[z as usize & 31] += 1;
+            if seen & (1 << (z & 63)) == 0 {
+                seen |= 1 << (z & 63);
+                s.zone_incl.0[z as usize & 63] += 1;
             }
         }
         *s.paths.entry((parent, top)).or_default() += 1;
@@ -310,10 +339,10 @@ pub fn report(top: usize) -> String {
     let total = s.total.max(1) as f64;
     let pct = |n: u64| n as f64 * 100.0 / total;
     let mut out = format!("PROF {} samples (~1 ms each)\nPROF zone            incl%   self%\n", s.total);
-    let mut zones: Vec<usize> = (0..ZONE_NAMES.len()).filter(|&z| s.zone_incl[z] > 0).collect();
-    zones.sort_by_key(|&z| std::cmp::Reverse(s.zone_incl[z]));
+    let mut zones: Vec<usize> = (0..ZONE_NAMES.len()).filter(|&z| s.zone_incl.0[z] > 0).collect();
+    zones.sort_by_key(|&z| std::cmp::Reverse(s.zone_incl.0[z]));
     for z in zones {
-        out += &format!("PROF {:<16} {:6.1}  {:6.1}\n", ZONE_NAMES[z], pct(s.zone_incl[z]), pct(s.zone_self[z]));
+        out += &format!("PROF {:<16} {:6.1}  {:6.1}\n", ZONE_NAMES[z], pct(s.zone_incl.0[z]), pct(s.zone_self.0[z]));
     }
     let mut paths: Vec<_> = s.paths.iter().collect();
     paths.sort_by_key(|(_, n)| std::cmp::Reverse(**n));

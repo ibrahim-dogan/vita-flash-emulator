@@ -185,7 +185,7 @@ pub struct MovieClipData<'gc> {
     hit_area: Lock<Option<DisplayObject<'gc>>>,
 
     /// List of tags queued up for the current frame.
-    queued_tags: RefCell<HashMap<Depth, QueuedTagList>>,
+    queued_tags: RefCell<TagQueue>,
 
     /// Attached audio (AVM1)
     attached_audio: Lock<Option<NetStream<'gc>>>,
@@ -1604,7 +1604,7 @@ impl<'gc> MovieClip<'gc> {
         // tags. The rest of the goto machinery can handle the side effects of
         // a half-executed loop.
         if self.0.loop_queued() {
-            self.0.queued_tags.borrow_mut().clear();
+            self.0.queued_tags.borrow_mut().0.clear();
         }
 
         if is_implicit {
@@ -1721,11 +1721,9 @@ impl<'gc> MovieClip<'gc> {
                     tag_start: params.tag_start,
                 };
                 let mut queued_tags = self.0.queued_tags.borrow_mut();
-                let bucket = queued_tags
-                    .entry(params.place_object.depth as Depth)
-                    .or_insert_with(|| QueuedTagList::None);
-
-                bucket.queue_add(new_tag);
+                queued_tags
+                    .bucket(params.place_object.depth as Depth)
+                    .queue_add(new_tag);
 
                 return;
             }
@@ -2253,23 +2251,16 @@ impl<'gc> MovieClip<'gc> {
         self,
         mut filter: impl FnMut(&mut QueuedTagList) -> Option<QueuedTag>,
     ) -> Vec<(Depth, QueuedTag)> {
-        use std::collections::hash_map::Entry;
-
         let mut queued_tags = self.0.queued_tags.borrow_mut();
         let mut unqueued: Vec<_> = queued_tags
+            .0
             .iter_mut()
             .filter_map(|(d, q)| filter(q).map(|q| (*d, q)))
             .collect();
 
-        unqueued.sort_by_key(|(_, t)| t.tag_start);
-
-        for (depth, _tag) in unqueued.iter() {
-            match queued_tags.entry(*depth) {
-                Entry::Occupied(e) if matches!(e.get(), QueuedTagList::None) => {
-                    e.remove();
-                }
-                _ => (),
-            }
+        if !unqueued.is_empty() {
+            unqueued.sort_unstable_by_key(|(_, t)| t.tag_start);
+            queued_tags.0.retain(|(_, q)| *q != QueuedTagList::None);
         }
 
         unqueued
@@ -2497,6 +2488,7 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
             let place_actions = self.unqueue_filtered(|q| q.unqueue_add());
             let placed = !place_actions.is_empty();
 
+            let _zone = placed.then(|| crate::rv_prof::zone(crate::rv_prof::Zone::PlaceTags));
             for (_, tag) in place_actions {
                 let mut reader = data.read_from(tag.tag_start);
                 let version = match tag.tag_type {
@@ -2512,7 +2504,7 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
             let quiet = children_quiet
                 && !placed
                 && !self.playing()
-                && self.0.queued_tags.borrow().is_empty()
+                && self.0.queued_tags.borrow().0.is_empty()
                 && !self.base().lifecycle_dirty();
             self.base().set_enter_quiet(quiet);
         } else {
@@ -4350,22 +4342,21 @@ impl<'gc, 'a> MovieClip<'gc> {
         let swf_ptr = self.0.shared.get().swf.as_ref().as_ptr();
         let tag_ptr = reader.get_ref().as_ptr();
         let tag_start = (tag_ptr.addr() - swf_ptr.addr()) as u64;
-        let place_object = if version == 1 {
-            reader.read_place_object()
-        } else {
-            reader.read_place_object_2_or_3(version)
-        }?;
+        // RuffleVita: only the depth matters here; the tag is read in full when
+        // it runs. It follows two bytes (a character id, or the flags of
+        // versions 3 and 4), or the one byte of version 2's flags.
+        let at = if version == 2 { 1 } else { 2 };
+        let depth = match reader.get_ref().get(at..at + 2) {
+            Some(b) => u16::from_le_bytes([b[0], b[1]]),
+            None => return Err(swf::error::Error::invalid_data("PlaceObject is too short").into()),
+        };
 
         let new_tag = QueuedTag {
             tag_type: QueuedTagAction::Place(version),
             tag_start,
         };
         let mut queued_tags = self.0.queued_tags.borrow_mut();
-        let bucket = queued_tags
-            .entry(place_object.depth as Depth)
-            .or_insert_with(|| QueuedTagList::None);
-
-        bucket.queue_add(new_tag);
+        queued_tags.bucket(depth as Depth).queue_add(new_tag);
 
         Ok(())
     }
@@ -4443,11 +4434,9 @@ impl<'gc, 'a> MovieClip<'gc> {
             tag_start,
         };
         let mut queued_tags = self.0.queued_tags.borrow_mut();
-        let bucket = queued_tags
-            .entry(remove_object.depth as Depth)
-            .or_insert_with(|| QueuedTagList::None);
-
-        bucket.queue_remove(new_tag);
+        queued_tags
+            .bucket(remove_object.depth as Depth)
+            .queue_remove(new_tag);
 
         Ok(())
     }
@@ -4805,6 +4794,22 @@ pub enum QueuedTagList {
     Add(QueuedTag),
     Remove(QueuedTag),
     RemoveThenAdd(QueuedTag, QueuedTag),
+}
+
+/// RuffleVita: the queued tags of a frame by depth. There are few of them, so a
+/// list is faster than a map, and it keeps its memory from frame to frame.
+#[derive(Clone, Default)]
+struct TagQueue(Vec<(Depth, QueuedTagList)>);
+
+impl TagQueue {
+    fn bucket(&mut self, depth: Depth) -> &mut QueuedTagList {
+        let found = self.0.iter().position(|(d, _)| *d == depth);
+        let at = found.unwrap_or_else(|| {
+            self.0.push((depth, QueuedTagList::None));
+            self.0.len() - 1
+        });
+        &mut self.0[at].1
+    }
 }
 
 impl QueuedTagList {

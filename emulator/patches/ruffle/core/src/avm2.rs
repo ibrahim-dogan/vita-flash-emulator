@@ -460,6 +460,7 @@ impl<'gc> Avm2<'gc> {
             return;
         }
 
+        let _zone = crate::rv_prof::zone(crate::rv_prof::Zone::Broadcast);
         let el_length = context
             .avm2
             .broadcast_list
