@@ -299,6 +299,13 @@ impl From<Matrix> for swf::Matrix {
 /// This is the rounding method used by Flash for the above transforms.
 /// This also clamps out-of-range values and NaN to `i32::MIN`.
 fn round_to_i32(f: f32) -> i32 {
+    // RuffleVita: the CPU has no instruction for this, and the library function
+    // takes a while; every object needs dozens of these per frame. At 1.5 * 2^23
+    // a float has no room for fractions, so adding that rounds, ties to even.
+    const NO_FRACTIONS: f32 = 12_582_912.0;
+    if f.abs() < 4_194_304.0 {
+        return (f + NO_FRACTIONS).to_bits() as i32 - NO_FRACTIONS.to_bits() as i32;
+    }
     if f.is_finite() {
         if f < 2_147_483_648.0_f32 {
             f.round_ties_even() as i32
@@ -315,6 +322,20 @@ fn round_to_i32(f: f32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rounding() {
+        for i in -40_000_000..40_000_000 {
+            let f = i as f32 / 8.0;
+            assert_eq!(round_to_i32(f), f.round_ties_even() as i32, "{f}");
+        }
+        for f in [4_194_303.5, 4_194_304.0, -4_194_304.5, 8e8, -8e8, 0.49999997, -0.0] {
+            assert_eq!(round_to_i32(f), f.round_ties_even() as i32, "{f}");
+        }
+        assert_eq!(round_to_i32(f32::NAN), 0);
+        assert_eq!(round_to_i32(f32::INFINITY), 0);
+        assert_eq!(round_to_i32(3e9), i32::MIN);
+    }
     use approx::{AbsDiffEq, UlpsEq, assert_ulps_eq};
 
     macro_rules! test_inverse {
