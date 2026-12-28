@@ -39,6 +39,8 @@ use swf::{BlendMode, Color, Twips};
 use thiserror::Error;
 
 mod filters;
+mod fixed;
+mod lod;
 
 #[derive(Error, Debug)]
 pub enum Error {
@@ -60,6 +62,7 @@ const BITMAP_FRAGMENT_GLSL: &str = include_str!("../shaders/bitmap.frag");
 const BATCH_VERTEX_GLSL: &str = include_str!("../shaders/batch.vert");
 const BATCH_BITMAP_VERTEX_GLSL: &str = include_str!("../shaders/batch_bitmap.vert");
 const BATCH_GRADIENT_VERTEX_GLSL: &str = include_str!("../shaders/batch_gradient.vert");
+const STATIC_VERTEX_GLSL: &str = include_str!("../shaders/static.vert");
 const BATCH_GRADIENT_FRAGMENT_GLSL: &str = include_str!("../shaders/batch_gradient.frag");
 
 /// Translates a GLSL ES 1.00 shader into GLSL 1.50 when running on a desktop
@@ -282,8 +285,8 @@ const BATCHABLE_MAX_VERTICES: usize = 1024;
 const BATCH_MAX_VERTICES: usize = u16::MAX as usize;
 
 /// RuffleVita: what the draw calls were, for tuning batching (timedemo).
-pub static RENDER_STATS: [AtomicU32; 11] = [const { AtomicU32::new(0) }; 11];
-pub const RENDER_STAT_NAMES: [&str; 11] = [
+pub static RENDER_STATS: [AtomicU32; 13] = [const { AtomicU32::new(0) }; 13];
+pub const RENDER_STAT_NAMES: [&str; 13] = [
     "colour batches",
     "batched colour",
     "big colour",
@@ -295,6 +298,8 @@ pub const RENDER_STAT_NAMES: [&str; 11] = [
     "batched bitmap",
     "gradient batches",
     "batched gradient",
+    "batched vertices",
+    "whole shapes",
 ];
 fn stat(i: usize) {
     RENDER_STATS[i].fetch_add(1, Ordering::Relaxed);
@@ -359,6 +364,7 @@ pub struct GlowRenderBackend {
     batch_program: ShaderProgram,
     bitmap_batch_program: ShaderProgram,
     gradient_batch_program: ShaderProgram,
+    fixed_program: ShaderProgram,
 
     /// Solid-colour shapes waiting to be drawn in one call.
     batch: ColorBatch,
@@ -512,7 +518,10 @@ impl GlowRenderBackend {
                 ShaderProgram::new(&gl, batch_bitmap_vertex, bitmap_fragment)?;
             let gradient_batch_program =
                 ShaderProgram::new(&gl, batch_gradient_vertex, batch_gradient_fragment)?;
+            let fixed_vertex = compile_shader(&gl, glow::VERTEX_SHADER, STATIC_VERTEX_GLSL)?;
+            let fixed_program = ShaderProgram::new(&gl, fixed_vertex, batch_gradient_fragment)?;
             for shader in [
+                fixed_vertex,
                 batch_vertex,
                 batch_bitmap_vertex,
                 batch_gradient_vertex,
@@ -559,6 +568,7 @@ impl GlowRenderBackend {
                 batch_program,
                 bitmap_batch_program,
                 gradient_batch_program,
+                fixed_program,
                 batch,
                 bitmap_batch,
                 gradient_batch,
@@ -750,11 +760,15 @@ impl GlowRenderBackend {
         &mut self,
         shape: DistilledShape,
         bitmap_source: &dyn BitmapSource,
-    ) -> Result<Vec<MeshDraw>, Error> {
+    ) -> Result<(Vec<MeshDraw>, [f32; 4]), Error> {
         use ruffle_render::tessellator::DrawType as TessDrawType;
 
         let lyon_mesh = self.shape_tessellator.tessellate_shape(shape, bitmap_source);
 
+        let corners = lyon_mesh.draws.iter().flat_map(|draw| &draw.vertices);
+        let bounds = corners.fold([f32::MAX, f32::MAX, f32::MIN, f32::MIN], |b, v| {
+            [b[0].min(v.x), b[1].min(v.y), b[2].max(v.x), b[3].max(v.y)]
+        });
         let mut draws = Vec::with_capacity(lyon_mesh.draws.len());
         for draw in lyon_mesh.draws {
             let num_indices = draw.indices.len() as i32;
@@ -870,7 +884,7 @@ impl GlowRenderBackend {
             }
         }
 
-        Ok(draws)
+        Ok((draws, bounds))
     }
 
     /// Draws the pending batch, if any, with the state that was current
@@ -917,6 +931,7 @@ impl GlowRenderBackend {
             );
             DRAW_CALLS.fetch_add(1, Ordering::Relaxed);
             stat(9);
+            RENDER_STATS[11].fetch_add(batch.vertices.len() as u32, Ordering::Relaxed);
             gl.draw_elements(glow::TRIANGLES, batch.indices.len() as i32, glow::UNSIGNED_SHORT, 0);
         }
         batch.vertices.clear();
@@ -965,6 +980,7 @@ impl GlowRenderBackend {
             );
             DRAW_CALLS.fetch_add(1, Ordering::Relaxed);
             stat(0);
+            RENDER_STATS[11].fetch_add(batch.vertices.len() as u32, Ordering::Relaxed);
             gl.draw_elements(glow::TRIANGLES, batch.indices.len() as i32, glow::UNSIGNED_SHORT, 0);
         }
         batch.vertices.clear();
@@ -1008,6 +1024,7 @@ impl GlowRenderBackend {
             );
             DRAW_CALLS.fetch_add(1, Ordering::Relaxed);
             stat(5);
+            RENDER_STATS[11].fetch_add(batch.vertices.len() as u32, Ordering::Relaxed);
             gl.draw_elements(glow::TRIANGLES, batch.indices.len() as i32, glow::UNSIGNED_SHORT, 0);
         }
         batch.vertices.clear();
@@ -1208,6 +1225,39 @@ impl GlowRenderBackend {
             && outer.iter().all(|mode| {
                 matches!(mode, RenderBlendMode::Builtin(BlendMode::Normal | BlendMode::Layer))
             })
+    }
+
+    /// Whether something with these bounds (x and y from, x and y to) changes
+    /// nothing: it's outside of the picture or fully transparent. Games keep a
+    /// lot of both around.
+    fn unseen(&self, matrix: &Matrix, bounds: [f32; 4], color: &swf::ColorTransform) -> bool {
+        let is_mask =
+            matches!(self.mask_state, MaskState::DrawMaskStencil | MaskState::ClearMaskStencil);
+        let alpha = color.a_multiply.to_f32().max(0.0) + f32::from(color.a_add) / 255.0;
+        if !is_mask
+            && alpha * 255.0 < 0.5
+            && self.blend_modes.iter().all(|mode| {
+                matches!(mode, RenderBlendMode::Builtin(BlendMode::Normal | BlendMode::Layer))
+            })
+        {
+            return true;
+        }
+        // The middle and half the size, from pixels to -1..1.
+        let half = [(bounds[2] - bounds[0]) / 2.0, (bounds[3] - bounds[1]) / 2.0];
+        let (x, y) = (bounds[0] + half[0], bounds[1] + half[1]);
+        let middle = [
+            matrix.a * x + matrix.c * y + matrix.tx.to_pixels() as f32,
+            matrix.b * x + matrix.d * y + matrix.ty.to_pixels() as f32,
+        ];
+        let size = [
+            (matrix.a * half[0]).abs() + (matrix.c * half[1]).abs(),
+            (matrix.b * half[0]).abs() + (matrix.d * half[1]).abs(),
+        ];
+        // A pixel more, for what the GPU rounds.
+        (0..2).any(|i| {
+            let (scale, offset) = (self.view_matrix[i][i], self.view_matrix[3][i]);
+            (middle[i] * scale + offset).abs() > 1.0 + (size[i] + 1.0) * scale.abs()
+        })
     }
 
     fn current_blend_mode(&self) -> RenderBlendMode {
@@ -1778,6 +1828,7 @@ impl GlowRenderBackend {
             ProgramKind::Batch => &self.batch_program,
             ProgramKind::BitmapBatch => &self.bitmap_batch_program,
             ProgramKind::GradientBatch => &self.gradient_batch_program,
+            ProgramKind::Fixed => &self.fixed_program,
         };
         if std::ptr::eq(program, self.active_program) {
             return;
@@ -1970,6 +2021,7 @@ enum ProgramKind {
     Batch,
     BitmapBatch,
     GradientBatch,
+    Fixed,
 }
 
 fn world_matrix(matrix: &Matrix) -> [[f32; 4]; 4] {
@@ -2112,14 +2164,14 @@ impl RenderBackend for GlowRenderBackend {
         shape: DistilledShape,
         bitmap_source: &dyn BitmapSource,
     ) -> ShapeHandle {
-        let draws = match self.register_shape_internal(shape, bitmap_source) {
-            Ok(draws) => draws,
+        let (draws, bounds) = match self.register_shape_internal(shape, bitmap_source) {
+            Ok(mesh) => mesh,
             Err(e) => {
                 log::error!("Couldn't register shape: {e:?}");
-                vec![]
+                (vec![], [0.0; 4])
             }
         };
-        ShapeHandle(Arc::new(Mesh { draws, gl: self.gl.clone() }))
+        ShapeHandle(Arc::new(Mesh { draws, bounds, fixed: Default::default(), gl: self.gl.clone() }))
     }
 
     fn submit_frame(
@@ -2384,6 +2436,9 @@ impl CommandHandler for GlowRenderBackend {
         let mut matrix = transform.matrix;
         pixel_snapping.apply(&mut matrix);
         matrix *= Matrix::scale(entry.width as f32, entry.height as f32);
+        if self.unseen(&matrix, [0.0, 0.0, 1.0, 1.0], &transform.color_transform) {
+            return;
+        }
 
         let mult_color = transform.color_transform.mult_rgba_normalized();
         let add_color = transform.color_transform.add_rgba_normalized();
@@ -2418,6 +2473,10 @@ impl CommandHandler for GlowRenderBackend {
     }
 
     fn render_shape(&mut self, shape: ShapeHandle, transform: Transform) {
+        let bounds = as_mesh(&shape).bounds;
+        if self.unseen(&transform.matrix, bounds, &transform.color_transform) {
+            return;
+        }
         let world_matrix = world_matrix(&transform.matrix);
         let mult_color = transform.color_transform.mult_rgba_normalized();
         let add_color = transform.color_transform.add_rgba_normalized();
@@ -2427,10 +2486,32 @@ impl CommandHandler for GlowRenderBackend {
             || self.mask_state == MaskState::ClearMaskStencil;
 
         let mesh = as_mesh(&shape);
+        // (Lines are left out of masks, so those can't be drawn whole.)
+        let fixed = (self.batching && !drawing_stencil)
+            .then(|| mesh.fixed(&transform.matrix, &self.color_program, &self.fixed_program))
+            .flatten();
+        if let Some(fixed) = fixed {
+            let _zone = rv_prof::zone(rv_prof::Zone::GlDraw);
+            stat(12);
+            if fixed.gradients {
+                self.use_program(ProgramKind::Fixed);
+                self.ramp_atlas.bind(&self.gl);
+            } else {
+                self.use_program(ProgramKind::Color);
+            }
+            self.set_color_uniforms(&world_matrix, mult_color, add_color);
+            unsafe {
+                self.gl.bind_vertex_array(Some(fixed.vao));
+                DRAW_CALLS.fetch_add(1, Ordering::Relaxed);
+                self.gl.draw_elements(glow::TRIANGLES, fixed.indices, glow::UNSIGNED_SHORT, 0);
+            }
+            return;
+        }
         let mut color: Option<ColorTransformer> = None;
         for draw in &mesh.draws {
             let draw = match draw {
                 MeshDraw::Cpu(cpu) => {
+                    let cpu = cpu.for_size(&transform.matrix);
                     // Ignore strokes when drawing a mask stencil.
                     let count = if drawing_stencil { cpu.num_mask_indices } else { cpu.indices.len() };
                     if count > 0 {
@@ -2760,18 +2841,9 @@ struct BitmapDraw {
 struct Mesh {
     gl: Arc<glow::Context>,
     draws: Vec<MeshDraw>,
-}
-
-impl Drop for Mesh {
-    fn drop(&mut self) {
-        unsafe {
-            for draw in &self.draws {
-                if let MeshDraw::Gpu(draw) = draw {
-                    self.gl.delete_vertex_array(draw.vao);
-                }
-            }
-        }
-    }
+    /// x and y from, x and y to, in shape space.
+    bounds: [f32; 4],
+    fixed: fixed::Fixed,
 }
 
 impl ShapeHandleImpl for Mesh {}
@@ -3292,6 +3364,7 @@ struct CpuDraw {
     indices: Box<[u16]>,
     /// Masks draw only the fills: this many indices.
     num_mask_indices: usize,
+    lods: lod::Lods,
 }
 
 impl CpuDraw {
@@ -3303,6 +3376,7 @@ impl CpuDraw {
             colors,
             indices: indices.iter().map(|&i| i as u16).collect(),
             num_mask_indices,
+            lods: Default::default(),
         }
     }
 }
