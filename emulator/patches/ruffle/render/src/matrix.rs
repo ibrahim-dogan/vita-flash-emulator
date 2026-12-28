@@ -231,6 +231,18 @@ impl std::ops::Mul<Rectangle<Twips>> for Matrix {
             return Default::default();
         }
 
+        // RuffleVita: without rotation or skew, two corners say it all.
+        if self.b == 0.0 && self.c == 0.0 {
+            let p0 = self * Point::new(rhs.x_min, rhs.y_min);
+            let p1 = self * Point::new(rhs.x_max, rhs.y_max);
+            return Rectangle {
+                x_min: p0.x.min(p1.x),
+                x_max: p0.x.max(p1.x),
+                y_min: p0.y.min(p1.y),
+                y_max: p0.y.max(p1.y),
+            };
+        }
+
         let p0 = self * Point::new(rhs.x_min, rhs.y_min);
         let p1 = self * Point::new(rhs.x_min, rhs.y_max);
         let p2 = self * Point::new(rhs.x_max, rhs.y_min);
