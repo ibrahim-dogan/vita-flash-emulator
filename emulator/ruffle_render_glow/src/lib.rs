@@ -123,24 +123,55 @@ pub static MEMORY_PROBE: std::sync::OnceLock<fn() -> Option<String>> = std::sync
 /// Free GPU memory in bytes; set by the app (vitaGL's pools on Vita).
 pub static GPU_FREE: std::sync::OnceLock<fn() -> usize> = std::sync::OnceLock::new();
 
-/// RuffleVita: refuses a large texture that would use up the GPU memory.
-/// vitaGL crashes when it runs out; a refused texture is an error Ruffle
-/// handles (a bitmap cache is skipped, a BitmapData ends just that game).
 /// RuffleVita: memory to keep free after a texture, so the many small bitmaps
 /// a game registers afterwards still fit.
 const KEEP_FREE: usize = 12 << 20;
 
-fn check_gpu_room(width: u32, height: u32) -> Result<(), BitmapError> {
-    const LARGE: usize = 1 << 20;
+/// Bytes of textures that belong to bitmaps.
+static TEXTURE_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Free GPU memory, if known. On the desktop `RUFFLEVITA_GPU_MB` plays a
+/// device with that much for bitmaps.
+fn gpu_free() -> Option<usize> {
+    if let Some(free) = GPU_FREE.get() {
+        return Some(free());
+    }
+    static TOTAL: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let total = (*TOTAL.get_or_init(|| {
+        let mb: usize = std::env::var("RUFFLEVITA_GPU_MB").ok()?.parse().ok()?;
+        Some(mb << 20)
+    }))?;
+    Some(total.saturating_sub(TEXTURE_BYTES.load(Ordering::Relaxed)))
+}
+
+/// RuffleVita: the size to give the texture of a bitmap that a game draws
+/// into. A level can ask for a dozen textures of 20 MB each (Happy Wheels),
+/// more than the Vita has. A large one may take a sixth of the room that is
+/// left and is made smaller beyond that, so the last one still gets its share;
+/// what is drawn into it is scaled to fit. vitaGL crashes when it runs out, so
+/// what can't fit at all is an error.
+fn offscreen_size(width: u32, height: u32, max_size: u32) -> Result<(u32, u32), BitmapError> {
+    const LARGE: usize = 4 << 20;
+    const SHARE: usize = 6;
     let bytes = width as usize * height as usize * 4;
-    match GPU_FREE.get() {
-        Some(free) if bytes >= LARGE && free() < bytes + KEEP_FREE => {
+    let mut scale = (max_size as f64 / width.max(height).max(1) as f64).min(1.0);
+    if let Some(free) = gpu_free().filter(|_| bytes >= LARGE) {
+        let room = free.saturating_sub(KEEP_FREE);
+        let budget = (room / SHARE).max(LARGE);
+        scale = scale.min((budget as f64 / bytes as f64).sqrt());
+        if room < LARGE.min(bytes) {
             let memory = MEMORY_PROBE.get().and_then(|probe| probe()).unwrap_or_default();
             log::warn!(target: "rufflevita", "Not enough GPU memory for a {width}x{height} texture \u{b7} {memory}");
-            Err(BitmapError::Unimplemented("not enough GPU memory".into()))
+            return Err(BitmapError::Unimplemented("not enough GPU memory".into()));
         }
-        _ => Ok(()),
     }
+    if scale >= 1.0 {
+        return Ok((width, height));
+    }
+    let size = |side: u32| ((side as f64 * scale) as u32).max(1);
+    let (w, h) = (size(width), size(height));
+    log::info!(target: "rufflevita", "A {width}x{height} bitmap gets a {w}x{h} texture");
+    Ok((w, h))
 }
 
 /// RuffleVita: the largest width/height for a bitmap that fits in the GPU
@@ -148,7 +179,7 @@ fn check_gpu_room(width: u32, height: u32) -> Result<(), BitmapError> {
 /// when there is no GPU probe (desktop) or it already fits. Keeps the aspect
 /// ratio; never goes below 64 px on a side so something always uploads.
 fn memory_limited_size(width: u32, height: u32) -> Option<(u32, u32)> {
-    let free = (GPU_FREE.get()?)();
+    let free = gpu_free()?;
     let bytes = width as usize * height as usize * 4;
     let budget = free.saturating_sub(KEEP_FREE);
     if bytes <= budget {
@@ -176,6 +207,54 @@ fn resize_bitmap(bitmap: &mut Bitmap, width: u32, height: u32, format: u32) {
         let resized = image::imageops::resize(&image, width, height, filter);
         *bitmap = Bitmap::new(width, height, BitmapFormat::Rgb, resized.into_raw());
     }
+}
+
+/// The area `region` of `bitmap` covers in a texture of `tex` pixels, and its
+/// pixels scaled to that size.
+fn scale_region(
+    bitmap: &Bitmap,
+    region: PixelRegion,
+    tex: (u32, u32),
+    bpp: usize,
+) -> (PixelRegion, Vec<u8>) {
+    let (width, height) = (bitmap.width() as usize, bitmap.height() as usize);
+    let to = scaled_region(region, (bitmap.width(), bitmap.height()), tex);
+    let data = bitmap.data();
+    // Averages up to 2x2 texels, which is enough for the scales used here.
+    let pair = |i: u32, side: usize, tex: u32| {
+        let at = |i: f64| ((i * side as f64 / tex as f64) as usize).min(side - 1);
+        (at(i as f64 + 0.25), at(i as f64 + 0.75))
+    };
+    let mut out = Vec::with_capacity(to.width() as usize * to.height() as usize * bpp);
+    for y in to.y_min..to.y_max {
+        let (y0, y1) = pair(y, height, tex.1);
+        for x in to.x_min..to.x_max {
+            let (x0, x1) = pair(x, width, tex.0);
+            for c in 0..bpp {
+                let at = |x: usize, y: usize| u32::from(data[(y * width + x) * bpp + c]);
+                out.push(((at(x0, y0) + at(x1, y0) + at(x0, y1) + at(x1, y1) + 2) / 4) as u8);
+            }
+        }
+    }
+    (to, out)
+}
+
+/// `region` of a bitmap of `size` in its texture of `tex` pixels, rounded out.
+fn scaled_region(region: PixelRegion, size: (u32, u32), tex: (u32, u32)) -> PixelRegion {
+    if size == tex {
+        return region;
+    }
+    let down = |v: u32, size: u32, tex: u32| (v as u64 * tex as u64 / size.max(1) as u64) as u32;
+    let up = |v: u32, size: u32, tex: u32| {
+        ((v as u64 * tex as u64).div_ceil(size.max(1) as u64) as u32).min(tex)
+    };
+    let (x, y) = (down(region.x_min, size.0, tex.0), down(region.y_min, size.1, tex.1));
+    PixelRegion::for_region(
+        x,
+        y,
+        up(region.x_max, size.0, tex.0).saturating_sub(x),
+        up(region.y_max, size.1, tex.1).saturating_sub(y),
+    )
 }
 
 /// Logs work on large textures together with free memory, so that running
@@ -315,8 +394,11 @@ pub struct GlowRenderBackend {
 #[derive(Debug)]
 struct RegistryData {
     gl: Arc<glow::Context>,
+    /// The bitmap's size, as the game knows it.
     width: u32,
     height: u32,
+    /// The texture's size, smaller where the GPU memory was short.
+    tex_size: (u32, u32),
     texture: glow::Texture,
     /// Currently applied (filter, wrap) sampler parameters, to skip redundant
     /// `glTexParameter` calls.
@@ -328,6 +410,22 @@ struct RegistryData {
 }
 
 impl RegistryData {
+    fn bytes(&self) -> usize {
+        self.tex_size.0 as usize * self.tex_size.1 as usize * 4
+    }
+
+    fn is_scaled(&self) -> bool {
+        self.tex_size != (self.width, self.height)
+    }
+
+    /// The size of a pixel of the bitmap in texels.
+    fn scale(&self) -> (f32, f32) {
+        (
+            self.tex_size.0 as f32 / self.width.max(1) as f32,
+            self.tex_size.1 as f32 / self.height.max(1) as f32,
+        )
+    }
+
     /// Binds the texture to unit 0 and applies the sampler state if it changed.
     fn bind(&self, gl: &glow::Context, filter: u32, wrap: u32) {
         unsafe {
@@ -355,6 +453,7 @@ impl Drop for RegistryData {
             }
             self.gl.delete_texture(self.texture);
         }
+        TEXTURE_BYTES.fetch_sub(self.bytes(), Ordering::Relaxed);
     }
 }
 
@@ -1161,6 +1260,31 @@ impl GlowRenderBackend {
     /// Reads `bounds` of a texture into `pixels`, rows `width * 4` bytes
     /// apart, which is the layout `copy_pixels_to_bitmapdata` expects.
     fn read_back(&mut self, entry: &RegistryData, bounds: PixelRegion, pixels: &mut [u8]) {
+        let size = (entry.width, entry.height);
+        if size == entry.tex_size {
+            return self.read_texels(entry, bounds, pixels);
+        }
+        let from = scaled_region(bounds, size, entry.tex_size);
+        let mut texels = vec![0u8; from.width() as usize * from.height() as usize * 4];
+        self.read_texels(entry, from, &mut texels);
+        let at = |v: u32, size: u32, tex: u32, min: u32, max: u32| {
+            (((v as u64 * 2 + 1) * tex as u64 / (size as u64 * 2)) as u32).clamp(min, max - 1) - min
+        };
+        let mut out = pixels.chunks_exact_mut(4);
+        for y in bounds.y_min..bounds.y_max {
+            let row = at(y, size.1, entry.tex_size.1, from.y_min, from.y_max) * from.width();
+            for x in bounds.x_min..bounds.x_max {
+                let x = at(x, size.0, entry.tex_size.0, from.x_min, from.x_max);
+                let src = (row + x) as usize * 4;
+                if let Some(pixel) = out.next() {
+                    pixel.copy_from_slice(&texels[src..src + 4]);
+                }
+            }
+        }
+    }
+
+    /// `read_back`, but `bounds` are texels.
+    fn read_texels(&mut self, entry: &RegistryData, bounds: PixelRegion, pixels: &mut [u8]) {
         let (width, height) = (bounds.width(), bounds.height());
         self.reset_gl_state();
         unsafe {
@@ -1168,7 +1292,7 @@ impl GlowRenderBackend {
                 self.gl.bind_framebuffer(glow::FRAMEBUFFER, Some(framebuffer));
                 self.gl.read_pixels(
                     bounds.x_min as i32,
-                    read_row(bounds.y_min, height, entry.height),
+                    read_row(bounds.y_min, height, entry.tex_size.1),
                     width as i32,
                     height as i32,
                     glow::RGBA,
@@ -1269,13 +1393,15 @@ impl GlowRenderBackend {
         }
         let mut region = bounds;
         region.clamp(entry.width, entry.height);
+        let region = scaled_region(region, (entry.width, entry.height), entry.tex_size);
+        let scale = entry.scale();
         for (x, y, w, h) in tiles(region) {
             unsafe {
                 self.gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.offscreen_framebuffer));
                 self.gl.viewport(0, 0, w as i32, h as i32);
             }
             self.blit_texture_tile(entry, x, y, w, h);
-            self.render_tile(commands.clone(), x, y, w, h);
+            self.render_tile(commands.clone(), x, y, w, h, scale);
             self.copy_scratch_to_texture(entry, x, y, w, h);
         }
         true
@@ -1329,7 +1455,7 @@ impl GlowRenderBackend {
             entry.bind(&self.gl, glow::NEAREST, glow::CLAMP_TO_EDGE);
             let dst = vglGetTexDataPointer(glow::TEXTURE_2D);
             if !src.is_null() && !dst.is_null() {
-                let (src_stride, dst_stride) = (row_stride(SCRATCH_SIZE), row_stride(entry.width));
+                let (src_stride, dst_stride) = (row_stride(SCRATCH_SIZE), row_stride(entry.tex_size.0));
                 let result = sceGxmTransferCopy(
                     w,
                     h,
@@ -1382,14 +1508,23 @@ impl GlowRenderBackend {
     }
 
     /// Runs `commands` into the bound framebuffer, which shows the bitmap
-    /// area `x..x + w`, `y..y + h` (in pixels, row 0 at the top).
-    fn render_tile(&mut self, commands: CommandList, x: u32, y: u32, w: u32, h: u32) {
+    /// area `x..x + w`, `y..y + h` (in texels, row 0 at the top). `scale` is
+    /// the size of a pixel in texels.
+    fn render_tile(
+        &mut self,
+        commands: CommandList,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+        scale: (f32, f32),
+    ) {
         let (w, h) = (w.max(1) as f32, h.max(1) as f32);
         unsafe { self.gl.viewport(0, 0, w as i32, h as i32) };
         // Note: un-flipped Y, so texture row 0 is the top of the bitmap.
         self.view_matrix = [
-            [2.0 / w, 0.0, 0.0, 0.0],
-            [0.0, 2.0 / h, 0.0, 0.0],
+            [2.0 * scale.0 / w, 0.0, 0.0, 0.0],
+            [0.0, 2.0 * scale.1 / h, 0.0, 0.0],
             [0.0, 0.0, 1.0, 0.0],
             [-1.0 - 2.0 * x as f32 / w, -1.0 - 2.0 * y as f32 / h, 0.0, 1.0],
         ];
@@ -1411,7 +1546,7 @@ impl GlowRenderBackend {
     /// framebuffer's viewport, replacing its contents.
     fn blit_texture_tile(&mut self, entry: &RegistryData, x: u32, y: u32, w: u32, h: u32) {
         self.flush_batch();
-        let (tw, th) = (entry.width.max(1) as f32, entry.height.max(1) as f32);
+        let (tw, th) = (entry.tex_size.0.max(1) as f32, entry.tex_size.1.max(1) as f32);
         unsafe {
             let gl = &self.gl;
             gl.disable(glow::STENCIL_TEST);
@@ -1752,7 +1887,7 @@ impl RenderBackend for GlowRenderBackend {
     ) -> Option<Box<dyn SyncHandle>> {
         self.flush_batch();
         let entry = as_registry_data(&handle);
-        let (width, height) = (entry.width, entry.height);
+        let (width, height) = entry.tex_size;
         log_large_texture("Drawing into", width, height);
         let draws = entry.offscreen_draws.get() + 1;
         entry.offscreen_draws.set(draws);
@@ -1773,7 +1908,7 @@ impl RenderBackend for GlowRenderBackend {
         let drawn = match framebuffer {
             Some(framebuffer) => {
                 unsafe { self.gl.bind_framebuffer(glow::FRAMEBUFFER, Some(framebuffer)) };
-                self.render_tile(commands, 0, 0, width, height);
+                self.render_tile(commands, 0, 0, width, height, entry.scale());
                 true
             }
             None => self.render_offscreen_tiled(entry, commands, bounds),
@@ -1845,6 +1980,7 @@ impl RenderBackend for GlowRenderBackend {
 
     fn register_bitmap(&mut self, bitmap: Bitmap<'_>) -> Result<BitmapHandle, BitmapError> {
         let format = texture_format(bitmap.format());
+        let (width, height) = (bitmap.width(), bitmap.height());
         let mut bitmap = if format == glow::RGB {
             bitmap.to_rgb()
         } else {
@@ -1874,13 +2010,15 @@ impl RenderBackend for GlowRenderBackend {
             );
             let entry = RegistryData {
                 gl: self.gl.clone(),
-                width: bitmap.width(),
-                height: bitmap.height(),
+                width,
+                height,
+                tex_size: (bitmap.width(), bitmap.height()),
                 texture,
                 params: Cell::new((0, 0)),
                 offscreen_draws: Cell::new(0),
                 framebuffer: Cell::new(None),
             };
+            TEXTURE_BYTES.fetch_add(entry.bytes(), Ordering::Relaxed);
             entry.bind(&self.gl, glow::LINEAR, glow::CLAMP_TO_EDGE);
             Ok(BitmapHandle(Arc::new(entry)))
         }
@@ -1894,19 +2032,30 @@ impl RenderBackend for GlowRenderBackend {
     ) -> Result<(), BitmapError> {
         let entry = as_registry_data(handle);
         let format = texture_format(bitmap.format());
-        let mut bitmap = if format == glow::RGB {
+        let bitmap = if format == glow::RGB {
             bitmap.to_rgb()
         } else {
             bitmap.to_rgba()
         };
-        let resized = self.clamp_bitmap(&mut bitmap, format);
         let bpp: usize = if format == glow::RGB { 3 } else { 4 };
 
         unsafe {
             self.gl.bind_texture(glow::TEXTURE_2D, Some(entry.texture));
-            let whole = resized
-                || region.width() >= bitmap.width() && region.height() >= bitmap.height();
-            if whole {
+            let whole = region.width() >= bitmap.width() && region.height() >= bitmap.height();
+            if (bitmap.width(), bitmap.height()) != entry.tex_size {
+                let (to, pixels) = scale_region(&bitmap, region, entry.tex_size, bpp);
+                self.gl.tex_sub_image_2d(
+                    glow::TEXTURE_2D,
+                    0,
+                    to.x_min as i32,
+                    to.y_min as i32,
+                    to.width() as i32,
+                    to.height() as i32,
+                    format,
+                    glow::UNSIGNED_BYTE,
+                    glow::PixelUnpackData::Slice(Some(&pixels)),
+                );
+            } else if whole {
                 self.gl.tex_image_2d(
                     glow::TEXTURE_2D,
                     0,
@@ -2022,25 +2171,25 @@ impl RenderBackend for GlowRenderBackend {
         width: u32,
         height: u32,
     ) -> Result<BitmapHandle, BitmapError> {
-        check_gpu_room(width, height)?;
+        let tex_size = offscreen_size(width, height, self.max_texture_size)?;
         unsafe {
             let texture = self
                 .gl
                 .create_texture()
                 .map_err(|e| BitmapError::Unimplemented(e.into()))?;
             self.gl.bind_texture(glow::TEXTURE_2D, Some(texture));
-            log_large_texture("Creating", width, height);
+            log_large_texture("Creating", tex_size.0, tex_size.1);
             // Allocate storage so the texture can back an offscreen framebuffer.
             // It must start out transparent: vitaGL clears new textures, but
             // desktop GL leaves them undefined.
             let zeros = (!self.gl.version().is_embedded)
-                .then(|| vec![0u8; width as usize * height as usize * 4]);
+                .then(|| vec![0u8; tex_size.0 as usize * tex_size.1 as usize * 4]);
             self.gl.tex_image_2d(
                 glow::TEXTURE_2D,
                 0,
                 glow::RGBA as i32,
-                width as i32,
-                height as i32,
+                tex_size.0 as i32,
+                tex_size.1 as i32,
                 0,
                 glow::RGBA,
                 glow::UNSIGNED_BYTE,
@@ -2050,11 +2199,13 @@ impl RenderBackend for GlowRenderBackend {
                 gl: self.gl.clone(),
                 width,
                 height,
+                tex_size,
                 texture,
                 params: Cell::new((0, 0)),
                 offscreen_draws: Cell::new(0),
                 framebuffer: Cell::new(None),
             };
+            TEXTURE_BYTES.fetch_add(entry.bytes(), Ordering::Relaxed);
             entry.bind(&self.gl, glow::LINEAR, glow::CLAMP_TO_EDGE);
             Ok(BitmapHandle(Arc::new(entry)))
         }
@@ -2080,7 +2231,7 @@ impl CommandHandler for GlowRenderBackend {
         let add_color = transform.color_transform.add_rgba_normalized();
 
         if self.batching {
-            let filter = if smoothing { glow::LINEAR } else { glow::NEAREST };
+            let filter = if smoothing || entry.is_scaled() { glow::LINEAR } else { glow::NEAREST };
             self.begin_bitmap_batch(&bitmap, filter, false, mult_color, add_color, 4);
             self.bitmap_batch.append_quad(&matrix);
             stat(8);
