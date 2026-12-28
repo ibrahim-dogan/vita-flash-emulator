@@ -113,6 +113,7 @@ impl Turbulence {
         }
     }
 
+    #[cfg(test)]
     fn noise2(
         &self,
         color_channel: usize,
@@ -177,27 +178,6 @@ impl Turbulence {
         lerp(sy, a, b)
     }
 
-    #[expect(clippy::too_many_arguments)]
-    pub fn turbulence(
-        &self,
-        color_channel: usize,
-        point: (f64, f64),
-        base_freq: (f64, f64),
-        num_octaves: usize,
-        fractal_sum: bool,
-        do_stitching: bool,
-        tile_pos: (f64, f64),
-        tile_size: (f64, f64),
-        octave_offsets: &[(f64, f64)],
-    ) -> f64 {
-        let (base_freq, stitch_info) = if do_stitching {
-            Self::stitching(base_freq, tile_pos, tile_size)
-        } else {
-            (base_freq, None)
-        };
-        self.turbulence_with(color_channel, point, base_freq, stitch_info, num_octaves, fractal_sum, octave_offsets)
-    }
-
     /// RuffleVita: the frequencies and stitch values `turbulence` starts
     /// from, which are the same for every pixel of a `perlinNoise` call.
     pub fn stitching(
@@ -237,8 +217,8 @@ impl Turbulence {
         (base_freq, Some(stitch_info))
     }
 
-    /// `turbulence` with the starting values from `stitching` (or the base
-    /// frequencies and `None` when not stitching).
+    /// One value of what `Noise` works out for whole rows.
+    #[cfg(test)]
     #[expect(clippy::too_many_arguments)]
     pub fn turbulence_with(
         &self,
@@ -271,5 +251,182 @@ impl Turbulence {
             }
         }
         sum
+    }
+}
+
+/// RuffleVita: what one `perlinNoise` call works out, a row at a time. The
+/// reference implementation starts from scratch for every pixel, channel and
+/// octave, which froze Happy Wheels for ten seconds on the Vita. Here, what
+/// depends on only x or y is worked out once, by the very same operations.
+pub struct Noise<'a> {
+    turbulence: &'a Turbulence,
+    base_freq: (f64, f64),
+    fractal_sum: bool,
+    octaves: Vec<Octave>,
+}
+
+struct Octave {
+    offset: f64,
+    ratio: f64,
+    stitch_info: Option<StitchInfo>,
+    columns: Vec<Column>,
+}
+
+#[derive(Copy, Clone)]
+struct Column {
+    /// The lattice values left and right of it.
+    selectors: (i32, i32),
+    rx0: f64,
+    rx1: f64,
+    sx: f64,
+}
+
+/// The lattice points around `t`, not wrapped yet, and how far it is from them.
+fn lattice(t: f64) -> (i32, i32, f64, f64) {
+    let t = t + PERLIN_N as f64;
+    let b0 = t as i32;
+    let r0 = t - b0 as f64;
+    (b0, b0.wrapping_add(1), r0, r0 - 1.0)
+}
+
+impl<'a> Noise<'a> {
+    /// `base_freq` and `stitch_info` are from `Turbulence::stitching`, or as
+    /// given and `None` when not stitching.
+    pub fn new(
+        turbulence: &'a Turbulence,
+        width: u32,
+        base_freq: (f64, f64),
+        mut stitch_info: Option<StitchInfo>,
+        fractal_sum: bool,
+        octave_offsets: &[(f64, f64)],
+    ) -> Self {
+        let mut ratio = 1.0;
+        let octaves = octave_offsets
+            .iter()
+            .map(|offset| {
+                let columns = (0..width)
+                    .map(|x| {
+                        let (mut bx0, mut bx1, rx0, rx1) =
+                            lattice((f64::from(x) + offset.0) * base_freq.0 * ratio);
+                        if let Some(stitch_info) = stitch_info {
+                            if bx0 >= stitch_info.wrap_x {
+                                bx0 = bx0.wrapping_sub(stitch_info.width);
+                            }
+                            if bx1 >= stitch_info.wrap_x {
+                                bx1 = bx1.wrapping_sub(stitch_info.width);
+                            }
+                        }
+                        let selector = |b: i32| turbulence.lattice_selector[(b & BM) as usize];
+                        Column { selectors: (selector(bx0), selector(bx1)), rx0, rx1, sx: s_curve(rx0) }
+                    })
+                    .collect();
+                let octave = Octave { offset: offset.1, ratio, stitch_info, columns };
+                ratio *= 2.0;
+                if let Some(ref mut stitch_info) = stitch_info {
+                    // Subtracting PerlinN before the multiplication and adding
+                    // it afterward simplifies to subtracting it once.
+                    let wrap = |n: i32| n.wrapping_mul(2).wrapping_sub(PERLIN_N);
+                    stitch_info.width = stitch_info.width.wrapping_mul(2);
+                    stitch_info.wrap_x = wrap(stitch_info.wrap_x);
+                    stitch_info.height = stitch_info.height.wrapping_mul(2);
+                    stitch_info.wrap_y = wrap(stitch_info.wrap_y);
+                }
+                octave
+            })
+            .collect();
+        Self { turbulence, base_freq, fractal_sum, octaves }
+    }
+
+    /// The noise of row `y`, as long as the width.
+    pub fn row(&self, color_channel: usize, y: u32, sums: &mut [f64]) {
+        sums.fill(0.0);
+        let gradient = &self.turbulence.gradient[color_channel];
+        for octave in &self.octaves {
+            let (mut by0, mut by1, ry0, ry1) =
+                lattice((f64::from(y) + octave.offset) * self.base_freq.1 * octave.ratio);
+            if let Some(stitch_info) = octave.stitch_info {
+                if by0 >= stitch_info.wrap_y {
+                    by0 = by0.wrapping_sub(stitch_info.height);
+                }
+                if by1 >= stitch_info.wrap_y {
+                    by1 = by1.wrapping_sub(stitch_info.height);
+                }
+            }
+            by0 &= BM;
+            by1 &= BM;
+            let sy = s_curve(ry0);
+            // (A power of two: the same as dividing.)
+            let scale = 1.0 / octave.ratio;
+
+            // The gradients at a point of the lattice: the x part, and the y
+            // part already multiplied, as it's the same along the row.
+            let corner = |selector: i32, by: i32, ry: f64| {
+                let b = self.turbulence.lattice_selector[(selector + by) as usize];
+                let q = gradient[b as usize];
+                (q[0], ry * q[1])
+            };
+            let mut selectors = (-1, -1);
+            let mut corners = [(0.0, 0.0); 4];
+            for (sum, column) in sums.iter_mut().zip(&octave.columns) {
+                if column.selectors != selectors {
+                    selectors = column.selectors;
+                    corners = [
+                        corner(selectors.0, by0, ry0),
+                        corner(selectors.1, by0, ry0),
+                        corner(selectors.0, by1, ry1),
+                        corner(selectors.1, by1, ry1),
+                    ];
+                }
+                let [q00, q10, q01, q11] = corners;
+                let &Column { rx0, rx1, sx, .. } = column;
+                let a = lerp(sx, rx0 * q00.0 + q00.1, rx1 * q10.0 + q10.1);
+                let b = lerp(sx, rx0 * q01.0 + q01.1, rx1 * q11.0 + q11.1);
+                let noise = lerp(sy, a, b);
+                *sum += if self.fractal_sum { noise } else { noise.abs() } * scale;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rows_match_the_reference() {
+        let turbulence = Turbulence::from_seed(1234);
+        let (width, height) = (97_u32, 41_u32);
+        let offsets = [(0.0, 0.0), (13.5, -200.25), (-7000.0, 3.0), (0.3, 1e6)];
+        for freq in [(0.01, 0.02), (0.37, 0.11), (0.0, 0.05), (3.0, 1.5)] {
+            for stitch in [false, true] {
+                for fractal_sum in [false, true] {
+                    let (freq, stitch_info) = if stitch {
+                        Turbulence::stitching(freq, (0.0, 0.0), (width.into(), height.into()))
+                    } else {
+                        (freq, None)
+                    };
+                    let noise =
+                        Noise::new(&turbulence, width, freq, stitch_info, fractal_sum, &offsets);
+                    let mut row = vec![0.0; width as usize];
+                    for channel in 0..4 {
+                        for y in 0..height {
+                            noise.row(channel, y, &mut row);
+                            for x in 0..width {
+                                let expected = turbulence.turbulence_with(
+                                    channel,
+                                    (x.into(), y.into()),
+                                    freq,
+                                    stitch_info,
+                                    offsets.len(),
+                                    fractal_sum,
+                                    &offsets,
+                                );
+                                assert_eq!(row[x as usize].to_bits(), expected.to_bits());
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

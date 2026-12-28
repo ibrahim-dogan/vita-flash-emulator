@@ -6,7 +6,7 @@ use crate::bitmap::bitmap_data::{
     BitmapData, BitmapDataDrawError, BitmapRawData, ChannelOptions, Color, IBitmapDrawable,
     LehmerRng, ThresholdOperation,
 };
-use crate::bitmap::turbulence::Turbulence;
+use crate::bitmap::turbulence::{Noise, Turbulence};
 use crate::context::{RenderContext, UpdateContext};
 use crate::display_object::{RenderOptions, TDisplayObject};
 use gc_arena::Mutation;
@@ -273,76 +273,94 @@ pub fn perlin_noise<'gc>(
         if base.1 == 0.0 { 0.0 } else { 1.0 / base.1 },
     );
 
-    // RuffleVita: what `turbulence` worked out again for every pixel.
-    let tile_size = (write.width() as f64, write.height() as f64);
+    let (width, height) = (write.width(), write.height());
     let (freq, stitch_info) = if stitch {
-        Turbulence::stitching(base_freq, (0.0, 0.0), tile_size)
+        Turbulence::stitching(base_freq, (0.0, 0.0), (width as f64, height as f64))
     } else {
         (base_freq, None)
     };
-    let turbulence = |channel: usize, point: (f64, f64)| {
-        turb.turbulence_with(channel, point, freq, stitch_info, num_octaves, fractal_noise, &offsets)
-    };
+    let offsets = &offsets[..num_octaves];
+    let noise = Noise::new(&turb, width, freq, stitch_info, fractal_noise, offsets);
+    let transparency = write.transparency();
 
-    for y in 0..write.height() {
-        for x in 0..write.width() {
-            let px = x as f64;
-            let py = y as f64;
-
-            let mut noise = [0.0; 4];
-
+    let fill_rows = |first_y: usize, pixels: &mut [Color]| {
+        let width = width as usize;
+        // In fractal_sum and turbulence "modes", -1 comes out as 0 because of
+        // the saturating conversion to u8.
+        let mut channels: [Vec<f64>; 4] = std::array::from_fn(|c| vec![if c == 3 { 1.0 } else { -1.0 }; width]);
+        for (row, pixels) in pixels.chunks_exact_mut(width).enumerate() {
+            let y = (first_y + row) as u32;
             // grayscale mode is different enough to warrant its own branch
             if grayscale {
-                noise[0] = turbulence(0, (px, py));
-
-                noise[1] = noise[0];
-                noise[2] = noise[0];
-
-                noise[3] = if channel_options.contains(ChannelOptions::ALPHA) {
-                    turbulence(1, (px, py))
-                } else {
-                    1.0
-                };
+                noise.row(0, y, &mut channels[0]);
+                if channel_options.contains(ChannelOptions::ALPHA) {
+                    noise.row(1, y, &mut channels[3]);
+                }
             } else {
                 // Flash seems to pass the `color_channel` parameter to `turbulence`
                 // somewhat strangely. It's not always r=0, g=1, b=2, a=3; instead,
                 // it skips incrementing the parameter after channels that are
                 // not included in `channel_options`.
                 let mut channel = 0;
-
-                for (c, noise_c) in noise.iter_mut().enumerate() {
-                    // this will work both in fractal_sum and turbulence "modes",
-                    // because of the saturating conversion to u8
-                    *noise_c = if c == 3 { 1.0 } else { -1.0 };
-
+                for (c, values) in channels.iter_mut().enumerate() {
                     // `c` is always in 0..4, so `1 << c` is never actually truncated here
-                    let c = ChannelOptions::from_bits_truncate(1 << c);
-                    if channel_options.contains(c) {
-                        *noise_c = turbulence(channel, (px, py));
+                    if channel_options.contains(ChannelOptions::from_bits_truncate(1 << c)) {
+                        noise.row(channel, y, values);
                         channel += 1;
                     }
                 }
             }
 
-            let mut color = [0_u8; 4];
-            for chan in 0..4 {
-                // This is precisely how Adobe Flash converts the -1..1 or 0..1 floats to u8.
-                // Please don't touch, it was difficult to figure out the exact method. :)
-                color[chan] = (if fractal_noise {
+            // This is precisely how Adobe Flash converts the -1..1 or 0..1 floats to u8.
+            // Please don't touch, it was difficult to figure out the exact method. :)
+            let convert = |noise: f64| {
+                (if fractal_noise {
                     // Yes, the + 0.5 for correct (nearest) rounding is done before the division by 2.0,
                     // making it technically less correct (I think), but this is how it is!
-                    ((noise[chan] * 255.0 + 255.0) + 0.5) / 2.0
+                    ((noise * 255.0 + 255.0) + 0.5) / 2.0
                 } else {
-                    (noise[chan] * 255.0) + 0.5
-                }) as u8;
+                    (noise * 255.0) + 0.5
+                }) as u8
+            };
+            for (x, pixel) in pixels.iter_mut().enumerate() {
+                let r = convert(channels[0][x]);
+                let (g, b) = if grayscale {
+                    (r, r)
+                } else {
+                    (convert(channels[1][x]), convert(channels[2][x]))
+                };
+                let a = if transparency { convert(channels[3][x]) } else { 255 };
+                *pixel = Color::rgba(r, g, b, a);
             }
-
-            if !write.transparency() {
-                color[3] = 255;
-            }
-
-            write.set_pixel32_raw(x, y, Color::rgba(color[0], color[1], color[2], color[3]));
         }
+    };
+
+    // The Vita has three cores for us.
+    const THREADS: usize = 3;
+    let size = width as usize * height as usize;
+    let pixels = &mut write.raw_pixels_mut()[..size];
+    if size * num_octaves < 1 << 16 {
+        fill_rows(0, pixels);
+    } else {
+        let rows = (height as usize).div_ceil(THREADS);
+        std::thread::scope(|scope| {
+            let mut parts = pixels.chunks_mut(rows * width as usize).enumerate();
+            let own = parts.next();
+            for (part, pixels) in parts {
+                let pixels = std::sync::Mutex::new(pixels);
+                let pixels = std::sync::Arc::new(pixels);
+                let theirs = pixels.clone();
+                let fill_rows = &fill_rows;
+                let work = move || fill_rows(part * rows, &mut theirs.lock().unwrap());
+                let thread = std::thread::Builder::new().stack_size(128 << 10);
+                if thread.spawn_scoped(scope, work).is_err() {
+                    fill_rows(part * rows, &mut pixels.lock().unwrap());
+                }
+            }
+            if let Some((_, pixels)) = own {
+                fill_rows(0, pixels);
+            }
+        });
     }
     let region = PixelRegion::for_whole_size(write.width(), write.height());
     write.set_cpu_dirty(mc, region)
