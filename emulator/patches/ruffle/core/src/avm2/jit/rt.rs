@@ -95,6 +95,11 @@ pub unsafe extern "C" fn h_call_method<'gc>(ctx: *mut Ctx<'gc>, ip: u32) -> u32 
             let compiled = &*ctx.compiled;
             if compiled.watching.get() != 0 && (ip as usize) < compiled.real_ops {
                 act.jit_watch_call(compiled, ip, op);
+            } else if compiled.pause.get() != 0 {
+                compiled.pause.set(compiled.pause.get() - 1);
+                if compiled.pause.get() == 0 {
+                    super::watch_again(compiled);
+                }
             }
             match act.jit_call_method_op(op) {
                 Ok(()) => 0,

@@ -47,6 +47,10 @@ const NEVER: usize = 0xFF;
 /// Deopts at one op before the method is compiled anew without the guess.
 const DEOPTS_PER_SITE: u8 = 2;
 const MAX_VERSIONS: u8 = 12;
+/// How often to watch a method's calls again, and how many calls to let go by
+/// before the first time (8 times as many before each further one).
+const MORE_ROUNDS: u8 = 3;
+const FIRST_PAUSE: u32 = 2000;
 const GUESSING_VERSIONS: u8 = 3;
 const MAX_OPS: usize = 6000;
 
@@ -170,6 +174,12 @@ pub struct Compiled {
     learned: Cell<bool>,
     /// How many more calls to watch (see `watch`).
     watching: Cell<u32>,
+    /// Once it watched: how many more calls to make until it watches again.
+    pause: Cell<u32>,
+    /// How often it watched.
+    rounds: Cell<u8>,
+    /// The method's own `CallMethod`s.
+    calls: u32,
     seen: RefCell<HashMap<u32, Seen>>,
     /// Whether it may be worth inlining.
     tiny: bool,
@@ -278,7 +288,15 @@ pub(crate) fn watch<'gc>(act: &mut Activation<'_, 'gc>, compiled: &Compiled, ip:
         }
     }
     compiled.watching.set(compiled.watching.get() - 1);
-    if compiled.watching.get() != 0 || compiled.last.get() || compiled.stale.get() {
+    if compiled.watching.get() != 0 {
+        return;
+    }
+    // Some of its code may only get busy later (when bodies touch, say). If
+    // it still makes many calls that weren't inlined, look again.
+    let rounds = compiled.rounds.get();
+    compiled.rounds.set(rounds + 1);
+    compiled.pause.set(if rounds < MORE_ROUNDS { FIRST_PAUSE << (rounds * 3) } else { 0 });
+    if compiled.last.get() || compiled.stale.get() {
         return;
     }
     let mut sites = compiled.sites.borrow_mut();
@@ -287,8 +305,9 @@ pub(crate) fn watch<'gc>(act: &mut Activation<'_, 'gc>, compiled: &Compiled, ip:
     for (ip, seen) in seen.drain() {
         if seen.vtable != 0 && seen.calls >= config().watch.div_ceil(8) {
             if let Some(i) = vtables.iter().position(|v| codegen::gc_word(v) as usize == seen.vtable) {
-                sites.entry(ip).or_default().vtable = Some(i as u32);
-                learned = true;
+                let site = sites.entry(ip).or_default();
+                learned |= site.vtable != Some(i as u32);
+                site.vtable = Some(i as u32);
             }
         }
     }
@@ -296,6 +315,13 @@ pub(crate) fn watch<'gc>(act: &mut Activation<'_, 'gc>, compiled: &Compiled, ip:
         compiled.learned.set(true);
         compiled.stale.set(true);
     }
+}
+
+/// Watches the calls of `compiled` once more.
+#[cold]
+#[inline(never)]
+fn watch_again(compiled: &Compiled) {
+    compiled.watching.set(compiled.calls * config().watch);
 }
 
 /// Runs a verified bytecode method whose activation is set up.
@@ -549,6 +575,9 @@ fn compile<'gc>(act: &mut Activation<'_, 'gc>, method: Method<'gc>, old: Option<
         inlined: unsafe { std::mem::transmute::<Box<[body::Inlined<'gc>]>, Box<[body::Inlined<'static>]>>(output.inlined.into()) },
         fast_params: simple.then(|| method.resolved_param_config().len()),
         watching: Cell::new(old.map_or(calls * config().watch, |c| c.watching.get())),
+        pause: Cell::new(old.map_or(0, |c| c.pause.get())),
+        rounds: Cell::new(old.map_or(0, |c| c.rounds.get())),
+        calls,
         seen: RefCell::default(),
         tiny: simple && leaf::is_leaf(ops, num_locals + max_stack),
         leaf: Cell::new(if simple && config().leaves && leaf::is_leaf(ops, num_locals + max_stack) { leaf::BUDGET } else { 0 }),
