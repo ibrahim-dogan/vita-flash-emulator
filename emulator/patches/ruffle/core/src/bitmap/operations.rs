@@ -6,6 +6,7 @@ use crate::bitmap::bitmap_data::{
     BitmapData, BitmapDataDrawError, BitmapRawData, ChannelOptions, Color, IBitmapDrawable,
     LehmerRng, ThresholdOperation,
 };
+use crate::bitmap::cpu_draw;
 use crate::bitmap::turbulence::{Noise, Turbulence};
 use crate::context::{RenderContext, UpdateContext};
 use crate::display_object::{RenderOptions, TDisplayObject};
@@ -1483,6 +1484,23 @@ fn copy_on_cpu<'gc>(
             // or blending anything to anything
 
             let opaque = !dest_write.transparency();
+            if blend {
+                if let Ok(pixels) = source_read.pixels_or_fill() {
+                    // RuffleVita: with whole runs of pixels at a time.
+                    let source_width = source_read.width() as usize;
+                    let dest_width = dest_write.width() as usize;
+                    let width = dest_region.width() as usize;
+                    let from = Color::slice_as_raw(pixels);
+                    let to = Color::slice_as_raw_mut(dest_write.raw_pixels_mut());
+                    for y in 0..dest_region.height() as usize {
+                        let s = (source_region.y_min as usize + y) * source_width + source_region.x_min as usize;
+                        let d = (dest_region.y_min as usize + y) * dest_width + dest_region.x_min as usize;
+                        cpu_draw::over_row(&mut to[d..d + width], &from[s..s + width], opaque);
+                    }
+                    dest_write.set_cpu_dirty(context, dest_region);
+                    return;
+                }
+            }
             copy_rows(&source_read, &mut dest_write, source_region, dest_region, Some(|d: Color, s: Color| {
                 let mut color = if blend { d.blend_over(&s) } else { s };
                 if opaque {
@@ -1549,6 +1567,60 @@ fn blend_and_transform<'gc>(
 
         dest_write.set_cpu_dirty(context.gc(), dest_region);
     }
+}
+
+/// RuffleVita: `draw` for a small scaled or rotated bitmap, for targets that
+/// the game also changes on the CPU. `false` if it's better left to the GPU.
+fn draw_bitmap_on_cpu<'gc>(
+    context: &mut UpdateContext<'gc>,
+    target: BitmapData<'gc>,
+    source: BitmapData<'gc>,
+    matrix: &Matrix,
+    region: PixelRegion,
+    smoothing: bool,
+) -> bool {
+    /// About what the CPU draws in the time a buffer takes to the GPU and back.
+    const MAX_PIXELS: u32 = 40_000;
+
+    if !target.often_read_back()
+        || region.width() * region.height() > MAX_PIXELS
+        || target.ptr_eq(source)
+        || source.disposed()
+        || !target.can_read(PixelRegion::for_whole_size(target.width(), target.height()))
+        || !source.can_read(PixelRegion::for_whole_size(source.width(), source.height()))
+    {
+        return false;
+    }
+
+    let mut write = target.sync(context.renderer).borrow_mut(context.gc());
+    let read = source.read_area(PixelRegion::for_whole_size(source.width(), source.height()), context.renderer);
+    let Ok(pixels) = read.pixels_or_fill() else { return false };
+    let picture = cpu_draw::Source {
+        pixels: Color::slice_as_raw(pixels),
+        width: read.width() as usize,
+        height: read.height() as usize,
+    };
+    let affine = cpu_draw::Affine {
+        a: matrix.a.into(),
+        b: matrix.b.into(),
+        c: matrix.c.into(),
+        d: matrix.d.into(),
+        tx: matrix.tx.to_pixels(),
+        ty: matrix.ty.to_pixels(),
+    };
+    let (width, opaque) = (write.width() as usize, !write.transparency());
+    let area = (
+        region.x_min as usize,
+        region.y_min as usize,
+        region.x_max as usize,
+        region.y_max as usize,
+    );
+    let dest = Color::slice_as_raw_mut(write.raw_pixels_mut());
+    if !cpu_draw::draw(dest, width, area, &picture, affine, smoothing, opaque) {
+        return false;
+    }
+    write.set_cpu_dirty(context.gc(), region);
+    true
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -1642,6 +1714,14 @@ pub fn draw<'gc>(
                 }
                 return Ok(());
             }
+        }
+
+        if blend_mode == BlendMode::Normal
+            && clip_rect.is_none()
+            && transform.color_transform == ColorTransform::default()
+            && draw_bitmap_on_cpu(context, target, *source, &transform.matrix, dirty_region, smoothing)
+        {
+            return Ok(());
         }
     }
 

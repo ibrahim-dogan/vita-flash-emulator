@@ -162,14 +162,27 @@ impl Color {
     /// * `self` - Must be in premultiplied form.
     /// * `source` - Must be in premultiplied form.
     #[must_use]
+    #[inline(always)]
     pub fn blend_over(&self, source: &Self) -> Self {
-        let sa = source.alpha();
-
-        let r = source.red() + ((self.red() as u16 * (255 - sa as u16)) / 255) as u8;
-        let g = source.green() + ((self.green() as u16 * (255 - sa as u16)) / 255) as u8;
-        let b = source.blue() + ((self.blue() as u16 * (255 - sa as u16)) / 255) as u8;
-        let a = source.alpha() + ((self.alpha() as u16 * (255 - sa as u16)) / 255) as u8;
+        let over = super::cpu_draw::over(self.to_raw(), source.to_raw());
+        let [r, g, b, a] = over.to_le_bytes();
         Self::rgba(r, g, b, a)
+    }
+
+    #[inline(always)]
+    fn to_raw(self) -> u32 {
+        u32::from_le_bytes([self.r, self.g, self.b, self.a])
+    }
+
+    /// RuffleVita: the pixels as premultiplied RGBA, one `u32` each.
+    pub fn slice_as_raw(slice: &[Self]) -> &[u32] {
+        // SAFETY: `Color` is four bytes, aligned to four, of which any value is valid.
+        unsafe { std::slice::from_raw_parts(slice.as_ptr().cast(), slice.len()) }
+    }
+
+    pub fn slice_as_raw_mut(slice: &mut [Self]) -> &mut [u32] {
+        // SAFETY: as above, and any `u32` is a valid `Color`.
+        unsafe { std::slice::from_raw_parts_mut(slice.as_mut_ptr().cast(), slice.len()) }
     }
 
     fn slice_as_rgba(slice: &[Self]) -> &[u8] {
@@ -367,6 +380,10 @@ impl<'gc> BitmapData<'gc> {
         self.0.render(smoothing, context, pixel_snapping);
     }
 
+    pub fn often_read_back(&self) -> bool {
+        self.0.often_read_back()
+    }
+
     pub fn can_read(&self, read_area: PixelRegion) -> bool {
         self.0.can_read(read_area)
     }
@@ -435,6 +452,10 @@ pub struct BitmapRawData<'gc> {
 
     #[collect(require_static)]
     dirty_state: DirtyState,
+
+    /// RuffleVita: how often the GPU's pixels were read back (up to 255).
+    #[collect(require_static)]
+    readbacks: u8,
 
     /// Holds an egui texture handle, used for rendering this Bitmap in the debug ui.
     /// This is automatically set to `None` when the texture is updated (either from
@@ -526,6 +547,7 @@ mod wrapper {
                     avm2_object: None,
                     display_objects: vec![],
                     dirty_state: DirtyState::Clean,
+                    readbacks: 0,
                     #[cfg(feature = "egui")]
                     egui_texture: Default::default(),
                 }
@@ -552,6 +574,7 @@ mod wrapper {
                 display_objects: vec![],
                 // We have no GPU texture, so there's no need to mark as dirty
                 dirty_state: DirtyState::Clean,
+                readbacks: 0,
                 #[cfg(feature = "egui")]
                 egui_texture: Default::default(),
             }
@@ -569,6 +592,7 @@ mod wrapper {
                 .borrow_mut();
             match std::mem::replace(&mut write.dirty_state, DirtyState::Clean) {
                 DirtyState::GpuModified(sync_handle, bounds) => {
+                    write.readbacks = write.readbacks.saturating_add(1);
                     let large = write.width * write.height >= super::LARGE_BITMAP_PIXELS;
                     if large {
                         tracing::info!(target: "rufflevita::bitmap", "Reading a {}x{} BitmapData back from the GPU", write.width, write.height);
@@ -763,6 +787,11 @@ mod wrapper {
             );
         }
 
+        /// Whether this bitmap keeps going back and forth between CPU and GPU.
+        pub fn often_read_back(&self) -> bool {
+            self.0.borrow().readbacks >= 2
+        }
+
         pub fn can_read(&self, read_area: PixelRegion) -> bool {
             if let DirtyState::GpuModified(_, area) = self.0.borrow().dirty_state {
                 !area.intersects(read_area)
@@ -826,6 +855,7 @@ impl<'gc> BitmapRawData<'gc> {
             avm2_object: None,
             display_objects: vec![],
             dirty_state: DirtyState::Clean,
+            readbacks: 0,
             #[cfg(feature = "egui")]
             egui_texture: Default::default(),
         }
@@ -848,6 +878,7 @@ impl<'gc> BitmapRawData<'gc> {
             avm2_object: None,
             disposed: false,
             dirty_state: DirtyState::Clean,
+            readbacks: 0,
             display_objects: vec![],
             #[cfg(feature = "egui")]
             egui_texture: Default::default(),
