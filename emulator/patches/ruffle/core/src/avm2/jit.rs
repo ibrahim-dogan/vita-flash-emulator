@@ -184,6 +184,8 @@ pub struct Compiled {
     pub(crate) fast_params: Option<usize>,
     /// How often it may still give up as a leaf method (see `leaf`); 0: it isn't one.
     pub(crate) leaf: Cell<u8>,
+    /// The slots it fills, if it does nothing else (see `leaf::assignments`).
+    pub(crate) assignments: Option<Box<[(u32, leaf::Source)]>>,
 }
 
 /// The current compiled code of `method`, if it has any.
@@ -537,5 +539,6 @@ fn compile<'gc>(act: &mut Activation<'_, 'gc>, method: Method<'gc>, old: Option<
         seen: RefCell::default(),
         tiny: simple && leaf::is_leaf(ops, num_locals + max_stack),
         leaf: Cell::new(if simple && config().leaves && leaf::is_leaf(ops, num_locals + max_stack) { leaf::BUDGET } else { 0 }),
+        assignments: if simple && config().leaves { leaf::assignments(ops, method.resolved_param_config().len()) } else { None },
     })
 }

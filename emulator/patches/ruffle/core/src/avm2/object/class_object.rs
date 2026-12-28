@@ -770,11 +770,11 @@ impl<'gc> ClassObject<'gc> {
         self.0.superclass_object
     }
 
-    fn instance_allocator(self) -> AllocatorFn {
+    pub fn instance_allocator(self) -> AllocatorFn {
         self.inner_class_definition().instance_allocator().0
     }
 
-    fn custom_constructor(self) -> Option<CustomConstructorFn> {
+    pub fn custom_constructor(self) -> Option<CustomConstructorFn> {
         self.inner_class_definition()
             .custom_constructor()
             .map(|c| c.0)

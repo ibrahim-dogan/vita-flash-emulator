@@ -3951,11 +3951,21 @@ impl<'gc> Activation<'_, 'gc> {
     #[inline(always)]
     pub(crate) fn jit_construct_slot(&mut self, op: &Op<'gc>) -> Result<(), Error<'gc>> {
         let Op::ConstructSlot { index, num_args } = op else { unreachable!("not ConstructSlot") };
+        if let Value::Object(source) = self.stack.peek(*num_args as usize) {
+            if let Some(result) = self.jit_fast_construct(source.get_slot(*index), *num_args) {
+                self.push_stack(result?);
+                return Ok(());
+            }
+        }
         self.op_construct_slot(*index, *num_args)
     }
     #[inline(always)]
     pub(crate) fn jit_construct(&mut self, op: &Op<'gc>) -> Result<(), Error<'gc>> {
         let Op::Construct { num_args } = op else { unreachable!("not Construct") };
+        if let Some(result) = self.jit_fast_construct(self.stack.peek(*num_args as usize), *num_args) {
+            self.push_stack(result?);
+            return Ok(());
+        }
         self.op_construct(*num_args)
     }
     #[inline(always)]
@@ -4043,7 +4053,7 @@ impl<'gc> Activation<'_, 'gc> {
         let budget = compiled.leaf.get();
         if budget != 0 {
             let arg = |i: usize| self.stack.peek(arg_count - 1 - i);
-            let result = crate::avm2::jit::leaf::call(self.context.gc(), callee, compiled.num_locals, receiver, arg);
+            let result = crate::avm2::jit::leaf::call(self.context.gc(), method, || callee.scope(), compiled.num_locals, receiver, arg);
             if let Some(value) = result {
                 for _ in 0..=arg_count {
                     let _ = self.pop_stack();
@@ -4057,15 +4067,27 @@ impl<'gc> Activation<'_, 'gc> {
         }
         let args = self.stack.get_args(arg_count);
         let _ = self.pop_stack();
+        Some(self.jit_run(compiled, method, callee.scope(), callee.super_class_obj, receiver, args))
+    }
 
+    /// Runs a compiled method. Missing arguments must have default values.
+    #[inline(always)]
+    fn jit_run(
+        &mut self,
+        compiled: &'static crate::avm2::jit::Compiled,
+        method: Method<'gc>,
+        outer: ScopeChain<'gc>,
+        bound_superclass_object: Option<ClassObject<'gc>>,
+        receiver: Value<'gc>,
+        args: FunctionArgs<'_, 'gc>,
+    ) -> Result<Value<'gc>, Error<'gc>> {
         let stack = self.context.avm2.stack;
-        let outer = callee.scope();
         let mut act = Activation {
             num_locals: compiled.num_locals,
             outer,
             caller_domain: Some(outer.domain()),
             caller_movie: CallerMovie::Unit(method.translation_unit()),
-            bound_superclass_object: callee.super_class_obj,
+            bound_superclass_object,
             stack: stack.get_sized_frame(compiled.num_locals, compiled.frame_size),
             scope_depth: self.context.avm2.scope_stack.len(),
             is_interpreter: method.is_interpreted(),
@@ -4073,14 +4095,14 @@ impl<'gc> Activation<'_, 'gc> {
         };
         act.push_stack(receiver);
         for (i, param) in method.resolved_param_config().iter().enumerate() {
-            let arg = args.get_at(i);
+            let arg = if i < args.len() { args.get_at(i) } else { param.default_value.unwrap_or(Value::Undefined) };
             let arg = match param.param_type {
                 None => arg,
                 Some(class) => match arg.coerce_to_type(&mut act, class) {
                     Ok(arg) => arg,
                     Err(error) => {
                         act.cleanup();
-                        return Some(Err(error));
+                        return Err(error);
                     }
                 },
             };
@@ -4092,7 +4114,62 @@ impl<'gc> Activation<'_, 'gc> {
         let result = crate::avm2::jit::execute(&mut act, method, compiled);
         act.cleanup();
         act.context.avm2.pop_call(mc);
-        Some(result)
+        result
+    }
+
+    /// `new` for a class whose constructor is compiled: what `Value::construct`
+    /// does for it. `None` (with nothing done) for anything else. Box2D makes
+    /// thousands of vectors per frame.
+    #[inline(always)]
+    fn jit_fast_construct(&mut self, ctor: Value<'gc>, arg_count: u32) -> Option<Result<Value<'gc>, Error<'gc>>> {
+        let arg_count = arg_count as usize;
+        let Value::Object(Object::ClassObject(class)) = ctor else { return None };
+        let method = class.init_method()?;
+        let compiled = crate::avm2::jit::compiled(method)?;
+        let params = method.resolved_param_config();
+        if compiled.fast_params? < arg_count
+            || params[arg_count..].iter().any(|p| p.default_value.is_none())
+            || class.custom_constructor().is_some()
+            || crate::rv_stack::exhausted()
+        {
+            return None;
+        }
+
+        let object = match class.instance_allocator()(class, self) {
+            Ok(object) => object,
+            Err(error) => return Some(Err(error)),
+        };
+        let instance = Value::from(object);
+        let arg = |i: usize| {
+            if i < arg_count {
+                self.stack.peek(arg_count - 1 - i)
+            } else {
+                params[i].default_value.unwrap_or(Value::Undefined)
+            }
+        };
+        let budget = compiled.leaf.get();
+        if let Some(list) = &compiled.assignments {
+            // Slots it already filled when it gives up are filled again.
+            if crate::avm2::jit::leaf::assign(self.context.gc(), list, method, object, arg).is_some() {
+                for _ in 0..=arg_count {
+                    let _ = self.pop_stack();
+                }
+                return Some(Ok(instance));
+            }
+        } else if budget != 0 {
+            let scope = || class.instance_scope();
+            if crate::avm2::jit::leaf::call(self.context.gc(), method, scope, compiled.num_locals, instance, arg).is_some() {
+                for _ in 0..=arg_count {
+                    let _ = self.pop_stack();
+                }
+                return Some(Ok(instance));
+            }
+            compiled.leaf.set(budget - 1);
+        }
+        let args = self.stack.get_args(arg_count);
+        let _ = self.pop_stack();
+        let result = self.jit_run(compiled, method, class.instance_scope(), class.superclass_object(), instance, args);
+        Some(result.map(|_| instance))
     }
 
     /// `CallMethod`.

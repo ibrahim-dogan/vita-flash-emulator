@@ -9,10 +9,11 @@
 
 use super::compiled;
 use crate::avm2::class::Class;
+use crate::avm2::method::Method;
 use crate::avm2::object::{Object, TObject};
 use crate::avm2::op::Op;
+use crate::avm2::scope::ScopeChain;
 use crate::avm2::value::Value;
-use crate::avm2::vtable::ClassBoundMethod;
 use gc_arena::{Gc, Mutation};
 use std::mem::MaybeUninit;
 
@@ -74,6 +75,86 @@ pub fn is_leaf(ops: &[Op<'_>], frame_size: usize) -> bool {
         })
 }
 
+/// What a method that only fills slots of `this` puts into one of them.
+#[derive(Clone, Copy)]
+pub enum Source {
+    /// An argument, coerced to the type of its parameter.
+    Param(usize),
+    Number(f64),
+    Int(i32),
+    Bool(bool),
+    Null,
+}
+
+/// The slots of `this` that a method with `params` parameters fills, if that's
+/// all it does, as most constructors of small objects do.
+pub fn assignments(ops: &[Op<'_>], params: usize) -> Option<Box<[(u32, Source)]>> {
+    if ops.len() > MAX_LEAF_OPS {
+        return None;
+    }
+    let (mut stack, mut list) = (Vec::new(), Vec::new());
+    for op in ops {
+        match *op {
+            Op::Nop | Op::Debug { .. } | Op::DebugFile { .. } | Op::DebugLine { .. } => {}
+            Op::GetLocal { index } => stack.push(Source::Param(index as usize)),
+            Op::GetLocal2 { first, second } => {
+                stack.push(Source::Param(first as usize));
+                stack.push(Source::Param(second as usize));
+            }
+            Op::PushDouble { value } => stack.push(Source::Number(value)),
+            Op::PushShort { value } => stack.push(Source::Int(value.into())),
+            Op::PushInt { value } => stack.push(Source::Int(value)),
+            Op::PushTrue => stack.push(Source::Bool(true)),
+            Op::PushFalse => stack.push(Source::Bool(false)),
+            Op::PushNull => stack.push(Source::Null),
+            // (Local 0 is `this`.)
+            Op::PushScope | Op::Pop => {
+                let Source::Param(0) = stack.pop()? else { return None };
+            }
+            Op::SetSlotNoCoerce { index } => {
+                let value = match stack.pop()? {
+                    Source::Param(local) if local == 0 || local > params => return None,
+                    Source::Param(local) => Source::Param(local - 1),
+                    value => value,
+                };
+                let Source::Param(0) = stack.pop()? else { return None };
+                list.push((index, value));
+            }
+            Op::ReturnVoid { return_type } if return_type.is_none_or(|t| t.is_builtin_void()) => {
+                // An argument that isn't used still has to be coerced, which may throw.
+                let used = |i| list.iter().any(|&(_, source)| matches!(source, Source::Param(p) if p == i));
+                return (0..params).all(used).then(|| list.into());
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Runs a method made of `list` on its new `this`. `None`, with nothing done
+/// that matters, if an argument needs a real conversion.
+#[inline(always)]
+pub fn assign<'gc>(
+    mc: &Mutation<'gc>,
+    list: &[(u32, Source)],
+    method: Method<'gc>,
+    this: Object<'gc>,
+    arg: impl Fn(usize) -> Value<'gc>,
+) -> Option<()> {
+    let params = method.resolved_param_config();
+    for &(slot, source) in list {
+        let value = match source {
+            Source::Param(i) => coerce(arg(i), params[i].param_type)?,
+            Source::Number(value) => Value::Number(value),
+            Source::Int(value) => value.into(),
+            Source::Bool(value) => Value::Bool(value),
+            Source::Null => Value::Null,
+        };
+        this.set_slot_no_coerce(slot, value, mc);
+    }
+    Some(())
+}
+
 /// Slot writes that haven't been made yet.
 struct Writes<'gc> {
     len: usize,
@@ -127,18 +208,19 @@ fn number(value: Value<'_>) -> Option<f64> {
     }
 }
 
-/// Calls `callee`, whose code is a leaf with `num_locals` locals, if nothing
+/// Calls `method`, whose code is a leaf with `num_locals` locals, if nothing
 /// unusual happens.
 #[inline(always)]
 pub fn call<'gc>(
     mc: &Mutation<'gc>,
-    callee: &ClassBoundMethod<'gc>,
+    method: Method<'gc>,
+    scope: impl Fn() -> ScopeChain<'gc>,
     num_locals: usize,
     receiver: Value<'gc>,
     arg: impl Fn(usize) -> Value<'gc>,
 ) -> Option<Value<'gc>> {
     let mut writes = Writes { len: 0, list: [const { MaybeUninit::uninit() }; MAX_WRITES] };
-    let result = run(callee, num_locals, receiver, arg, &mut writes, 0)?;
+    let result = run(method, scope, num_locals, receiver, arg, &mut writes, 0)?;
     for (object, slot, value) in writes.made() {
         object.set_slot_no_coerce(*slot, *value, mc);
     }
@@ -164,19 +246,20 @@ fn nested<'gc>(
         return None;
     }
     // SAFETY: the caller pushed all of its arguments.
-    run(callee, code.num_locals, receiver, |i| unsafe { args[i].assume_init() }, writes, depth + 1)
+    let arg = |i: usize| unsafe { args[i].assume_init() };
+    run(callee.method, || callee.scope(), code.num_locals, receiver, arg, writes, depth + 1)
 }
 
 #[inline(always)]
 fn run<'gc>(
-    callee: &ClassBoundMethod<'gc>,
+    method: Method<'gc>,
+    scope: impl Fn() -> ScopeChain<'gc>,
     num_locals: usize,
     receiver: Value<'gc>,
     arg: impl Fn(usize) -> Value<'gc>,
     writes: &mut Writes<'gc>,
     depth: u32,
 ) -> Option<Value<'gc>> {
-    let method = callee.method;
     let ops = method.get_verified_info().parsed_code.as_slice();
     let mut frame: [MaybeUninit<Value<'gc>>; FRAME] = [const { MaybeUninit::uninit() }; FRAME];
     let mut sp = 1;
@@ -253,7 +336,7 @@ fn run<'gc>(
             }
             Op::GetLocalSlot { index, slot } => push!(slot!(local!(index), slot)),
             Op::GetSlot { index } => push!(slot!(pop!(), index)),
-            Op::GetOuterScope { index } => push!(callee.scope().get_unchecked(index).values()),
+            Op::GetOuterScope { index } => push!(scope().get_unchecked(index).values()),
             Op::SetSlotNoCoerce { index } => {
                 let value = pop!();
                 let Value::Object(object) = pop!() else { return None };
