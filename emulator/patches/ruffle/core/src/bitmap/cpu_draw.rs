@@ -49,23 +49,38 @@ pub fn over(dest: u32, source: u32) -> u32 {
 pub fn over_row(dest: &mut [u32], source: &[u32], opaque: bool) {
     let force = if opaque { 0xff00_0000 } else { 0 };
     let len = dest.len().min(source.len());
-    let (dest, dest_rest) = dest[..len].as_chunks_mut::<4>();
-    let (source, source_rest) = source[..len].as_chunks::<4>();
+    let (dest, dest_rest) = dest[..len].as_chunks_mut::<8>();
+    let (source, source_rest) = source[..len].as_chunks::<8>();
     for (d, s) in dest.iter_mut().zip(source) {
-        if s[0] | s[1] | s[2] | s[3] == 0 {
+        // (Not a loop: moving a vector's lanes to a register takes long.)
+        if s[0] | s[1] | s[2] | s[3] | s[4] | s[5] | s[6] | s[7] == 0 {
             continue;
         }
-        if s[0] & s[1] & s[2] & s[3] >= 0xff00_0000 {
+        if s[0] & s[1] & s[2] & s[3] & s[4] & s[5] & s[6] & s[7] >= 0xff00_0000 {
             *d = *s;
             continue;
         }
-        for (d, s) in d.iter_mut().zip(s) {
-            *d = over(*d, *s) | force;
-        }
+        over_block(d, s, force);
     }
     for (d, s) in dest_rest.iter_mut().zip(source_rest) {
         *d = over(*d, *s) | force;
     }
+}
+
+/// `over` for eight pixels, without branches so that it's vectorized.
+#[inline(always)]
+fn over_block(dest: &mut [u32; 8], source: &[u32; 8], force: u32) {
+    let (d, s) = (dest.map(u32::to_le_bytes), source.map(u32::to_le_bytes));
+    let force = force.to_le_bytes();
+    let mut out = [[0u8; 4]; 8];
+    for i in 0..8 {
+        let keep = u16::from(255 - s[i][3]);
+        for c in 0..4 {
+            let x = u16::from(d[i][c]) * keep;
+            out[i][c] = s[i][c].wrapping_add(((x + 1 + (x >> 8)) >> 8) as u8) | force[c];
+        }
+    }
+    *dest = out.map(u32::from_le_bytes);
 }
 
 #[inline(always)]
