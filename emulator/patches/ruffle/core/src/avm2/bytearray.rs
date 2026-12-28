@@ -168,14 +168,9 @@ impl ByteArrayStorage {
     /// Write bytes at any offset in the ByteArray
     /// Will automatically grow the ByteArray to fit the new buffer
     pub fn write_at(&mut self, buf: &[u8], offset: usize) -> Result<(), ByteArrayError> {
-        if offset.saturating_add(buf.len()) > u32::MAX as usize {
-            return Err(ByteArrayError::IndexOutOfBounds);
-        }
-
-        // We know this is safe as we've already checked it's u32::MAX or lower
-        let new_len = offset + buf.len();
+        let new_len = Self::end_of_write(offset, buf.len())?;
         if self.len() < new_len {
-            self.set_length(new_len);
+            self.try_set_length(new_len)?;
         }
         self.bytes
             .get_mut(offset..new_len)
@@ -210,14 +205,9 @@ impl ByteArrayStorage {
             .ok_or(ByteArrayError::EndOfFile)?;
 
         // Second we resize our underlying buffer to ensure that writing `amnt` from `offset` is valid.
-        if offset.saturating_add(amnt) > u32::MAX as usize {
-            return Err(ByteArrayError::IndexOutOfBounds);
-        }
-
-        // We know this is safe as we've already checked it's u32::MAX or lower
-        let new_len = offset + amnt;
+        let new_len = Self::end_of_write(offset, amnt)?;
         if self.len() < new_len {
-            self.set_length(new_len);
+            self.try_set_length(new_len)?;
         }
 
         self.bytes.copy_within(start..end, offset);
@@ -316,6 +306,28 @@ impl ByteArrayStorage {
     }
 
     #[inline]
+    /// Where a write of `amnt` bytes at `offset` ends, if a ByteArray can be
+    /// that long.
+    ///
+    /// RuffleVita: the sum itself overflows on 32-bit. `offset + amnt >
+    /// u32::MAX` can't be true there, and the write panicked.
+    fn end_of_write(offset: usize, amnt: usize) -> Result<usize, ByteArrayError> {
+        offset
+            .checked_add(amnt)
+            .filter(|end| u32::try_from(*end).is_ok())
+            .ok_or(ByteArrayError::IndexOutOfBounds)
+    }
+
+    /// RuffleVita: `set_length` for lengths a movie chose. One that doesn't fit
+    /// in memory is an error it can catch, instead of the end of the app.
+    pub fn try_set_length(&mut self, new_len: usize) -> Result<(), ByteArrayError> {
+        self.bytes
+            .try_reserve(new_len.saturating_sub(self.bytes.len()))
+            .map_err(|_| ByteArrayError::IndexOutOfBounds)?;
+        self.set_length(new_len);
+        Ok(())
+    }
+
     pub fn set_length(&mut self, new_len: usize) {
         self.bytes.resize(new_len, 0);
         self.position.set(self.position().min(new_len));
@@ -326,11 +338,18 @@ impl ByteArrayStorage {
     }
 
     pub fn set(&mut self, item: usize, value: u8) {
-        if self.len() < (item + 1) {
+        // RuffleVita: an index that doesn't fit in memory is ignored (see
+        // `try_set_length`).
+        if self.len() <= item
+            && (item == usize::MAX || self.bytes.try_reserve(item + 1 - self.bytes.len()).is_err())
+        {
+            return;
+        }
+        if self.len() <= item {
             self.bytes.resize(item + 1, 0)
         }
 
-        *self.bytes.get_mut(item).unwrap() = value;
+        self.bytes[item] = value;
     }
 
     /// Write a single byte at any offset in the bytearray, panicking if out of bounds.

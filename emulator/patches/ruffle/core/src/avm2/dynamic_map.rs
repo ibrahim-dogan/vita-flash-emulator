@@ -25,8 +25,15 @@ pub enum DynamicKey<'gc> {
 }
 
 /// A HashMap designed for dynamic properties on an object.
+///
+/// RuffleVita: allocated with the first property. Every AS3 object holds one of
+/// these, and nearly all of them, instances of sealed classes, never get a
+/// dynamic property: they pay for one pointer instead of an empty table.
 #[derive(Debug, Clone)]
-pub struct DynamicMap<K, V> {
+pub struct DynamicMap<K, V>(Option<Box<Table<K, V>>>);
+
+#[derive(Debug, Clone)]
+struct Table<K, V> {
     values: hashbrown::HashMap<K, DynamicProperty<V>, FnvBuildHasher>,
     // The last index that was given back to flash
     public_index: Cell<usize>,
@@ -38,40 +45,99 @@ pub struct DynamicMap<K, V> {
 unsafe impl<'gc, K: Collect<'gc>, V: Collect<'gc>> Collect<'gc> for DynamicMap<K, V> {
     const NEEDS_TRACE: bool = K::NEEDS_TRACE || V::NEEDS_TRACE;
 
+    #[inline]
     fn trace<T: gc_arena::collect::Trace<'gc>>(&self, cc: &mut T) {
-        for (k, v) in &self.values {
-            cc.trace(k);
-            cc.trace(v);
+        if let Some(table) = &self.0 {
+            for (k, v) in &table.values {
+                cc.trace(k);
+                cc.trace(v);
+            }
         }
     }
 }
 
-impl<K: Eq + PartialEq + Hash, V> Default for DynamicMap<K, V> {
+impl<K, V> Default for DynamicMap<K, V> {
+    #[inline]
     fn default() -> Self {
-        Self::new()
+        Self(None)
     }
 }
 
 impl<K: Eq + PartialEq + Hash, V> DynamicMap<K, V> {
     pub fn new() -> Self {
-        Self {
-            values: hashbrown::HashMap::default(),
-            public_index: Cell::new(0),
-            real_index: Cell::new(0),
+        Self::default()
+    }
+
+    #[inline]
+    pub fn get(&self, key: &K) -> Option<&DynamicProperty<V>> {
+        self.0.as_ref()?.values.get(key)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&K, &DynamicProperty<V>)> {
+        self.0.iter().flat_map(|table| table.values.iter())
+    }
+
+    pub fn set_enumerable(&mut self, key: &K, enumerable: bool) {
+        if let Some(prop) = self.0.as_mut().and_then(|table| table.values.get_mut(key)) {
+            prop.enumerable = enumerable;
         }
     }
 
-    pub fn as_hashmap(&self) -> &hashbrown::HashMap<K, DynamicProperty<V>, FnvBuildHasher> {
-        &self.values
+    pub fn remove(&mut self, key: &K) -> Option<DynamicProperty<V>> {
+        self.0.as_mut()?.values.remove(key)
     }
 
-    pub fn entry(
-        &mut self,
-        key: K,
-    ) -> hashbrown::hash_map::Entry<'_, K, DynamicProperty<V>, FnvBuildHasher> {
-        self.values.entry(key)
+    pub fn next(&self, index: usize) -> Option<usize> {
+        self.0.as_ref()?.next(index)
     }
 
+    pub fn pair_at(&self, index: usize) -> Option<&(K, DynamicProperty<V>)> {
+        self.0.as_ref()?.pair_at(index)
+    }
+
+    pub fn key_at(&self, index: usize) -> Option<&K> {
+        self.pair_at(index).map(|p| &p.0)
+    }
+
+    pub fn value_at(&self, index: usize) -> Option<&V> {
+        self.pair_at(index).map(|p| &p.1.value)
+    }
+
+    fn insert_property(&mut self, key: K, property: DynamicProperty<V>) {
+        self.0
+            .get_or_insert_with(|| {
+                Box::new(Table {
+                    values: hashbrown::HashMap::default(),
+                    public_index: Cell::new(0),
+                    real_index: Cell::new(0),
+                })
+            })
+            .values
+            .insert(key, property);
+    }
+
+    pub fn insert(&mut self, key: K, value: V) {
+        self.insert_property(
+            key,
+            DynamicProperty {
+                value,
+                enumerable: true,
+            },
+        );
+    }
+
+    pub fn insert_no_enum(&mut self, key: K, value: V) {
+        self.insert_property(
+            key,
+            DynamicProperty {
+                value,
+                enumerable: false,
+            },
+        );
+    }
+}
+
+impl<K: Eq + PartialEq + Hash, V> Table<K, V> {
     /// Gets the real index from the current public index, returns false if real index is out of bounds
     fn public_to_real_index(&self, index: usize) -> Option<usize> {
         let mut count = 0;
@@ -102,11 +168,7 @@ impl<K: Eq + PartialEq + Hash, V> DynamicMap<K, V> {
         self.values.raw_table()
     }
 
-    pub fn remove(&mut self, key: &K) -> Option<DynamicProperty<V>> {
-        self.values.remove(key)
-    }
-
-    pub fn next(&self, index: usize) -> Option<usize> {
+    fn next(&self, index: usize) -> Option<usize> {
         // Start iteration from the beginning
         if index == 0 {
             if let Some(real) = self.public_to_real_index(1) {
@@ -159,7 +221,7 @@ impl<K: Eq + PartialEq + Hash, V> DynamicMap<K, V> {
         None
     }
 
-    pub fn pair_at(&self, index: usize) -> Option<&(K, DynamicProperty<V>)> {
+    fn pair_at(&self, index: usize) -> Option<&(K, DynamicProperty<V>)> {
         let real_index = if self.public_index.get() == 0 || self.public_index.get() != index {
             self.public_to_real_index(index)?
         } else {
@@ -172,38 +234,6 @@ impl<K: Eq + PartialEq + Hash, V> DynamicMap<K, V> {
             }
         }
         None
-    }
-
-    pub fn key_at(&self, index: usize) -> Option<&K> {
-        self.pair_at(index).map(|p| &p.0)
-    }
-
-    pub fn value_at(&self, index: usize) -> Option<&V> {
-        self.pair_at(index).map(|p| &p.1.value)
-    }
-}
-
-impl<K, V> DynamicMap<K, V>
-where
-    K: Eq + Hash,
-{
-    pub fn insert(&mut self, key: K, value: V) {
-        self.values.insert(
-            key,
-            DynamicProperty {
-                value,
-                enumerable: true,
-            },
-        );
-    }
-    pub fn insert_no_enum(&mut self, key: K, value: V) {
-        self.values.insert(
-            key,
-            DynamicProperty {
-                value,
-                enumerable: false,
-            },
-        );
     }
 }
 

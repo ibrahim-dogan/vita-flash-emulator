@@ -74,21 +74,7 @@ pub fn fill_bitmap_data_from_symbol<'gc>(
     activation: &mut Activation<'_, 'gc>,
     bd: &BitmapCharacter<'gc>,
 ) -> BitmapData<'gc> {
-    let size = bd.compressed().size();
-    let (width, height) = (u32::from(size.width), u32::from(size.height));
-    match bd.shared_pixels() {
-        Ok(pixels) if pixels.len() == width as usize * height as usize => {
-            BitmapData::new_with_shared_pixels(activation.gc(), width, height, true, pixels)
-        }
-        Ok(_) => {
-            tracing::error!("Decoded BitmapData doesn't match its size {width}x{height}");
-            BitmapData::new(activation.gc(), width, height, true, 0)
-        }
-        Err(e) => {
-            tracing::error!("Failed to decode BitmapData ({width}x{height}): {e:?}");
-            BitmapData::new(activation.gc(), width, height, true, 0)
-        }
-    }
+    bd.new_bitmap_data(activation.gc(), Some(true))
 }
 
 /// Implements `flash.display.BitmapData`'s 'init' method (invoked from the AS3 constructor)

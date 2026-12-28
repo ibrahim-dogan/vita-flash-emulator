@@ -1118,6 +1118,12 @@ impl TriangleCulling {
 
 type Triangle = (Point<Twips>, Point<Twips>, Point<Twips>);
 
+/// RuffleVita (from FlashNX): `drawTriangles` as Flash Player 32 does it, after
+/// ruffle#24254 and its review. No vertex: nothing at all. Then #2004 for an
+/// odd number of coordinates, for uvtData that is not two or three numbers a
+/// vertex (checked even with no index), and for indices that are not whole
+/// triples; the indices stop at the first triple out of range (upstream).
+/// Every vertex is kept for the bounds, culled or unused ones too.
 fn draw_triangles_internal<'gc>(
     activation: &mut Activation<'_, 'gc>,
     drawing: &mut Drawing,
@@ -1126,148 +1132,156 @@ fn draw_triangles_internal<'gc>(
     uvt_data: Option<&Object<'gc>>,
     culling: TriangleCulling,
 ) -> Result<(), Error<'gc>> {
-    // FIXME Triangles should be drawn using non-zero winding rule.
-    //   When fixed, update output.expected.png of avm2/graphics_draw_triangles.
-    avm2_stub_method!(
-        activation,
-        "flash.display.Graphics",
-        "drawTriangles",
-        "winding behavior"
-    );
-
-    if uvt_data.is_some() {
-        avm2_stub_method!(
-            activation,
-            "flash.display.Graphics",
-            "drawTriangles",
-            "with uvt data"
-        );
+    fn number(value: &Value<'_>) -> f64 {
+        value.try_as_f64().unwrap_or(0.0)
     }
 
     let vertices = vertices
         .as_vector_storage()
         .expect("vertices is not a Vector");
+    let coordinates = vertices.storage();
+    if coordinates.is_empty() {
+        return Ok(());
+    }
+    if !coordinates.len().is_multiple_of(2) {
+        return Err(make_error_2004(activation, Error2004Type::ArgumentError));
+    }
+    let num_vertices = coordinates.len() / 2;
 
-    if let Some(indices) = indices {
-        if !vertices.length().is_multiple_of(2) {
-            return Err(make_error_2004(activation, Error2004Type::ArgumentError));
+    let texture_coords = match uvt_data {
+        Some(uvt_data) => {
+            let uvt_data = uvt_data
+                .as_vector_storage()
+                .expect("uvtData is not a Vector");
+            match texture_coords_of(uvt_data.storage(), num_vertices) {
+                Some(coords) => Some(coords),
+                None => return Err(make_error_2004(activation, Error2004Type::ArgumentError)),
+            }
         }
+        None => None,
+    };
 
-        let indices = indices
-            .as_vector_storage()
-            .expect("indices is not a Vector");
+    let mut points: Vec<Point<Twips>> = coordinates
+        .chunks_exact(2)
+        .map(|xy| Point::new(Twips::from_pixels(number(&xy[0])), Twips::from_pixels(number(&xy[1]))))
+        .collect();
 
-        fn read_point<'gc>(
-            vertices: &VectorStorage<'gc>,
-            index: usize,
-            activation: &mut Activation<'_, 'gc>,
-        ) -> Result<Point<Twips>, Error<'gc>> {
-            let x = {
-                let x = vertices
-                    .get(2 * index, activation)?
-                    .coerce_to_number(activation)?;
-                Twips::from_pixels(x)
+    let mut triangles: Vec<u32> = match indices {
+        Some(indices) => {
+            let indices = indices
+                .as_vector_storage()
+                .expect("indices is not a Vector");
+            let indices = indices.storage();
+            if !indices.len().is_multiple_of(3) {
+                return Err(make_error_2004(activation, Error2004Type::ArgumentError));
+            }
+            let index = |value: &Value<'_>| match value {
+                Value::Integer(i) => *i as u32,
+                other => other.try_as_f64().map_or(u32::MAX, |n| n as i64 as u32),
             };
-            let y = {
-                let y = vertices
-                    .get(2 * index + 1, activation)?
-                    .coerce_to_number(activation)?;
-                Twips::from_pixels(y)
-            };
-
-            Ok(Point::new(x, y))
-        }
-
-        fn next_triangle<'gc>(
-            vertices: &VectorStorage<'gc>,
-            indices: &mut impl Iterator<Item = Value<'gc>>,
-            activation: &mut Activation<'_, 'gc>,
-        ) -> Option<Triangle> {
-            match (indices.next(), indices.next(), indices.next()) {
-                (Some(i0), Some(i1), Some(i2)) => {
-                    let i0 = i0.coerce_to_u32(activation).ok()? as usize;
-                    let i1 = i1.coerce_to_u32(activation).ok()? as usize;
-                    let i2 = i2.coerce_to_u32(activation).ok()? as usize;
-
-                    let p0 = read_point(vertices, i0, activation).ok()?;
-                    let p1 = read_point(vertices, i1, activation).ok()?;
-                    let p2 = read_point(vertices, i2, activation).ok()?;
-
-                    Some((p0, p1, p2))
+            let mut out = Vec::with_capacity(indices.len());
+            for triple in indices.chunks_exact(3) {
+                let triple = [index(&triple[0]), index(&triple[1]), index(&triple[2])];
+                if triple.iter().any(|&i| i as usize >= num_vertices) {
+                    break;
                 }
-                _ => None,
+                out.extend(triple);
             }
+            out
         }
-
-        let indices = &mut indices.iter();
-
-        while let Some(triangle) = next_triangle(&vertices, indices, activation) {
-            draw_triangle_internal(triangle, drawing, culling);
-        }
-    } else {
-        if !vertices.length().is_multiple_of(6) {
-            return Err(make_error_2004(activation, Error2004Type::ArgumentError));
-        }
-
-        let mut vertices = vertices.iter();
-
-        fn read_point<'gc>(
-            vertices: &mut impl Iterator<Item = Value<'gc>>,
-            activation: &mut Activation<'_, 'gc>,
-        ) -> Result<Option<Point<Twips>>, Error<'gc>> {
-            let x = {
-                let x = vertices.next();
-                let x = match x {
-                    Some(x) => x.coerce_to_number(activation)?,
-                    None => return Ok(None),
-                };
-                Twips::from_pixels(x)
-            };
-            let y = {
-                let y = vertices.next();
-                let y = match y {
-                    Some(y) => y.coerce_to_number(activation)?,
-                    None => return Ok(None),
-                };
-                Twips::from_pixels(y)
-            };
-
-            Ok(Some(Point::new(x, y)))
-        }
-
-        fn next_triangle<'gc>(
-            vertices: &mut impl Iterator<Item = Value<'gc>>,
-            activation: &mut Activation<'_, 'gc>,
-        ) -> Result<Option<Triangle>, Error<'gc>> {
-            match (
-                read_point(vertices, activation)?,
-                read_point(vertices, activation)?,
-                read_point(vertices, activation)?,
-            ) {
-                (Some(p0), Some(p1), Some(p2)) => Ok(Some((p0, p1, p2))),
-                _ => Ok(None),
+        None => {
+            if !num_vertices.is_multiple_of(3) {
+                return Err(make_error_2004(activation, Error2004Type::ArgumentError));
             }
+            (0..num_vertices as u32).collect()
         }
+    };
 
-        while let Some(triangle) = next_triangle(&mut vertices, activation)? {
-            draw_triangle_internal(triangle, drawing, culling);
-        }
+    if !matches!(culling, TriangleCulling::None) {
+        let kept: Vec<u32> = triangles
+            .chunks_exact(3)
+            .filter(|t| {
+                let point = |i: u32| points[i as usize];
+                !culling.cull((point(t[0]), point(t[1]), point(t[2])))
+            })
+            .flatten()
+            .copied()
+            .collect();
+        triangles = kept;
     }
 
+    let texture_coords = texture_coords
+        .map(|coords| homogeneous_texture_coords(&mut points, &mut triangles, coords));
+    drawing.draw_triangles(points, triangles, texture_coords);
     Ok(())
 }
 
-#[inline]
-fn draw_triangle_internal((a, b, c): Triangle, drawing: &mut Drawing, culling: TriangleCulling) {
-    if culling.cull((a, b, c)) {
-        return;
+/// uvtData as read, `(u, v, t)` a vertex in f32 (t = 1 for two numbers a
+/// vertex); `None` for any other length (Flash: #2004). NaN and infinities are
+/// kept: what they spoil is decided per triangle (`homogeneous_texture_coords`).
+fn texture_coords_of(values: &[Value<'_>], num_vertices: usize) -> Option<Vec<[f32; 3]>> {
+    fn number(value: &Value<'_>) -> f32 {
+        value.try_as_f64().unwrap_or(0.0) as f32
     }
+    if values.len() == num_vertices * 2 {
+        Some(values.chunks_exact(2).map(|uv| [number(&uv[0]), number(&uv[1]), 1.0]).collect())
+    } else if values.len() == num_vertices * 3 {
+        Some(
+            values
+                .chunks_exact(3)
+                .map(|uvt| [number(&uvt[0]), number(&uvt[1]), number(&uvt[2])])
+                .collect(),
+        )
+    } else {
+        None
+    }
+}
 
-    drawing.draw_command(DrawCommand::MoveTo(a));
+/// `(u, v, t)` -> `(u * t, v * t, t)`, the form the GPU interpolates for a
+/// perspective-correct texture. A product out of f32 range counts as 0.
+fn homogeneous([u, v, t]: [f32; 3]) -> [f32; 3] {
+    let finite = |n: f32| if n.is_finite() { n } else { 0.0 };
+    [finite(u * t), finite(v * t), t]
+}
 
-    drawing.draw_command(DrawCommand::LineTo(b));
-    drawing.draw_command(DrawCommand::LineTo(c));
-    drawing.draw_command(DrawCommand::LineTo(a));
+/// The texture coordinates `Drawing::draw_triangles` takes, from those read.
+/// With every value finite, one a vertex. Otherwise Flash Player 32 spoils the
+/// whole triangle a bad value is in (`draw_triangles_uvt_bad_t`): a t that is
+/// NaN or infinite paints it with texel (0, 0), a u (or v) that is not finite
+/// is 0 on all three corners. Those triangles then get corners of their own,
+/// added after the vertices (which stay, for the bounds), and the indices are
+/// rewritten to them.
+fn homogeneous_texture_coords(
+    points: &mut Vec<Point<Twips>>,
+    triangles: &mut Vec<u32>,
+    coords: Vec<[f32; 3]>,
+) -> Vec<[f32; 3]> {
+    if coords.iter().flatten().all(|n| n.is_finite()) {
+        return coords.into_iter().map(homogeneous).collect();
+    }
+    let mut out: Vec<[f32; 3]> = coords
+        .iter()
+        .map(|&c| if c.iter().all(|n| n.is_finite()) { homogeneous(c) } else { [0.0, 0.0, 1.0] })
+        .collect();
+    for triangle in triangles.chunks_exact_mut(3) {
+        let corners = [coords[triangle[0] as usize], coords[triangle[1] as usize], coords[triangle[2] as usize]];
+        let bad = |k: usize| corners.iter().any(|c| !c[k].is_finite());
+        if !(bad(0) || bad(1) || bad(2)) {
+            continue;
+        }
+        let (bad_u, bad_v, bad_t) = (bad(0), bad(1), bad(2));
+        for (index, [u, v, t]) in triangle.iter_mut().zip(corners) {
+            let corner = if bad_t {
+                [0.0, 0.0, 1.0]
+            } else {
+                [if bad_u { 0.0 } else { u }, if bad_v { 0.0 } else { v }, t]
+            };
+            points.push(points[*index as usize]);
+            out.push(homogeneous(corner));
+            *index = (points.len() - 1) as u32;
+        }
+    }
+    out
 }
 
 /// Implements `Graphics.drawGraphicsData`
@@ -1808,4 +1822,65 @@ fn handle_bitmap_fill<'gc>(
     };
 
     Ok(style)
+}
+
+/// RuffleVita (from FlashNX): uvtData read as Flash Player 32 reads it.
+#[cfg(test)]
+mod uvt_tests {
+    use super::{homogeneous_texture_coords, texture_coords_of};
+    use crate::avm2::Value;
+    use swf::{Point, Twips};
+
+    fn square() -> Vec<Point<Twips>> {
+        [(0.0, 0.0), (10.0, 0.0), (0.0, 10.0), (10.0, 10.0)]
+            .iter()
+            .map(|&(x, y)| Point::from_pixels(x, y))
+            .collect()
+    }
+
+    #[test]
+    fn uv_and_uvt_lengths() {
+        let n = |x: f64| Value::Number(x);
+        let uv = [n(0.0), n(0.25), n(1.0), n(0.75)];
+        assert_eq!(texture_coords_of(&uv, 2), Some(vec![[0.0, 0.25, 1.0], [1.0, 0.75, 1.0]]));
+        let uvt = [n(0.5), n(0.25), n(0.5), n(1.0), n(0.75), n(0.25)];
+        assert_eq!(texture_coords_of(&uvt, 2), Some(vec![[0.5, 0.25, 0.5], [1.0, 0.75, 0.25]]));
+        assert_eq!(texture_coords_of(&uvt[..5], 2), None);
+    }
+
+    #[test]
+    fn finite_coordinates_become_homogeneous_in_place() {
+        let mut points = square();
+        let mut triangles = vec![0, 1, 2, 1, 3, 2];
+        let coords = vec![[0.0, 0.0, 1.0], [1.0, 0.0, 0.5], [0.0, 1.0, 0.25], [1.0, 1.0, 2.0]];
+        let out = homogeneous_texture_coords(&mut points, &mut triangles, coords);
+        assert_eq!(out, vec![[0.0, 0.0, 1.0], [0.5, 0.0, 0.5], [0.0, 0.25, 0.25], [2.0, 2.0, 2.0]]);
+        assert_eq!(points.len(), 4);
+        assert_eq!(triangles, [0, 1, 2, 1, 3, 2]);
+    }
+
+    #[test]
+    fn a_bad_value_spoils_its_whole_triangle_only() {
+        // Vertex 0 has a NaN t: the first triangle is painted with texel
+        // (0, 0); vertex 3 has an infinite u: the second triangle has u = 0.
+        let mut points = square();
+        let mut triangles = vec![0, 1, 2, 4, 5, 6];
+        points.extend(square()[1..].iter().copied());
+        let coords = vec![
+            [0.0, 0.0, f32::NAN],
+            [1.0, 0.0, 1.0],
+            [0.0, 1.0, 1.0],
+            [1.0, 1.0, 1.0],
+            [1.0, 0.5, 1.0],
+            [f32::INFINITY, 1.0, 1.0],
+            [0.5, 1.0, 1.0],
+        ];
+        let out = homogeneous_texture_coords(&mut points, &mut triangles, coords);
+        // The original vertices stay, for the bounds.
+        assert_eq!(points.len(), 7 + 6);
+        assert_eq!(triangles, [7, 8, 9, 10, 11, 12]);
+        assert_eq!(&out[7..10], &[[0.0, 0.0, 1.0]; 3]);
+        assert_eq!(&out[10..13], &[[0.0, 0.5, 1.0], [0.0, 1.0, 1.0], [0.0, 1.0, 1.0]]);
+        assert!(out.iter().flatten().all(|n| n.is_finite()));
+    }
 }

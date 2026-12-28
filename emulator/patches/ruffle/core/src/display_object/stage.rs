@@ -857,6 +857,9 @@ impl<'gc> TDisplayObject<'gc> for Stage<'gc> {
 
     fn enter_frame(self, context: &mut UpdateContext<'gc>) {
         for child in self.iter_render_list() {
+            if crate::display_object::skip_quiet_child(child) {
+                continue;
+            }
             child.enter_frame(context);
         }
 
@@ -867,6 +870,9 @@ impl<'gc> TDisplayObject<'gc> for Stage<'gc> {
 
     fn construct_frame(self, context: &mut UpdateContext<'gc>) {
         for child in self.iter_render_list() {
+            if crate::display_object::skip_clean_child(child, context) {
+                continue;
+            }
             child.construct_frame(context);
         }
     }

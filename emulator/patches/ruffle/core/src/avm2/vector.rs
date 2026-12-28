@@ -93,6 +93,11 @@ impl<'gc> VectorStorage<'gc> {
         self.storage.len()
     }
 
+    /// RuffleVita: the values, to read them without a copy each.
+    pub fn storage(&self) -> &[Value<'gc>] {
+        &self.storage
+    }
+
     pub fn reserve_exact(&mut self, length: usize) {
         self.storage.reserve_exact(length);
     }

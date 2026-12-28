@@ -13,8 +13,11 @@
 
 use crate::avm2_stub_method_context;
 use crate::context::UpdateContext;
-use crate::display_object::{DisplayObject, MovieClip, TDisplayObject};
-use crate::orphan_manager::OrphanManager;
+use crate::display_object::{
+    mark_enter_needed, quiet_after_enter, skip_quiet_child, DisplayObject, MovieClip,
+    TDisplayObject,
+};
+use crate::orphan_manager::{self, OrphanManager};
 use tracing::instrument;
 
 /// Which phase of the frame we're currently in.
@@ -77,23 +80,26 @@ pub fn run_all_phases_avm2(context: &mut UpdateContext<'_>) {
     }
 
     *context.frame_phase = FramePhase::Enter;
-    OrphanManager::each_orphan_obj(context, |orphan, context| {
-        orphan.enter_frame(context);
-    });
+    enter_orphans(context);
     stage.enter_frame(context);
 
+    // RuffleVita: these walks pass over unchanged subtrees and orphans (see
+    // `display_object::mark_lifecycle_dirty`), only around the walks: the
+    // broadcasts in between run as before.
+    let skip = orphan_manager::skip_enabled();
+
     *context.frame_phase = FramePhase::Construct;
-    OrphanManager::each_orphan_obj(context, |orphan, context| {
-        orphan.construct_frame(context);
-    });
+    let was_skipping = context.orphan_manager.set_skipping_clean(skip);
+    construct_orphans(context, skip);
     stage.construct_frame(context);
+    context.orphan_manager.set_skipping_clean(was_skipping);
     stage.frame_constructed(context);
 
     *context.frame_phase = FramePhase::FrameScripts;
-    OrphanManager::each_orphan_obj(context, |orphan, context| {
-        orphan.run_frame_scripts(context);
-    });
+    let was_skipping = context.orphan_manager.set_skipping_clean(skip);
+    run_orphan_frame_scripts(context, skip);
     stage.run_frame_scripts(context);
+    context.orphan_manager.set_skipping_clean(was_skipping);
     MovieClip::run_frame_script_cleanup(context);
 
     *context.frame_phase = FramePhase::Exit;
@@ -107,6 +113,57 @@ pub fn run_all_phases_avm2(context: &mut UpdateContext<'_>) {
     context.orphan_manager.cleanup_dead_orphans(context.gc());
 
     *context.frame_phase = FramePhase::Idle;
+}
+
+/// `enter_frame` on the orphans. Quiet ones have nothing to do in it, so only
+/// those queued as possibly not quiet are visited, in list order.
+fn enter_orphans(context: &mut UpdateContext<'_>) {
+    let queued = orphan_manager::take_enter();
+    if !orphan_manager::skip_enabled() {
+        OrphanManager::each_orphan_obj(context, |orphan, context| {
+            orphan.enter_frame(context);
+        });
+        return;
+    }
+
+    for (_, orphan) in context.orphan_manager.resolve(context.gc(), &queued) {
+        // One that gained a parent meanwhile belongs to the stage's walk.
+        if orphan.parent().is_some() || skip_quiet_child(orphan) {
+            continue;
+        }
+        orphan.enter_frame(context);
+        if !quiet_after_enter(orphan) {
+            orphan_manager::queue_enter(orphan);
+        }
+    }
+}
+
+fn construct_orphans(context: &mut UpdateContext<'_>, skip: bool) {
+    if skip {
+        let done = OrphanManager::each_dirty_orphan(context, |orphan, context| {
+            orphan.construct_frame(context);
+        });
+        // Constructing doesn't clean them: the frame-script pass needs them.
+        for orphan in done {
+            orphan_manager::queue_dirty(orphan);
+        }
+    } else {
+        OrphanManager::each_orphan_obj(context, |orphan, context| {
+            orphan.construct_frame(context);
+        });
+    }
+}
+
+fn run_orphan_frame_scripts(context: &mut UpdateContext<'_>, skip: bool) {
+    if skip {
+        OrphanManager::each_dirty_orphan(context, |orphan, context| {
+            orphan.run_frame_scripts(context);
+        });
+    } else {
+        OrphanManager::each_orphan_obj(context, |orphan, context| {
+            orphan.run_frame_scripts(context);
+        });
+    }
 }
 
 /// Like `run_all_phases_avm2`, but specialized for the "nested frame" triggered
@@ -133,6 +190,7 @@ pub fn run_inner_goto_frame<'gc>(
         // We skip the next `enter_frame` call, so that we will still run the framescripts
         // queued for our target frame.
         initial_clip.base().set_skip_next_enter_frame(true);
+        mark_enter_needed(initial_clip.into());
 
         return;
     }
@@ -146,18 +204,20 @@ pub fn run_inner_goto_frame<'gc>(
 
     // Note - we do *not* call `enter_frame` or dispatch an `enterFrame` event
 
+    let skip = orphan_manager::skip_enabled();
+
     *context.frame_phase = FramePhase::Construct;
-    OrphanManager::each_orphan_obj(context, |orphan, context| {
-        orphan.construct_frame(context);
-    });
+    let was_skipping = context.orphan_manager.set_skipping_clean(skip);
+    construct_orphans(context, skip);
     stage.construct_frame(context);
+    context.orphan_manager.set_skipping_clean(was_skipping);
     stage.frame_constructed(context);
 
     *context.frame_phase = FramePhase::FrameScripts;
+    let was_skipping = context.orphan_manager.set_skipping_clean(skip);
     stage.run_frame_scripts(context);
-    OrphanManager::each_orphan_obj(context, |orphan, context| {
-        orphan.run_frame_scripts(context);
-    });
+    run_orphan_frame_scripts(context, skip);
+    context.orphan_manager.set_skipping_clean(was_skipping);
 
     for child in removed_frame_scripts {
         child.run_frame_scripts(context);
@@ -171,7 +231,11 @@ pub fn run_inner_goto_frame<'gc>(
     // Instead, we do one cleanup at the end of the frame.
     // This performs special handling of clips which became orphaned as
     // a result of a RemoveObject tag - see `cleanup_dead_orphans` for details.
-    context.orphan_manager.cleanup_dead_orphans(context.gc());
+    // RuffleVita: only if there is such a clip; every walk passes over dead and
+    // re-parented entries anyway, and they go at the end of the frame.
+    if !skip || context.orphan_manager.needs_cleanup() {
+        context.orphan_manager.cleanup_dead_orphans(context.gc());
+    }
 
     *context.frame_phase = old_phase;
 }

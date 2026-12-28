@@ -55,6 +55,23 @@ mod filters;
 mod flv;
 mod function;
 pub use function::set_phys_iter_cap;
+
+/// RuffleVita: whether AS3 methods get compiled (`jit`; 32-bit ARM only).
+/// Applies to methods that haven't run yet.
+pub fn set_jit_enabled(enabled: bool) {
+    #[cfg(target_arch = "arm")]
+    jit::set_enabled(enabled);
+    #[cfg(not(target_arch = "arm"))]
+    let _ = enabled;
+}
+
+/// What the AS3 compiler has done so far, for the log; `None` when it's off.
+pub fn jit_summary() -> Option<String> {
+    #[cfg(target_arch = "arm")]
+    return jit::summary();
+    #[cfg(not(target_arch = "arm"))]
+    None
+}
 pub mod globals;
 mod metadata;
 mod method;
@@ -63,6 +80,8 @@ mod namespace;
 pub mod object;
 mod op;
 mod aot;
+#[cfg(target_arch = "arm")]
+pub mod jit;
 mod aot_dump;
 mod optimizer;
 #[cfg(feature = "rv_opstats")]
@@ -127,6 +146,10 @@ pub struct Avm2<'gc> {
 
     /// Scopes currently present of the scope stack.
     scope_stack: Vec<Scope<'gc>>,
+
+    /// RuffleVita: vtables that compiled code compares with (see `jit::inline`).
+    #[cfg(target_arch = "arm")]
+    jit_vtables: Vec<vtable::VTable<'gc>>,
 
     /// The current call stack of the player.
     call_stack: GcRefLock<'gc, CallStack<'gc>>,
@@ -214,6 +237,8 @@ impl<'gc> Avm2<'gc> {
             player_runtime,
             stack: Stack::new(mc),
             scope_stack: Vec::new(),
+            #[cfg(target_arch = "arm")]
+            jit_vtables: Vec::new(),
             call_stack: GcRefLock::new(mc, CallStack::new().into()),
             playerglobals_domain,
             stage_domain,

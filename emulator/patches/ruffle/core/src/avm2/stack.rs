@@ -9,6 +9,9 @@ use gc_arena::{Collect, Gc, Mutation};
 use std::cell::Cell;
 
 const PREALLOCATED_STACK_SIZE: usize = 200000;
+/// RuffleVita: compiled code may use this many values after its frame, between
+/// calls, for methods inlined into it (see `jit::inline`).
+pub const ROOM_AFTER_FRAME: usize = 64;
 
 /// The global, preallocated value stack. This has little use directly due to
 /// the way AVM2 works; to do anything with it, an StackFrame must be
@@ -31,7 +34,7 @@ struct StackData<'gc> {
 
 impl<'gc> Stack<'gc> {
     pub fn new(mc: &Mutation<'gc>) -> Self {
-        let stack = (0..PREALLOCATED_STACK_SIZE)
+        let stack = (0..PREALLOCATED_STACK_SIZE + ROOM_AFTER_FRAME)
             .map(|_| Cell::new(Value::Undefined))
             .collect::<Box<[_]>>();
 
@@ -74,6 +77,19 @@ impl<'gc> Stack<'gc> {
             value.set(Value::Undefined);
         }
 
+        StackFrame::for_data(subslice)
+    }
+
+    /// RuffleVita: `get_stack_frame` for a method whose sizes are known.
+    #[cfg(target_arch = "arm")]
+    #[inline(always)]
+    pub fn get_sized_frame(&self, num_locals: usize, frame_size: usize) -> StackFrame<'_, 'gc> {
+        let start = self.0.stack_pointer.get();
+        let subslice = &self.0.stack[..PREALLOCATED_STACK_SIZE][start..start + frame_size];
+        self.0.stack_pointer.set(start + frame_size);
+        for value in &subslice[..num_locals] {
+            value.set(Value::Undefined);
+        }
         StackFrame::for_data(subslice)
     }
 
@@ -188,6 +204,13 @@ impl<'a, 'gc> StackFrame<'a, 'gc> {
 
     pub fn set_stack_pointer(&self, size: usize) {
         self.stack_pointer.set(size);
+    }
+
+    /// RuffleVita: the frame and the stack pointer, for the JIT.
+    #[cfg(target_arch = "arm")]
+    pub fn raw(&mut self) -> (*mut Value<'gc>, *mut usize) {
+        // `Cell<T>` has the layout of `T`, and allows writes through a shared reference.
+        (self.data.as_ptr().cast_mut().cast(), self.stack_pointer.as_ptr())
     }
 
     /// Get the number of entries currently on the stack.

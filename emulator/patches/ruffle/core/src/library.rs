@@ -123,7 +123,7 @@ pub struct MovieLibrary<'gc> {
     characters: HashMap<CharacterId, Character<'gc>>,
     export_characters: Avm1PropertyMap<'gc, CharacterId>,
     imported_assets: HashMap<AvmString<'gc>, CharacterId>,
-    jpeg_tables: Option<Vec<u8>>,
+    jpeg_tables: Option<Arc<[u8]>>,
     fonts: FontMap<'gc>,
     avm2_domain: Option<Avm2Domain<'gc>>,
 }
@@ -255,8 +255,9 @@ impl<'gc> MovieLibrary<'gc> {
         match character {
             Character::Bitmap(bitmap) => {
                 let avm2_class = bitmap.avm2_class();
-                let bitmap = bitmap.compressed().decode().unwrap();
-                let bitmap = Bitmap::new(mc, id, bitmap, self.swf.clone());
+                // RuffleVita: instances share the symbol's pixels until written.
+                let bitmap_data = bitmap.new_bitmap_data(mc, None);
+                let bitmap = Bitmap::new_with_bitmap_data(mc, id, bitmap_data, true, &self.swf);
                 bitmap.set_avm2_bitmapdata_class(mc, avm2_class);
                 Some(bitmap.instantiate(mc))
             }
@@ -337,12 +338,12 @@ impl<'gc> MovieLibrary<'gc> {
         self.jpeg_tables = if data.is_empty() {
             None
         } else {
-            Some(remove_invalid_jpeg_data(data).to_vec())
+            Some(Arc::from(&*remove_invalid_jpeg_data(data)))
         }
     }
 
-    pub fn jpeg_tables(&self) -> Option<&[u8]> {
-        self.jpeg_tables.as_ref().map(|data| &data[..])
+    pub fn jpeg_tables(&self) -> Option<&Arc<[u8]>> {
+        self.jpeg_tables.as_ref()
     }
 
     pub fn set_avm2_domain(&mut self, avm2_domain: Avm2Domain<'gc>) {

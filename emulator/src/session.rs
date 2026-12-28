@@ -120,6 +120,7 @@ impl Session {
 
         // RuffleVita: apply the per-game physics speed before the movie runs.
         ruffle_core::set_phys_iter_cap(profile.physics.iteration_cap());
+        ruffle_core::set_jit_enabled(profile.jit);
 
         let (scale, force) = scale_mode(profile.scale);
         let builder = PlayerBuilder::new();
@@ -590,7 +591,8 @@ impl Session {
         if self.profile.show_fps && self.perf_logged.elapsed() >= Duration::from_secs(10) {
             self.perf_logged = Instant::now();
             let mem = crate::platform::memory_summary().unwrap_or_default();
-            tracing::info!("{}: {:.1} FPS \u{b7} {} \u{b7} {mem}", self.key, self.fps, self.perf_line);
+            let jit = ruffle_core::jit_summary().unwrap_or_else(|| "JIT off".into());
+            tracing::info!("{}: {:.1} FPS \u{b7} {} \u{b7} {jit} \u{b7} {mem}", self.key, self.fps, self.perf_line);
             #[cfg(feature = "opstats")]
             tracing::info!("{}", ruffle_core::opstats::report(30));
         }

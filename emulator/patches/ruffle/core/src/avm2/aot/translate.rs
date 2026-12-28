@@ -130,8 +130,8 @@ fn write_file(path: &str, methods: &[Translated]) {
 
 
 /// How an op uses the operand stack and where control goes after it.
-#[derive(Clone, Copy, PartialEq)]
-enum Flow {
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum Flow {
     Next,
     /// Unconditional jump (or a switch); no fallthrough.
     Jump,
@@ -142,7 +142,7 @@ enum Flow {
 }
 
 /// (pops, pushes, flow, branch targets), or why the op isn't supported.
-fn effect(op: &Op<'_>) -> Result<(usize, usize, Flow, Vec<usize>), String> {
+pub(crate) fn effect(op: &Op<'_>) -> Result<(usize, usize, Flow, Vec<usize>), String> {
     use Flow::*;
     let lazy = |m: &crate::avm2::multiname::Multiname<'_>| {
         m.has_lazy_name() as usize + m.has_lazy_ns() as usize

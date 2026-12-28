@@ -313,7 +313,7 @@ pub fn get_length<'gc>(
 }
 
 pub fn set_length<'gc>(
-    _activation: &mut Activation<'_, 'gc>,
+    activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
     args: &[Value<'gc>],
 ) -> Result<Value<'gc>, Error<'gc>> {
@@ -321,7 +321,7 @@ pub fn set_length<'gc>(
 
     if let Some(mut bytearray) = this.as_bytearray_mut() {
         let len = args.get_u32(0) as usize;
-        bytearray.set_length(len);
+        bytearray.try_set_length(len).map_err(|e| e.to_avm(activation))?;
     }
 
     Ok(Value::Undefined)

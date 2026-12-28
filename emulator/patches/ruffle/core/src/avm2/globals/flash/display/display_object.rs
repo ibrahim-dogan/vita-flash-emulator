@@ -49,6 +49,7 @@ pub fn initialize_for_allocator<'gc>(
     // frame behind objects placed by the timeline (even if they were
     // both placed in the same frame to begin with).
     dobj.base().set_skip_next_enter_frame(true);
+    crate::display_object::mark_enter_needed(dobj);
     dobj.on_construction_complete(context);
 
     obj.into()

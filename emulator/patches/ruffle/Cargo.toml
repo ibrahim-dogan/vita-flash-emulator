@@ -1,8 +1,8 @@
-# Vendored copy of Ruffle's `ruffle_core` (commit 563854a8911e, the one in
+# Vendored copy of Ruffle's `ruffle_core` and `ruffle_render` (commit 563854a8911e, the one in
 # ../../Cargo.lock) with RuffleVita's performance patches; see README.md.
-# Only `core` lives here: its sibling crates still come from Ruffle's git.
+# Only `core` and `render` live here: their sibling crates still come from Ruffle's git.
 [workspace]
-members = ["core", "core/common"]
+members = ["core", "core/common", "render"]
 resolver = "2"
 
 [workspace.package]

@@ -705,6 +705,22 @@ impl<'gc> DisplayObjectBase<'gc> {
         self.set_flag(DisplayObjectFlags::SKIP_NEXT_ENTER_FRAME, skip);
     }
 
+    pub fn lifecycle_dirty(&self) -> bool {
+        self.contains_flag(DisplayObjectFlags::LIFECYCLE_DIRTY)
+    }
+
+    pub fn set_lifecycle_dirty(&self, value: bool) {
+        self.set_flag(DisplayObjectFlags::LIFECYCLE_DIRTY, value);
+    }
+
+    pub fn enter_quiet(&self) -> bool {
+        self.contains_flag(DisplayObjectFlags::ENTER_QUIET)
+    }
+
+    pub fn set_enter_quiet(&self, value: bool) {
+        self.set_flag(DisplayObjectFlags::ENTER_QUIET, value);
+    }
+
     fn set_avm1_removed(&self, value: bool) {
         self.set_flag(DisplayObjectFlags::AVM1_REMOVED, value);
     }
@@ -927,6 +943,85 @@ struct DrawCacheInfo {
     bounds: Rectangle<Twips>,
     draw_offset: Point<i32>,
     filters: Vec<Filter>,
+}
+
+// RuffleVita: passing over unchanged subtrees, ported from FlashNX (MIT,
+// https://github.com/Jonathan8520/FlashNX, patches/README.md there).
+//
+// Every AS3 frame walked the whole display list three times (enter, construct,
+// frame scripts), and every inner goto twice more, orphans included. On a
+// subtree where nothing changed those walks do nothing but chase pointers.
+
+/// `obj` has work for the next construct or frame-script walk: flag it and
+/// every ancestor, so that no walk passes over it.
+pub fn mark_lifecycle_dirty(obj: DisplayObject<'_>) {
+    let mut top = obj;
+    top.base().set_lifecycle_dirty(true);
+    top.base().set_enter_quiet(false);
+    while let Some(parent) = top.parent() {
+        top = parent;
+        top.base().set_lifecycle_dirty(true);
+        top.base().set_enter_quiet(false);
+    }
+    if top.as_stage().is_none() {
+        crate::orphan_manager::queue_dirty(top);
+        crate::orphan_manager::queue_enter(top);
+    }
+}
+
+/// `obj` has work for the next `enter_frame` (it started playing, or must
+/// skip a frame).
+pub fn mark_enter_needed(obj: DisplayObject<'_>) {
+    let mut top = obj;
+    top.base().set_enter_quiet(false);
+    while let Some(parent) = top.parent() {
+        top = parent;
+        top.base().set_enter_quiet(false);
+    }
+    if top.as_stage().is_none() {
+        crate::orphan_manager::queue_enter(top);
+    }
+}
+
+/// Whether a construct or frame-script walk may pass over `child`.
+#[inline]
+pub fn skip_clean_child(child: DisplayObject<'_>, context: &UpdateContext<'_>) -> bool {
+    context.orphan_manager.skipping_clean() && !child.base().lifecycle_dirty()
+}
+
+/// Whether an `enter_frame` walk may pass over `child`.
+#[inline]
+pub fn skip_quiet_child(child: DisplayObject<'_>) -> bool {
+    child.base().enter_quiet() && crate::orphan_manager::skip_enabled()
+}
+
+/// After `child.enter_frame`: whether its subtree is quiet. A movie clip has
+/// decided for itself, containers with an `enter_frame` of their own never
+/// are, and the rest have nothing to do in it.
+pub fn quiet_after_enter(child: DisplayObject<'_>) -> bool {
+    match child {
+        DisplayObject::MovieClip(_) => child.base().enter_quiet(),
+        DisplayObject::Stage(_)
+        | DisplayObject::Avm2Button(_)
+        | DisplayObject::LoaderDisplay(_) => false,
+        _ => {
+            child.base().set_enter_quiet(true);
+            true
+        }
+    }
+}
+
+/// End of `run_frame_scripts` on an object whose flag was cleared at its
+/// start: it stays dirty if work remains in it or in a child. A mark made
+/// while its scripts ran has already set it again.
+#[inline]
+pub fn settle_lifecycle_dirty(obj: DisplayObject<'_>, unfinished: bool, child_dirty: bool) {
+    if unfinished || child_dirty {
+        obj.base().set_lifecycle_dirty(true);
+    }
+    if obj.base().lifecycle_dirty() && obj.parent().is_none() && obj.as_stage().is_none() {
+        crate::orphan_manager::queue_dirty(obj);
+    }
 }
 
 pub fn render_base<'gc>(
@@ -1859,6 +1954,10 @@ pub trait TDisplayObject<'gc>:
         let write = Gc::write(context.gc(), self.base());
         DisplayObjectBase::set_parent_ignoring_orphan_list(write, parent);
         let parent_removed = had_parent && parent.is_none();
+        // RuffleVita: a new child (and its subtree) may need constructing.
+        if parent.is_some() {
+            mark_lifecycle_dirty(self.into());
+        }
 
         if parent_removed {
             if let Some(int) = self.as_interactive() {
@@ -2380,11 +2479,18 @@ pub trait TDisplayObject<'gc>:
 
     /// Run any frame scripts (if they exist and this object needs to run them).
     fn run_frame_scripts(self, context: &mut UpdateContext<'gc>) {
+        self.base().set_lifecycle_dirty(false);
+        let mut child_dirty = false;
         if let Some(container) = self.as_container() {
             for child in container.iter_render_list() {
+                if skip_clean_child(child, context) {
+                    continue;
+                }
                 child.run_frame_scripts(context);
+                child_dirty |= child.base().lifecycle_dirty();
             }
         }
+        settle_lifecycle_dirty(self.into(), self.object2().is_none(), child_dirty);
     }
 
     /// Emit an `exitFrame` broadcast event.
@@ -2901,7 +3007,7 @@ impl<'gc> DisplayObject<'gc> {
 bitflags! {
     /// Bit flags used by `DisplayObject`.
     #[derive(Clone, Copy)]
-    struct DisplayObjectFlags: u16 {
+    struct DisplayObjectFlags: u32 {
         /// Whether this object has been removed from the display list.
         /// Necessary in AVM1 to throw away queued actions from removed movie clips.
         const AVM1_REMOVED             = 1 << 0;
@@ -2962,6 +3068,16 @@ bitflags! {
         /// i.e. attachMovie, createEmptyMovieClip, duplicateMovieClip.
         // TODO [KJ] Can this be merged with PLACED_BY_AVM2_SCRIPT?
         const PLACED_BY_AVM1_SCRIPT    = 1 << 15;
+
+        /// RuffleVita: something in this subtree may give frame construction
+        /// or the frame-script phase work to do. See `mark_lifecycle_dirty`.
+        const LIFECYCLE_DIRTY          = 1 << 16;
+
+        /// RuffleVita: nothing in this subtree has work for the next
+        /// `enter_frame`: no clip playing, no frame-skip flag, no queued tag,
+        /// nothing marked since the last visit. Set bottom-up by the visit,
+        /// cleared up to the top by `mark_lifecycle_dirty`/`mark_enter_needed`.
+        const ENTER_QUIET              = 1 << 17;
     }
 }
 

@@ -557,6 +557,9 @@ impl<'gc> TDisplayObject<'gc> for Avm2Button<'gc> {
         for state in self.all_state_children(self.0.weird_framescript_order.take()) {
             state.run_frame_scripts(context);
         }
+        // RuffleVita: never passed over, nor is anything above it: inactive
+        // states have no parent, so a change inside them wouldn't mark it.
+        crate::display_object::settle_lifecycle_dirty(self.into(), true, false);
     }
 
     fn render_self(self, context: &mut RenderContext<'_, 'gc>) {

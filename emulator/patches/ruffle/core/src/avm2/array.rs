@@ -6,6 +6,8 @@ use std::collections::BTreeMap;
 
 const MIN_SPARSE_LENGTH: usize = 32;
 const MAX_DENSE_LENGTH: usize = 1 << 28;
+/// RuffleVita: growing a dense array's length up to this keeps it dense.
+const MAX_DENSE_GROW: usize = 1 << 16;
 
 /// The array storage portion of an array object.
 ///
@@ -241,7 +243,12 @@ impl<'gc> ArrayStorage<'gc> {
                 storage,
                 occupied_count,
             } => {
-                if Self::should_convert_to_sparse(size, *occupied_count) {
+                // RuffleVita (from FlashNX): `new Array(n)` with n > 32 went
+                // sparse at once and for good, so every access was a BTreeMap
+                // search. Box2D makes its pools that way. avmplus only moves
+                // the length and stays dense.
+                let growing = size > storage.len() && size <= MAX_DENSE_GROW;
+                if !growing && Self::should_convert_to_sparse(size, *occupied_count) {
                     self.convert_to_sparse();
                     if let ArrayStorage::Sparse { .. } = self {
                         self.set_length(size);

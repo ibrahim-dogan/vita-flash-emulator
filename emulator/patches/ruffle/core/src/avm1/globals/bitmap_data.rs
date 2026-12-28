@@ -1308,19 +1308,8 @@ fn load_bitmap<'gc>(
     let Some((_id, Character::Bitmap(bitmap))) = character else {
         return Ok(Value::Undefined);
     };
-    let bitmap = bitmap.compressed().decode().unwrap();
-
-    let transparency = true;
-    let bitmap_data = BitmapData::new_with_pixels(
-        activation.context.gc_context,
-        bitmap.width(),
-        bitmap.height(),
-        transparency,
-        bitmap
-            .as_colors()
-            .map(crate::bitmap::bitmap_data::Color::from)
-            .collect(),
-    );
+    // RuffleVita: shares the symbol's pixels until written.
+    let bitmap_data = bitmap.new_bitmap_data(activation.gc(), Some(true));
     Ok(new_bitmap_data(
         this.get_local_stored(istr!("prototype"), activation, false),
         bitmap_data,

@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 use std::num::NonZero;
+use std::sync::{Arc, Mutex};
 
 use crate::avm2::activation::Activation;
 use crate::avm2::function::FunctionArgs;
@@ -26,8 +27,50 @@ pub struct RegExp<'gc> {
     last_index: usize,
 
     #[collect(require_static)]
-    cached_regex: Option<Result<regress::Regex, ()>>,
+    /// RuffleVita: shared with every RegExp of the same pattern (`compile_shared`).
+    cached_regex: Option<Result<Arc<regress::Regex>, ()>>,
     cached_text: Option<CachedText<'gc>>,
+}
+
+/// RuffleVita: compiles a pattern, or returns the program another RegExp with
+/// the same source and flags already compiled (`g` doesn't change it).
+///
+/// A regex literal makes a new RegExp each time it runs, and each compiled its
+/// pattern again and kept its own program until the next collection. The cache
+/// starts over when full, since `new RegExp(data)` can make endless patterns.
+fn compile_shared(source: &str, flags: RegExpFlags) -> Result<Arc<regress::Regex>, ()> {
+    type Cache = fnv::FnvHashMap<(u8, Box<str>), Result<Arc<regress::Regex>, ()>>;
+    static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
+    const MAX: usize = 64;
+
+    let key = (
+        flags.difference(RegExpFlags::GLOBAL).bits(),
+        Box::from(source),
+    );
+    let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let cache = guard.get_or_insert_with(Default::default);
+    if let Some(hit) = cache.get(&key) {
+        return hit.clone();
+    }
+    let compiled = regress::Regex::with_flags(
+        source,
+        regress::Flags {
+            icase: flags.contains(RegExpFlags::IGNORE_CASE),
+            multiline: flags.contains(RegExpFlags::MULTILINE),
+            dot_all: flags.contains(RegExpFlags::DOTALL),
+            extended: flags.contains(RegExpFlags::EXTENDED),
+            no_opt: false,
+            unicode: false,
+            unicode_sets: false,
+        },
+    )
+    .map(Arc::new)
+    .map_err(drop);
+    if cache.len() >= MAX {
+        cache.clear();
+    }
+    cache.insert(key, compiled.clone());
+    compiled
 }
 
 impl Clone for RegExp<'_> {
@@ -95,19 +138,7 @@ impl<'gc> RegExp<'gc> {
         F: FnOnce(&mut CachedText<'gc>, regress::Match) -> T,
     {
         if self.cached_regex.is_none() {
-            let re = regress::Regex::with_flags(
-                &self.source.to_utf8_lossy(),
-                regress::Flags {
-                    icase: self.flags.contains(RegExpFlags::IGNORE_CASE),
-                    multiline: self.flags.contains(RegExpFlags::MULTILINE),
-                    dot_all: self.flags.contains(RegExpFlags::DOTALL),
-                    extended: self.flags.contains(RegExpFlags::EXTENDED),
-                    no_opt: false,
-                    unicode: false,
-                    unicode_sets: false,
-                },
-            );
-            self.cached_regex = Some(re.map_err(drop));
+            self.cached_regex = Some(compile_shared(&self.source.to_utf8_lossy(), self.flags));
         }
 
         let regex = match self.cached_regex.as_mut() {

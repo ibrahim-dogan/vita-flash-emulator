@@ -1134,28 +1134,23 @@ fn copy_pixels_to_bitmapdata(
     buffer_width: u32,
     area: PixelRegion,
 ) {
-    let buffer_width_pixels = buffer_width / 4;
+    if area.x_max <= area.x_min || area.y_max <= area.y_min {
+        return;
+    }
 
-    for y in area.y_min..area.y_max {
-        for x in area.x_min..area.x_max {
-            // note: this order of conversions helps llvm realize the index is 4-byte-aligned
-            let ind = (((x - area.x_min) + (y - area.y_min) * buffer_width_pixels) as usize) * 4;
-
-            // TODO(mid): optimize this A LOT
-            let r = buffer[ind];
-            let g = buffer[ind + 1usize];
-            let b = buffer[ind + 2usize];
-            let a = if write.transparency() {
-                buffer[ind + 3usize]
-            } else {
-                255
-            };
-
-            let nc = Color::rgba(r, g, b, a);
-
-            // Ignore the original color entirely - the blending (including alpha)
-            // was done by the renderer when it wrote over the previous texture contents.
-            write.set_pixel32_raw(x, y, nc);
+    // RuffleVita (from FlashNX): whole rows instead of a pixel at a time. The
+    // renderer has done the blending, so the old colours don't matter.
+    let stride = (buffer_width / 4 * 4) as usize;
+    let transparency = write.transparency();
+    let width = write.width() as usize;
+    let row_len = (area.x_max - area.x_min) as usize;
+    let pixels = write.raw_pixels_mut();
+    for (row, y) in (area.y_min..area.y_max).enumerate() {
+        let src = &buffer[row * stride..][..row_len * 4];
+        let dst = &mut pixels[area.x_min as usize + y as usize * width..][..row_len];
+        for (d, s) in dst.iter_mut().zip(src.chunks_exact(4)) {
+            let a = if transparency { s[3] } else { 255 };
+            *d = Color::rgba(s[0], s[1], s[2], a);
         }
     }
 }

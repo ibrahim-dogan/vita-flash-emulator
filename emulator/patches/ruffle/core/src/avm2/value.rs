@@ -37,6 +37,9 @@ pub enum Hint {
 /// An AVM2 value.
 #[derive(Clone, Copy, Collect, Debug)]
 #[collect(no_drop)]
+// RuffleVita: the JIT (avm2/jit) reads and writes values: tag at 0, payload
+// at 4 (Number: at 8).
+#[cfg_attr(target_arch = "arm", repr(u32))]
 pub enum Value<'gc> {
     Undefined,
     Null,

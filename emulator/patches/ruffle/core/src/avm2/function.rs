@@ -345,6 +345,9 @@ pub fn exec<'gc>(
                     let _function = crate::rv_prof::enter_function(method.prof_id());
                     compiled(&mut activation, &method.get_verified_info().parsed_code)
                 }
+                #[cfg(target_arch = "arm")]
+                None => crate::avm2::jit::run(&mut activation, method),
+                #[cfg(not(target_arch = "arm"))]
                 None => activation.run_actions(method),
             };
 

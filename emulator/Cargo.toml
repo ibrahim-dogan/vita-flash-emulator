@@ -71,6 +71,7 @@ jpeg-decoder = { path = "patches/jpeg-decoder" }
 # Ruffle's core with performance fixes; see patches/ruffle/README.md.
 ruffle_core = { path = "patches/ruffle/core" }
 ruffle_common = { path = "patches/ruffle/core/common" }
+ruffle_render = { path = "patches/ruffle/render" }
 
 # Desktop builds can dump screenshots (RUFFLEVITA_SCRIPT), used for development.
 [target.'cfg(not(target_os = "vita"))'.dependencies]

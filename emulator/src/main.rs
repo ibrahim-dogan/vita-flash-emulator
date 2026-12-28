@@ -196,11 +196,15 @@ fn init_logging() {
     }));
 }
 
-/// The message of the last panic, for the "game crashed" notice.
+#[cfg(target_os = "vita")]
+#[global_allocator]
+static HEAP: ruffle_core::rv_alloc::Pool = ruffle_core::rv_alloc::Pool::new();
+
 #[cfg(feature = "heapcount")]
 #[global_allocator]
 static HEAP: platform::heapcount::Counting = platform::heapcount::Counting;
 
+/// The message of the last panic, for the "game crashed" notice.
 static LAST_PANIC: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
 const OUT_OF_MEMORY: &str = "out of memory";
@@ -224,6 +228,9 @@ fn arm_oom_reserve() {
 }
 
 fn run() -> anyhow::Result<()> {
+    // Games run on this thread, and so do their thousands of small objects.
+    #[cfg(target_os = "vita")]
+    HEAP.adopt_current_thread();
     let migrated = platform::migrate_old_data();
     platform::ensure_dirs();
     let autorun = platform::apply_autorun();

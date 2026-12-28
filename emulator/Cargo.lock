@@ -1831,7 +1831,6 @@ dependencies = [
 [[package]]
 name = "ruffle_render"
 version = "0.1.0"
-source = "git+https://github.com/ruffle-rs/ruffle?rev=563854a8911eda672b1836fb374063162879035d#563854a8911eda672b1836fb374063162879035d"
 dependencies = [
  "byteorder",
  "enum-map",

@@ -164,6 +164,8 @@ pub struct Profile {
     pub scale: ScaleMode,
     pub quality: Quality,
     pub physics: PhysicsMode,
+    /// Compile AS3 code on the console (`avm2::jit`). Read when a game starts.
+    pub jit: bool,
     pub show_fps: bool,
     /// Virtual cursor speed, 1..=10.
     pub cursor_speed: u8,
@@ -194,6 +196,7 @@ impl Default for Profile {
             scale: ScaleMode::Fit,
             quality: Quality::High,
             physics: PhysicsMode::Normal,
+            jit: false,
             show_fps: false,
             cursor_speed: 5,
             rear_touch: false,

@@ -683,6 +683,14 @@ impl GlowRenderBackend {
                     }
                 }
             }
+            if let (TessDrawType::Bitmap(bitmap), Some(coords)) = (&draw.draw_type, &draw.texture_coords) {
+                let size = bitmap_source.bitmap_size(bitmap.bitmap_id);
+                let handle = bitmap_source.bitmap_handle(bitmap.bitmap_id, self);
+                let size = size.map_or((1, 1), |s| (s.width.into(), s.height.into()));
+                let uvt = uvt_draws(&draw.vertices, &draw.indices, coords, bitmap, size, handle);
+                draws.extend(uvt.into_iter().map(MeshDraw::CpuBitmap));
+                continue;
+            }
             if let TessDrawType::Bitmap(bitmap) = &draw.draw_type {
                 if self.batching && draw.vertices.len() <= BATCHABLE_MAX_VERTICES {
                     // The shader's `u_matrix * vec3(position, 1.0)`, done once here.
@@ -690,6 +698,7 @@ impl GlowRenderBackend {
                     draws.push(MeshDraw::CpuBitmap(CpuBitmapDraw {
                         positions: draw.vertices.iter().map(|v| [v.x, v.y]).collect(),
                         uvs: draw.vertices.iter().map(|v| uv(v.x, v.y)).collect(),
+                        ws: None,
                         indices: draw.indices.iter().map(|&i| i as u16).collect(),
                         num_mask_indices: draw.mask_index_count as usize,
                         handle: bitmap_source.bitmap_handle(bitmap.bitmap_id, self),
@@ -2773,6 +2782,8 @@ fn apply_uv_matrix(m: &[[f32; 3]; 3], x: f32, y: f32) -> [f32; 2] {
 struct CpuBitmapDraw {
     positions: Box<[[f32; 2]]>,
     uvs: Box<[[f32; 2]]>,
+    /// Clip-space w of each vertex (see batch_bitmap.vert); `None`: all 1.
+    ws: Option<Box<[f32]>>,
     indices: Box<[u16]>,
     num_mask_indices: usize,
     handle: Option<BitmapHandle>,
@@ -2780,10 +2791,109 @@ struct CpuBitmapDraw {
     is_repeating: bool,
 }
 
+/// The triangles of `drawTriangles` whose bitmap is mapped by uvtData, given as
+/// `(u * t, v * t, t)` a vertex, ready for the bitmap batch.
+///
+/// Perspective comes from the vertex's clip-space w, 1/t: the GPU then
+/// interpolates (u, v) as (ut, vt) / t, with no divide in the shader. That
+/// needs a t of one sign over the triangle; one where it is zero somewhere or
+/// changes sign is mapped flat, on corners of its own.
+fn uvt_draws(
+    vertices: &[ruffle_render::tessellator::Vertex],
+    indices: &[u32],
+    coords: &[[f32; 3]],
+    bitmap: &ruffle_render::tessellator::Bitmap,
+    (width, height): (u32, u32),
+    handle: Option<BitmapHandle>,
+) -> Vec<CpuBitmapDraw> {
+    let uv_of = |[ut, vt, t]: [f32; 3]| if t != 0.0 { [ut / t, vt / t] } else { [0.0; 2] };
+    // A repeating fill that never leaves the bitmap is a clamped one.
+    let inside = |c: &[f32; 3]| uv_of(*c).iter().all(|n| (0.0..=1.0).contains(n));
+    let is_repeating = bitmap.is_repeating && !coords.iter().all(inside);
+    // Flash puts u = 0 and u = 1 on the centres of the first and last texel.
+    // (Not done when repeating, where the shader wraps at whole bitmaps.)
+    let centre = |n: f32, size: u32| {
+        if is_repeating {
+            n
+        } else {
+            (n * (size.max(1) - 1) as f32 + 0.5) / size.max(1) as f32
+        }
+    };
+    let t_max = coords.iter().map(|c| c[2].abs()).fold(0.0, f32::max);
+
+    // A mesh in front of the camera, as nearly all are.
+    if vertices.len() <= BATCHABLE_MAX_VERTICES
+        && (coords.iter().all(|c| c[2] > 0.0) || coords.iter().all(|c| c[2] < 0.0))
+    {
+        let mut uvs = Vec::with_capacity(coords.len());
+        let mut ws = Vec::with_capacity(coords.len());
+        for &[ut, vt, t] in coords {
+            let w = 1.0 / t;
+            uvs.push([centre(ut * w, width), centre(vt * w, height)]);
+            ws.push(w.abs() * t_max);
+        }
+        return vec![CpuBitmapDraw {
+            positions: vertices.iter().map(|v| [v.x, v.y]).collect(),
+            uvs: uvs.into(),
+            ws: Some(ws.into()),
+            num_mask_indices: indices.len(),
+            indices: indices.iter().map(|&i| i as u16).collect(),
+            handle,
+            is_smoothed: bitmap.is_smoothed,
+            is_repeating,
+        }];
+    }
+
+    // Vertices are numbered again for each piece of a big draw.
+    let mut pieces = Vec::new();
+    let mut remap: Vec<u16> = Vec::new();
+    for chunk in indices.chunks(BATCHABLE_MAX_VERTICES / 3 * 3) {
+        remap.clear();
+        remap.resize(vertices.len(), u16::MAX);
+        let mut positions = Vec::new();
+        let mut uvs = Vec::new();
+        let mut ws = Vec::new();
+        let mut out = Vec::with_capacity(chunk.len());
+        for triangle in chunk.chunks_exact(3) {
+            let t = |k: usize| coords[triangle[k] as usize][2];
+            let perspective = t(0) > 0.0 && t(1) > 0.0 && t(2) > 0.0
+                || t(0) < 0.0 && t(1) < 0.0 && t(2) < 0.0;
+            for &i in triangle {
+                let i = i as usize;
+                if perspective && remap[i] != u16::MAX {
+                    out.push(remap[i]);
+                    continue;
+                }
+                let index = positions.len() as u16;
+                let [u, v] = uv_of(coords[i]);
+                positions.push([vertices[i].x, vertices[i].y]);
+                uvs.push([centre(u, width), centre(v, height)]);
+                ws.push(if perspective { t_max / coords[i][2].abs() } else { 1.0 });
+                if perspective {
+                    remap[i] = index;
+                }
+                out.push(index);
+            }
+        }
+        pieces.push(CpuBitmapDraw {
+            positions: positions.into(),
+            uvs: uvs.into(),
+            ws: Some(ws.into()),
+            num_mask_indices: out.len(),
+            indices: out.into(),
+            handle: handle.clone(),
+            is_smoothed: bitmap.is_smoothed,
+            is_repeating,
+        });
+    }
+    pieces
+}
+
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
 struct UvVertex {
-    position: [f32; 2],
+    /// x * w, y * w, w: x and y in stage pixels, w the clip-space one.
+    position: [f32; 3],
     uv: [f32; 2],
 }
 
@@ -2833,10 +2943,16 @@ impl BitmapBatch {
         let base = self.vertices.len() as u16;
         let (a, b, c, d) = (matrix.a, matrix.b, matrix.c, matrix.d);
         let (tx, ty) = (matrix.tx.to_pixels() as f32, matrix.ty.to_pixels() as f32);
+        let first = self.vertices.len();
         self.vertices.extend(draw.positions.iter().zip(draw.uvs.iter()).map(|(p, &uv)| UvVertex {
-            position: [a * p[0] + c * p[1] + tx, b * p[0] + d * p[1] + ty],
+            position: [a * p[0] + c * p[1] + tx, b * p[0] + d * p[1] + ty, 1.0],
             uv,
         }));
+        if let Some(ws) = &draw.ws {
+            for (vertex, &w) in self.vertices[first..].iter_mut().zip(ws.iter()) {
+                vertex.position = [vertex.position[0] * w, vertex.position[1] * w, w];
+            }
+        }
         self.indices.extend(draw.indices[..count].iter().map(|&i| i + base));
     }
 
@@ -2846,7 +2962,7 @@ impl BitmapBatch {
         let (tx, ty) = (matrix.tx.to_pixels() as f32, matrix.ty.to_pixels() as f32);
         for (x, y) in [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)] {
             self.vertices.push(UvVertex {
-                position: [matrix.a * x + matrix.c * y + tx, matrix.b * x + matrix.d * y + ty],
+                position: [matrix.a * x + matrix.c * y + tx, matrix.b * x + matrix.d * y + ty, 1.0],
                 uv: [x, y],
             });
         }
@@ -3098,11 +3214,11 @@ impl ShaderProgram {
     fn bind_uv_layout(&self, gl: &glow::Context) {
         unsafe {
             if let Some(loc) = self.vertex_position_location {
-                gl.vertex_attrib_pointer_f32(loc, 2, glow::FLOAT, false, 16, 0);
+                gl.vertex_attrib_pointer_f32(loc, 3, glow::FLOAT, false, 20, 0);
                 gl.enable_vertex_attrib_array(loc);
             }
             if let Some(loc) = self.vertex_uv_location {
-                gl.vertex_attrib_pointer_f32(loc, 2, glow::FLOAT, false, 16, 8);
+                gl.vertex_attrib_pointer_f32(loc, 2, glow::FLOAT, false, 20, 12);
                 gl.enable_vertex_attrib_array(loc);
             }
         }

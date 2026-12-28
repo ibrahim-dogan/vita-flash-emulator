@@ -25,9 +25,13 @@ use std::mem::swap;
 /// The internal structure of the `PropertyMap` technically allows storage of
 /// multiple values per `QName`. It's implementation enforces the invariant
 /// that each `QName` only have one associated `V`.
+///
+/// RuffleVita: one entry inline per local name instead of two. Nearly every
+/// name has a single namespace, and the second entry was a third or more of
+/// every class's map. Names with more keep their list on the heap.
 #[derive(Clone, Debug)]
 pub struct PropertyMap<'gc, V>(
-    HashMap<AvmString<'gc>, SmallVec<[(Namespace<'gc>, V); 2]>, FnvBuildHasher>,
+    HashMap<AvmString<'gc>, SmallVec<[(Namespace<'gc>, V); 1]>, FnvBuildHasher>,
 );
 
 unsafe impl<'gc, V: Collect<'gc>> Collect<'gc> for PropertyMap<'gc, V> {

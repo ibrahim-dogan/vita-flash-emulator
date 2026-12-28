@@ -66,7 +66,11 @@ pub struct ScriptObjectData<'gc> {
     slots: Box<[Lock<Value<'gc>>]>,
 
     /// Methods stored on this object.
-    bound_methods: RefLock<Vec<Option<FunctionObject<'gc>>>>,
+    ///
+    /// RuffleVita: allocated with the first one; most objects never bind a
+    /// method (see `DynamicMap`).
+    #[allow(clippy::box_collection)]
+    bound_methods: RefLock<Option<Box<Vec<Option<FunctionObject<'gc>>>>>>,
 
     /// Implicit prototype of this script object.
     proto: Lock<Option<Object<'gc>>>,
@@ -76,6 +80,20 @@ pub struct ScriptObjectData<'gc> {
 
     /// The table used for non-dynamic property lookups.
     vtable: Lock<VTable<'gc>>,
+}
+
+/// RuffleVita: where the JIT finds an object's slots and class.
+#[cfg(target_arch = "arm")]
+pub(crate) mod jit_layout {
+    use super::ScriptObjectData;
+    pub const SLOTS: usize = std::mem::offset_of!(ScriptObjectData<'static>, slots);
+    pub const VTABLE: usize = std::mem::offset_of!(ScriptObjectData<'static>, vtable);
+    pub const INSTANCE_CLASS: usize = std::mem::offset_of!(ScriptObjectData<'static>, instance_class);
+    /// `Object`'s tags (its variants in order) for the types whose `==` is special.
+    pub const XML_TAG: u32 = 8;
+    pub const XML_LIST_TAG: u32 = 9;
+    /// A plain object, whose `==` is "the same object".
+    pub const SCRIPT_TAG: u32 = 0;
 }
 
 impl<'gc> TObject<'gc> for ScriptObject<'gc> {
@@ -174,7 +192,7 @@ impl<'gc> ScriptObjectData<'gc> {
         ScriptObjectData {
             values: RefLock::new(Default::default()),
             slots,
-            bound_methods: RefLock::new(Vec::new()),
+            bound_methods: RefLock::new(None),
             proto: Lock::new(proto),
             instance_class,
             vtable: Lock::new(vtable),
@@ -198,15 +216,14 @@ impl<'gc> ScriptObjectWrapper<'gc> {
         unlock!(Gc::write(mc, self.0), ScriptObjectData, values).borrow_mut()
     }
 
-    fn bound_methods(&self) -> Ref<'_, Vec<Option<FunctionObject<'gc>>>> {
-        self.0.bound_methods.borrow()
-    }
-
     fn bound_methods_mut(
         &self,
         mc: &Mutation<'gc>,
     ) -> RefMut<'_, Vec<Option<FunctionObject<'gc>>>> {
-        unlock!(Gc::write(mc, self.0), ScriptObjectData, bound_methods).borrow_mut()
+        RefMut::map(
+            unlock!(Gc::write(mc, self.0), ScriptObjectData, bound_methods).borrow_mut(),
+            |methods| &mut **methods.get_or_insert_with(Default::default),
+        )
     }
 
     pub fn get_property_local(
@@ -323,14 +340,15 @@ impl<'gc> ScriptObjectWrapper<'gc> {
 
     /// Retrieve a bound method from the method table.
     pub fn get_bound_method(self, id: u32) -> Option<FunctionObject<'gc>> {
-        self.bound_methods().get(id as usize).and_then(|v| *v)
+        let methods = self.0.bound_methods.borrow();
+        *methods.as_ref()?.get(id as usize)?
     }
 
     pub fn has_own_dynamic_property(self, name: &Multiname<'gc>) -> bool {
         if name.valid_dynamic_name() {
             if let Some(name) = name.local_name() {
                 let key = maybe_int_property(name);
-                return self.values().as_hashmap().get(&key).is_some();
+                return self.values().get(&key).is_some();
             }
         }
         false
@@ -366,7 +384,6 @@ impl<'gc> ScriptObjectWrapper<'gc> {
     pub fn property_is_enumerable(self, name: AvmString<'gc>) -> bool {
         let key = maybe_int_property(name);
         self.values()
-            .as_hashmap()
             .get(&key)
             .is_some_and(|prop| prop.enumerable)
     }
@@ -378,9 +395,7 @@ impl<'gc> ScriptObjectWrapper<'gc> {
         is_enumerable: bool,
     ) {
         let key = maybe_int_property(name);
-        self.values_mut(mc).entry(key).and_modify(|v| {
-            v.enumerable = is_enumerable;
-        });
+        self.values_mut(mc).set_enumerable(&key, is_enumerable);
     }
 
     /// Install a method into the object.
@@ -479,7 +494,7 @@ pub fn get_dynamic_property<'gc>(
     let key = maybe_int_property(local_name);
 
     if let Some(values) = local_values {
-        let value = values.as_hashmap().get(&key);
+        let value = values.get(&key);
         if let Some(value) = value {
             return Ok(Some(value.value));
         }
@@ -490,7 +505,7 @@ pub fn get_dynamic_property<'gc>(
     while let Some(obj) = proto {
         let obj = obj.base();
         let values = obj.values();
-        let value = values.as_hashmap().get(&key);
+        let value = values.get(&key);
         if let Some(value) = value {
             return Ok(Some(value.value));
         }

@@ -15,7 +15,7 @@ use crate::backend::audio::{AudioManager, SoundInstanceHandle};
 use crate::backend::navigator::Request;
 use crate::backend::ui::MouseCursor;
 use crate::binary_data::BinaryData;
-use crate::character::{BitmapCharacter, Character, CompressedBitmap};
+use crate::character::{BitmapBytes, BitmapCharacter, Character, CompressedBitmap};
 use crate::context::{ActionType, RenderContext, UpdateContext};
 use crate::display_object::container::{dispatch_removed_event, ChildContainer};
 use crate::display_object::interactive::{
@@ -47,13 +47,12 @@ use gc_arena::{Collect, DynamicRoot, Gc, GcWeak, Mutation, Rootable};
 use ruffle_macros::istr;
 use ruffle_render::perspective_projection::PerspectiveProjection;
 use smallvec::SmallVec;
-use std::borrow::Cow;
 use std::cell::{Cell, OnceCell, Ref, RefCell, RefMut};
 use std::cmp::max;
 use std::collections::HashMap;
 use std::sync::Arc;
 use swf::extensions::ReadSwfExt;
-use swf::{ClipEventFlag, DefineBitsLossless, FrameLabelData, TagCode, UTF_8};
+use swf::{ClipEventFlag, FrameLabelData, TagCode, UTF_8};
 
 use super::interactive::Avm2MousePick;
 use super::BitmapClass;
@@ -389,6 +388,7 @@ impl<'gc> MovieClip<'gc> {
 
         write.base.base.reset_for_movie_load();
         write.base.base.set_is_root(is_root);
+        crate::display_object::mark_lifecycle_dirty(self.into());
 
         unlock!(write, MovieClipData, cell).borrow_mut().container = ChildContainer::new(&movie);
 
@@ -813,7 +813,8 @@ impl<'gc> MovieClip<'gc> {
     }
 
     pub fn play(self) {
-        self.0.play()
+        self.0.play();
+        crate::display_object::mark_enter_needed(self.into());
     }
 
     pub fn prev_frame(self, context: &mut UpdateContext<'gc>) {
@@ -863,6 +864,7 @@ impl<'gc> MovieClip<'gc> {
                 // AVM2 does not allow a clip to see while it is executing a frame script.
                 // The goto is instead queued and run once the frame script is completed.
                 self.0.queued_goto_frame.set(Some(frame));
+                crate::display_object::mark_lifecycle_dirty(self.into());
             } else {
                 self.run_goto(context, frame, false);
             }
@@ -1064,6 +1066,7 @@ impl<'gc> MovieClip<'gc> {
     /// This sets the current frame of this MovieClip to a given number.
     pub fn set_current_frame(self, current_frame: FrameNumber) {
         self.0.current_frame.set(current_frame);
+        crate::display_object::mark_lifecycle_dirty(self.into());
     }
 
     /// The amount of frames loaded in this movieclip.
@@ -1381,6 +1384,10 @@ impl<'gc> MovieClip<'gc> {
             }
         }
 
+        if is_action_script_3 {
+            crate::display_object::mark_lifecycle_dirty(self.into());
+        }
+
         // It is now safe to update the tag position and frame number.
         // TODO: Determine if explicit gotos override these or not.
 
@@ -1545,6 +1552,7 @@ impl<'gc> MovieClip<'gc> {
         frame: FrameNumber,
         is_implicit: bool,
     ) {
+        crate::display_object::mark_lifecycle_dirty(self.into());
         if cfg!(feature = "timeline_debug") {
             tracing::debug!(
                 "[{}]: {} from frame {} to frame {}",
@@ -1803,7 +1811,10 @@ impl<'gc> MovieClip<'gc> {
         // frame".
         //
         // Our queued place tags will now run at this time, too.
-        if !is_implicit {
+        // RuffleVita: not on an AVM1 clip. Everything the inner frame does
+        // belongs to AVM2, as with the no-op goto in `goto_frame`, and it cost
+        // every goto of an AS2 game two walks of the whole stage (FlashNX).
+        if !is_implicit && self.movie().is_action_script_3() {
             run_inner_goto_frame(context, &removed_frame_scripts, self);
         }
 
@@ -2067,6 +2078,7 @@ impl<'gc> MovieClip<'gc> {
         callable: Option<Avm2Object<'gc>>,
         context: &mut UpdateContext<'gc>,
     ) {
+        crate::display_object::mark_lifecycle_dirty(self.into());
         let write = Gc::write(context.gc(), self.0);
         let current_frame = write.current_frame();
         let mut frame_scripts =
@@ -2409,6 +2421,16 @@ impl<'gc> MovieClip<'gc> {
             self.run_goto(context, frame, false);
         }
     }
+
+    /// RuffleVita: whether a frame script of the current frame still has to
+    /// run: one `run_local_frame_scripts` held back because this clip is
+    /// already running one, or one registered during the frame-script phase.
+    fn frame_script_outstanding(self) -> bool {
+        let last = self.0.last_queued_script_frame.get();
+        let due = |frame| last != Some(frame) && self.frame_script(frame).is_some();
+        due(self.0.current_frame.get())
+            || (self.0.has_pending_script.get() && due(self.0.queued_script_frame.get()))
+    }
 }
 
 impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
@@ -2432,6 +2454,8 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
 
     fn enter_frame(self, context: &mut UpdateContext<'gc>) {
         let skip_frame = self.base().should_skip_next_enter_frame();
+        // RuffleVita: see `DisplayObjectFlags::ENTER_QUIET`.
+        let mut children_quiet = true;
         //Child removals from looping gotos appear to resolve in reverse order.
         for child in self.iter_render_list().rev() {
             if skip_frame {
@@ -2446,12 +2470,16 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
 
                 // FIXME - does this propagate through non-movie-clip children (Loader/Button)?
                 child.base().set_skip_next_enter_frame(true);
+            } else if crate::display_object::skip_quiet_child(child) {
+                continue;
             }
             child.enter_frame(context);
+            children_quiet &= crate::display_object::quiet_after_enter(child);
         }
 
         if skip_frame {
             self.base().set_skip_next_enter_frame(false);
+            self.base().set_enter_quiet(false);
             return;
         }
 
@@ -2467,6 +2495,7 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
             // after tags have executed.
             let data = self.0.shared.get().swf.clone();
             let place_actions = self.unqueue_filtered(|q| q.unqueue_add());
+            let placed = !place_actions.is_empty();
 
             for (_, tag) in place_actions {
                 let mut reader = data.read_from(tag.tag_start);
@@ -2479,6 +2508,15 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
                     tracing::error!("Error running queued tag: {:?}, got {}", tag.tag_type, e);
                 }
             }
+
+            let quiet = children_quiet
+                && !placed
+                && !self.playing()
+                && self.0.queued_tags.borrow().is_empty()
+                && !self.base().lifecycle_dirty();
+            self.base().set_enter_quiet(quiet);
+        } else {
+            self.base().set_enter_quiet(false);
         }
     }
 
@@ -2516,6 +2554,9 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
                 // The supercall constructor for display objects is responsible
                 // for triggering construct_frame on frame 1.
                 for child in self.iter_render_list() {
+                    if crate::display_object::skip_clean_child(child, context) {
+                        continue;
+                    }
                     if running_construct_frame && child.object2().is_none() {
                         continue;
                     }
@@ -2533,11 +2574,19 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
     }
 
     fn run_frame_scripts(self, context: &mut UpdateContext<'gc>) {
+        self.base().set_lifecycle_dirty(false);
         self.run_local_frame_scripts(context);
 
+        let mut child_dirty = false;
         for child in self.iter_render_list() {
+            if crate::display_object::skip_clean_child(child, context) {
+                continue;
+            }
             child.run_frame_scripts(context);
+            child_dirty |= child.base().lifecycle_dirty();
         }
+        let unfinished = self.0.object2.get().is_none() || self.frame_script_outstanding();
+        crate::display_object::settle_lifecycle_dirty(self.into(), unfinished, child_dirty);
     }
 
     fn render_self(self, context: &mut RenderContext<'_, 'gc>) {
@@ -3336,14 +3385,15 @@ impl<'gc, 'a> MovieClipShared<'gc> {
         let define_bits_lossless = reader.read_define_bits_lossless(version)?;
         let bitmap = Gc::new(
             context.gc(),
-            BitmapCharacter::new(CompressedBitmap::Lossless(DefineBitsLossless {
+            BitmapCharacter::new(CompressedBitmap::Lossless {
                 id: define_bits_lossless.id,
                 format: define_bits_lossless.format,
                 width: define_bits_lossless.width,
                 height: define_bits_lossless.height,
                 version: define_bits_lossless.version,
-                data: Cow::Owned(define_bits_lossless.data.into_owned()),
-            })),
+                // RuffleVita: the bytes stay in the movie (see `BitmapBytes`).
+                data: BitmapBytes::from_movie(&self.swf, &define_bits_lossless.data),
+            }),
         );
         self.library_mut(context)
             .register_character(define_bits_lossless.id, Character::Bitmap(bitmap));
@@ -3469,14 +3519,16 @@ impl<'gc, 'a> MovieClipShared<'gc> {
         let mc = context.gc();
         let library = self.library_mut(context);
         let (id, jpeg_data) = reader.read_define_bits()?;
-        let jpeg_tables = library.jpeg_tables();
-        let jpeg_data =
-            ruffle_render::utils::glue_tables_to_jpeg(jpeg_data, jpeg_tables).into_owned();
-        let (width, height) = ruffle_render::utils::decode_define_bits_jpeg_dimensions(&jpeg_data)?;
+        let tables = library.jpeg_tables().cloned();
+        // RuffleVita: glued only to read the size here, and again to decode.
+        let (width, height) = ruffle_render::utils::decode_define_bits_jpeg_dimensions(
+            &ruffle_render::utils::glue_tables_to_jpeg(jpeg_data, tables.as_deref()),
+        )?;
         let bitmap = Character::Bitmap(Gc::new(
             mc,
             BitmapCharacter::new(CompressedBitmap::Jpeg {
-                data: jpeg_data,
+                data: BitmapBytes::from_movie(&self.swf, jpeg_data),
+                tables,
                 alpha: None,
                 width,
                 height,
@@ -3497,7 +3549,8 @@ impl<'gc, 'a> MovieClipShared<'gc> {
         let bitmap = Character::Bitmap(Gc::new(
             context.gc(),
             BitmapCharacter::new(CompressedBitmap::Jpeg {
-                data: jpeg_data.to_owned(),
+                data: BitmapBytes::from_movie(&self.swf, jpeg_data),
+                tables: None,
                 alpha: None,
                 width,
                 height,
@@ -3520,8 +3573,9 @@ impl<'gc, 'a> MovieClipShared<'gc> {
         let bitmap = Character::Bitmap(Gc::new(
             context.gc(),
             BitmapCharacter::new(CompressedBitmap::Jpeg {
-                data: jpeg.data.to_owned(),
-                alpha: Some(jpeg.alpha_data.to_owned()),
+                data: BitmapBytes::from_movie(&self.swf, jpeg.data),
+                tables: None,
+                alpha: Some(BitmapBytes::from_movie(&self.swf, jpeg.alpha_data)),
                 width,
                 height,
             }),

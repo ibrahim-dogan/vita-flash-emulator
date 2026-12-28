@@ -1,17 +1,20 @@
-use std::cell::{OnceCell, RefCell};
+use std::borrow::Cow;
+use std::cell::{Cell, OnceCell, RefCell};
 use std::sync::{Arc, Weak};
 
 use crate::backend::audio::SoundHandle;
 use crate::binary_data::BinaryData;
+use crate::bitmap::bitmap_data::BitmapData;
 use crate::display_object::{
     Avm1Button, Avm2Button, BitmapClass, EditText, Graphic, MorphShape, MovieClip, Text, Video,
 };
 use crate::font::Font;
+use crate::tag_utils::SwfSlice;
 use gc_arena::barrier::unlock;
 use gc_arena::lock::Lock;
 use gc_arena::{Collect, Gc, Mutation};
 use ruffle_render::backend::RenderBackend;
-use ruffle_render::bitmap::{Bitmap as RenderBitmap, BitmapHandle, BitmapSize};
+use ruffle_render::bitmap::{Bitmap as RenderBitmap, BitmapFormat, BitmapHandle, BitmapSize};
 use ruffle_render::error::Error as RenderError;
 use swf::DefineBitsLossless;
 
@@ -44,6 +47,10 @@ pub struct BitmapCharacter<'gc> {
     /// symbol still shares them (see `BitmapRawData::shared`).
     #[collect(require_static)]
     shared_pixels: RefCell<Option<Weak<[crate::bitmap::bitmap_data::Color]>>>,
+    /// RuffleVita: whether the image format has an alpha channel; set by
+    /// `shared_pixels`.
+    #[collect(require_static)]
+    has_alpha: Cell<bool>,
     /// The bitmap class set by `SymbolClass` - this is used when we instantaite
     /// a `Bitmap` displayobject.
     avm2_class: Lock<BitmapClass<'gc>>,
@@ -55,6 +62,7 @@ impl<'gc> BitmapCharacter<'gc> {
             compressed,
             handle: OnceCell::default(),
             shared_pixels: RefCell::new(None),
+            has_alpha: Cell::new(true),
             avm2_class: Lock::new(BitmapClass::NoSubclass),
         }
     }
@@ -71,8 +79,36 @@ impl<'gc> BitmapCharacter<'gc> {
         }
         let bitmap = self.compressed.decode()?;
         let pixels: Arc<[_]> = bitmap.as_colors().map(crate::bitmap::bitmap_data::Color::from).collect();
+        self.has_alpha.set(bitmap.format() != BitmapFormat::Rgb);
         *self.shared_pixels.borrow_mut() = Some(Arc::downgrade(&pixels));
         Ok(pixels)
+    }
+
+    /// RuffleVita: a BitmapData for a new instance of this symbol, sharing its
+    /// pixels (see `shared_pixels`). `transparency` is taken from the image's
+    /// format unless given. An image that can't be decoded (or doesn't fit in
+    /// memory) comes out transparent.
+    pub fn new_bitmap_data(
+        &self,
+        mc: &Mutation<'gc>,
+        transparency: Option<bool>,
+    ) -> BitmapData<'gc> {
+        let size = self.compressed.size();
+        let (width, height) = (u32::from(size.width), u32::from(size.height));
+        match self.shared_pixels() {
+            Ok(pixels) if pixels.len() == width as usize * height as usize => {
+                let transparency = transparency.unwrap_or_else(|| self.has_alpha.get());
+                BitmapData::new_with_shared_pixels(mc, width, height, transparency, pixels)
+            }
+            Ok(_) => {
+                tracing::error!("Decoded bitmap doesn't match its size {width}x{height}");
+                BitmapData::new(mc, width, height, true, 0)
+            }
+            Err(e) => {
+                tracing::error!("Failed to decode bitmap ({width}x{height}): {e:?}");
+                BitmapData::new(mc, width, height, true, 0)
+            }
+        }
     }
 
     pub fn avm2_class(&self) -> BitmapClass<'gc> {
@@ -106,12 +142,57 @@ impl<'gc> BitmapCharacter<'gc> {
 #[derive(Clone, Debug)]
 pub enum CompressedBitmap {
     Jpeg {
-        data: Vec<u8>,
-        alpha: Option<Vec<u8>>,
+        data: BitmapBytes,
+        /// RuffleVita: the movie's JPEGTables, for a DefineBits tag. They go in
+        /// front of `data` when decoding, instead of into a copy per image.
+        tables: Option<Arc<[u8]>>,
+        alpha: Option<BitmapBytes>,
         width: u16,
         height: u16,
     },
-    Lossless(DefineBitsLossless<'static>),
+    /// RuffleVita: `DefineBitsLossless`, with its data as `BitmapBytes`.
+    Lossless {
+        version: u8,
+        id: swf::CharacterId,
+        format: swf::BitmapFormat,
+        width: u16,
+        height: u16,
+        data: BitmapBytes,
+    },
+}
+
+/// RuffleVita: the compressed bytes of a bitmap tag. The movie stays in memory
+/// as long as its library does, so a tag inside it is referenced, not copied.
+#[derive(Clone, Debug)]
+pub enum BitmapBytes {
+    Owned(Vec<u8>),
+    Movie(SwfSlice),
+}
+
+impl BitmapBytes {
+    /// References `data` inside `swf`'s movie when it lies there, else copies it.
+    pub fn from_movie(swf: &SwfSlice, data: &[u8]) -> Self {
+        let slice = swf.to_unbounded_subslice(data);
+        if !data.is_empty()
+            && slice.len() == data.len()
+            && slice.end <= slice.movie.data().len()
+        {
+            Self::Movie(slice)
+        } else {
+            Self::Owned(data.to_vec())
+        }
+    }
+}
+
+impl std::ops::Deref for BitmapBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Owned(data) => data,
+            Self::Movie(slice) => slice.data(),
+        }
+    }
 }
 
 impl CompressedBitmap {
@@ -121,9 +202,9 @@ impl CompressedBitmap {
                 width: *width,
                 height: *height,
             },
-            CompressedBitmap::Lossless(define_bits_lossless) => BitmapSize {
-                width: define_bits_lossless.width,
-                height: define_bits_lossless.height,
+            CompressedBitmap::Lossless { width, height, .. } => BitmapSize {
+                width: *width,
+                height: *height,
             },
         }
     }
@@ -131,13 +212,29 @@ impl CompressedBitmap {
         match self {
             CompressedBitmap::Jpeg {
                 data,
+                tables,
                 alpha,
                 width: _,
                 height: _,
-            } => ruffle_render::utils::decode_define_bits_jpeg(data, alpha.as_deref()),
-            CompressedBitmap::Lossless(define_bits_lossless) => {
-                ruffle_render::utils::decode_define_bits_lossless(define_bits_lossless)
+            } => {
+                let data = ruffle_render::utils::glue_tables_to_jpeg(data, tables.as_deref());
+                ruffle_render::utils::decode_define_bits_jpeg(&data, alpha.as_deref())
             }
+            CompressedBitmap::Lossless {
+                version,
+                id,
+                format,
+                width,
+                height,
+                data,
+            } => ruffle_render::utils::decode_define_bits_lossless(&DefineBitsLossless {
+                version: *version,
+                id: *id,
+                format: *format,
+                width: *width,
+                height: *height,
+                data: Cow::Borrowed(data),
+            }),
         }
     }
 }

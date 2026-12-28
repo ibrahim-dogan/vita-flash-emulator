@@ -489,17 +489,24 @@ pub fn color_transform<'gc>(
     let mut write = target.borrow_mut(mc);
     let transparency = write.transparency();
 
-    for y in y_min..y_max {
-        for x in x_min..x_max {
-            let color = write.get_pixel32_raw(x, y).to_un_multiplied_alpha();
-
-            let color = color_transform * swf::Color::from(color);
-
-            write.set_pixel32_raw(
-                x,
-                y,
-                Color::from(color).to_premultiplied_alpha(transparency),
-            )
+    // RuffleVita: row by row, and a pixel like the one before it isn't worked
+    // out again (un-premultiplying is slow on the Vita, and bitmaps are mostly
+    // runs of one colour).
+    let transform = |color: Color| {
+        let color = color_transform * swf::Color::from(color.to_un_multiplied_alpha());
+        Color::from(color).to_premultiplied_alpha(transparency)
+    };
+    let stride = write.width() as usize;
+    let pixels = write.raw_pixels_mut();
+    let mut from = pixels[x_min as usize + y_min as usize * stride];
+    let mut to = transform(from);
+    for y in y_min as usize..y_max as usize {
+        for pixel in &mut pixels[y * stride + x_min as usize..y * stride + x_max as usize] {
+            if *pixel != from {
+                from = *pixel;
+                to = transform(from);
+            }
+            *pixel = to;
         }
     }
     write.set_cpu_dirty(

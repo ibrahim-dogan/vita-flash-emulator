@@ -17,7 +17,7 @@ use core::fmt;
 use gc_arena::barrier::unlock;
 use gc_arena::lock::Lock;
 use gc_arena::{Collect, Gc, GcWeak, Mutation};
-use ruffle_render::bitmap::{BitmapFormat, PixelSnapping};
+use ruffle_render::bitmap::PixelSnapping;
 use std::cell::Cell;
 use std::sync::Arc;
 
@@ -170,32 +170,6 @@ impl<'gc> Bitmap<'gc> {
         bitmap_data.add_display_object(mc, DisplayObjectWeak::Bitmap(bitmap.downgrade()));
 
         bitmap
-    }
-
-    /// Create a `Bitmap` with static bitmap data only.
-    pub fn new(
-        mc: &Mutation<'gc>,
-        id: CharacterId,
-        bitmap: ruffle_render::bitmap::Bitmap,
-        movie: Arc<SwfMovie>,
-    ) -> Self {
-        let width = bitmap.width();
-        let height = bitmap.height();
-        let transparency = match bitmap.format() {
-            BitmapFormat::Rgba => true,
-            BitmapFormat::Rgb => false,
-            _ => unreachable!(
-                "Bitmap objects can only be constructed from RGB or RGBA source bitmaps"
-            ),
-        };
-        let pixels: Vec<_> = bitmap
-            .as_colors()
-            .map(crate::bitmap::bitmap_data::Color::from)
-            .collect();
-        let bitmap_data = BitmapData::new_with_pixels(mc, width, height, transparency, pixels);
-
-        let smoothing = true;
-        Self::new_with_bitmap_data(mc, id, bitmap_data, smoothing, &movie)
     }
 
     // Important - we read 'width' and 'height' from the cached

@@ -54,6 +54,8 @@ mod qname_object;
 mod regexp_object;
 mod responder_object;
 mod script_object;
+#[cfg(target_arch = "arm")]
+pub(crate) use script_object::jit_layout as script_object_jit_layout;
 mod security_domain_object;
 mod shader_data_object;
 mod shared_object_object;
@@ -172,6 +174,7 @@ use crate::font::Font;
     #[expect(clippy::enum_variant_names)]
     #[derive(Clone, Collect, Debug, Copy)]
     #[collect(no_drop)]
+    #[cfg_attr(target_arch = "arm", repr(u32))] // RuffleVita: see Value
     pub enum Object<'gc> {
         ScriptObject(ScriptObject<'gc>),
         FunctionObject(FunctionObject<'gc>),
@@ -260,7 +263,7 @@ pub trait TObject<'gc>: 'gc + Collect<'gc> + Debug + Into<Object<'gc>> + Clone +
 
         let base = self.base();
         let values = base.values();
-        let value = values.as_hashmap().get(&key);
+        let value = values.get(&key);
         value.map(|v| v.value)
     }
 

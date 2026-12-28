@@ -17,6 +17,8 @@ extern crate num_derive;
 #[macro_use]
 mod avm1;
 mod avm2;
+#[cfg(target_arch = "arm")]
+pub mod rv_alloc;
 pub mod rv_clock;
 pub mod rv_lenient;
 pub mod rv_stack;
@@ -34,7 +36,7 @@ pub(crate) use rv_deep_zone;
 #[cfg(feature = "rv_opstats")]
 pub use avm2::opstats;
 /// RuffleVita: the per-game physics iteration cap (see `avm2::function`).
-pub use avm2::set_phys_iter_cap;
+pub use avm2::{jit_summary, set_jit_enabled, set_phys_iter_cap};
 mod avm_rng;
 mod binary_data;
 pub mod bitmap;

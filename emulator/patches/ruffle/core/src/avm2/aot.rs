@@ -18,7 +18,7 @@
 mod generated;
 mod natives;
 #[allow(dead_code)] // Only what the generated code uses is used.
-pub mod rt;
+pub(crate) mod rt;
 pub mod translate;
 
 use crate::avm2::activation::Activation;
@@ -158,6 +158,11 @@ fn resolve(method: Method<'_>) -> Option<AotFn> {
     if natives::is_apparat_lzma_code(method) {
         method.set_aot_slot(SLOT_APPARAT_LZMA);
         return Some(natives::apparat_lzma_code);
+    }
+    #[cfg(target_arch = "arm")]
+    if crate::avm2::jit::replaces_aot(method) {
+        method.set_aot_slot(1);
+        return None;
     }
     let found = enabled().then(|| find(method)).flatten();
     method.set_aot_slot(found.map_or(1, |i| i as u16 + 2));

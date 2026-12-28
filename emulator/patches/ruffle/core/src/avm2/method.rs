@@ -146,6 +146,10 @@ struct MethodData<'gc> {
     #[collect(require_static)]
     aot_slot: std::cell::Cell<u16>,
 
+    /// RuffleVita: the JIT's state for this method (see `jit::run`): how often
+    /// it was called, "never compile", or the address of its compiled code.
+    jit_state: std::cell::Cell<usize>,
+
     /// RuffleVita: whether this is `b2World.Step` (for the optional physics
     /// iteration cap): 0 = unknown, 1 = no, 2 = yes.
     #[collect(require_static)]
@@ -240,6 +244,7 @@ impl<'gc> Method<'gc> {
                 is_unchecked: is_function && all_params_unchecked,
                 prof_id: std::cell::Cell::new(0),
                 aot_slot: std::cell::Cell::new(0),
+                jit_state: std::cell::Cell::new(0),
                 box2d_step: std::cell::Cell::new(0),
             },
         )))
@@ -247,6 +252,11 @@ impl<'gc> Method<'gc> {
 
     /// RuffleVita: see `aot::lookup`.
     #[inline(always)]
+    #[cfg_attr(not(target_arch = "arm"), allow(dead_code))]
+    pub fn jit_state(self) -> &'gc std::cell::Cell<usize> {
+        &Gc::as_ref(self.0).jit_state
+    }
+
     pub fn aot_slot(self) -> u16 {
         self.0.aot_slot.get()
     }

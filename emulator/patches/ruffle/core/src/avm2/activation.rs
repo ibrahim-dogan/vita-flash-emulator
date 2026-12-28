@@ -614,10 +614,17 @@ impl<'a, 'gc> Activation<'a, 'gc> {
     pub fn run_actions(&mut self, method: Method<'gc>) -> Result<Value<'gc>, Error<'gc>> {
         // The method must be verified at this point
 
+        self.timeout_check()?;
+        self.run_actions_from(method, 0)
+    }
+
+    /// RuffleVita: interprets `method` from op `ip` on. The JIT continues
+    /// here when compiled code can't.
+    #[cfg_attr(not(target_arch = "arm"), inline(always))]
+    pub(crate) fn run_actions_from(&mut self, method: Method<'gc>, start: usize) -> Result<Value<'gc>, Error<'gc>> {
         let verified_info = method.get_verified_info();
         let opcodes = verified_info.parsed_code.as_slice();
 
-        self.timeout_check()?;
         // RuffleVita: AVM2 profiling marks are a build option (`rv_prof_ops`):
         // even these per-call stores cost 1% on call-heavy AS3.
         #[cfg(feature = "rv_prof_ops")]
@@ -628,7 +635,7 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         #[cfg(feature = "rv_opstats")]
         crate::avm2::opstats::break_sequence();
 
-        let mut ip = 0;
+        let mut ip = start;
 
         // RuffleVita: taken branches go to `offset`; backward ones count
         // towards the script timeout.
@@ -3576,5 +3583,471 @@ impl<'gc> Activation<'_, 'gc> {
         self.caller_domain = saved_domain;
         self.caller_movie = saved_movie;
         result
+    }
+}
+
+/// RuffleVita: what JIT-compiled methods (`crate::avm2::jit`) use of the
+/// interpreter. Compiled code keeps the interpreter's own frame up to date
+/// around every call, so any op can run here and the interpreter can take
+/// over at any op.
+#[cfg(target_arch = "arm")]
+impl<'gc> Activation<'_, 'gc> {
+    /// The frame (locals, then operand stack) and its stack pointer.
+    pub(crate) fn jit_frame(&mut self) -> (*mut Value<'gc>, *mut usize) {
+        self.stack.raw()
+    }
+
+    pub(crate) fn jit_timeout_counter(&mut self) -> *mut u32 {
+        &raw mut *self.context.actions_since_timeout_check
+    }
+
+    pub(crate) fn jit_handle_err(&mut self, method: Method<'gc>, ip: usize, error: Error<'gc>) -> Result<usize, Error<'gc>> {
+        self.handle_err(method, ip + 1, error)
+    }
+
+    pub(crate) fn jit_return_value(&mut self, op: &Op<'gc>) -> Result<Value<'gc>, Error<'gc>> {
+        let Op::ReturnValue { return_type } = op else { unreachable!("not ReturnValue") };
+        self.return_value(*return_type)
+    }
+
+    pub(crate) fn jit_return_void(&mut self, return_type: Option<Class<'gc>>) -> Value<'gc> {
+        self.return_void(return_type)
+    }
+
+    pub(crate) fn jit_lookup_switch(&mut self, op: &Op<'gc>) -> usize {
+        let Op::LookupSwitch(lookup_switch) = op else { unreachable!("not LookupSwitch") };
+        self.lookup_switch(lookup_switch)
+    }
+
+    /// Whether the conditional branch `op` is taken.
+    #[inline(never)]
+    pub(crate) fn jit_branch(&mut self, op: &Op<'gc>) -> Result<bool, Error<'gc>> {
+        Ok(match op {
+            Op::IfTrue { .. } => self.check_if_true(),
+            Op::IfFalse { .. } => !self.check_if_true(),
+            Op::IfLt { .. } => self.fused_lt(false)? == Some(true),
+            Op::IfNotLt { .. } => self.fused_lt(false)? != Some(true),
+            Op::IfGe { .. } => self.fused_lt(false)? == Some(false),
+            Op::IfNotGe { .. } => self.fused_lt(false)? != Some(false),
+            Op::IfGt { .. } => self.fused_lt(true)? == Some(true),
+            Op::IfNotGt { .. } => self.fused_lt(true)? != Some(true),
+            Op::IfLe { .. } => self.fused_lt(true)? == Some(false),
+            Op::IfNotLe { .. } => self.fused_lt(true)? != Some(false),
+            Op::IfEq { .. } => self.fused_eq()?,
+            Op::IfNotEq { .. } => !self.fused_eq()?,
+            Op::IfStrictEq { .. } => {
+                let (value1, value2) = self.stack.pop2();
+                value1.strict_eq(&value2)
+            }
+            Op::IfNotStrictEq { .. } => {
+                let (value1, value2) = self.stack.pop2();
+                !value1.strict_eq(&value2)
+            }
+            _ => unreachable!("JIT: not a conditional branch: {op:?}"),
+        })
+    }
+
+    /// Runs one op exactly as `run_actions` would. Never called for branches
+    /// and returns.
+    #[inline(never)]
+    pub(crate) fn jit_step(&mut self, method: Method<'gc>, op: &Op<'gc>) -> Result<(), Error<'gc>> {
+        match op {
+                Op::PushDouble { value } => self.op_push_double(*value),
+            Op::PushFalse => self.op_push_false(),
+            Op::PushInt { value } => self.op_push_int(*value),
+            Op::PushNamespace { namespace } => self.op_push_namespace(*namespace),
+            Op::PushNull => self.op_push_null(),
+            Op::PushShort { value } => self.op_push_short(*value),
+            Op::PushString { string } => self.op_push_string(*string),
+            Op::PushTrue => self.op_push_true(),
+            Op::PushUint { value } => self.op_push_uint(*value),
+            Op::PushUndefined => self.op_push_undefined(),
+            Op::Pop => self.op_pop(),
+            Op::Dup => self.op_dup(),
+            Op::GetLocal { index } => self.op_get_local(*index),
+            Op::GetLocalSlot { index, slot } => self.op_get_local_slot(*index, *slot),
+            Op::GetLocal2 { first, second } => {
+                let (a, b) = (self.local_register(*first), self.local_register(*second));
+                self.push_stack(a);
+                self.push_stack(b);
+                Ok(())
+            }
+            Op::SetLocalGetLocal { set, get } => {
+                let value = self.pop_stack();
+                self.set_local_register(*set, value);
+                let value = self.local_register(*get);
+                self.push_stack(value);
+                Ok(())
+            }
+            Op::SetLocal { index } => self.op_set_local(*index),
+            Op::StoreLocal { index } => self.op_store_local(*index),
+            Op::Kill { index } => self.op_kill(*index),
+            Op::Call { num_args } => self.op_call(*num_args),
+            Op::CallMethod {
+                index,
+                num_args,
+                push_return_value,
+            } => self.op_call_method(*index, *num_args, *push_return_value),
+            Op::CallNative {
+                method,
+                num_args,
+                push_return_value,
+            } => self.op_call_native(*method, *num_args, *push_return_value),
+            Op::CallProperty {
+                multiname,
+                num_args,
+            } => self.op_call_property(*multiname, *num_args),
+            Op::CallPropLex {
+                multiname,
+                num_args,
+            } => self.op_call_prop_lex(*multiname, *num_args),
+            Op::CallPropVoid {
+                multiname,
+                num_args,
+            } => self.op_call_prop_void(*multiname, *num_args),
+            Op::CallStatic { method, num_args } => self.op_call_static(*method, *num_args),
+            Op::CallSuper {
+                multiname,
+                num_args,
+            } => self.op_call_super(*multiname, *num_args),
+            Op::GetPropertyStatic { multiname } => self.op_get_property_static(*multiname),
+            Op::GetPropertyFast { multiname } => self.op_get_property_fast(*multiname),
+            Op::GetPropertySlow { multiname } => self.op_get_property_slow(*multiname),
+            Op::SetPropertyStatic { multiname } => self.op_set_property_static(*multiname),
+            Op::SetPropertyFast { multiname } => self.op_set_property_fast(*multiname),
+            Op::SetPropertySlow { multiname } => self.op_set_property_slow(*multiname),
+            Op::InitProperty { multiname } => self.op_init_property(*multiname),
+            Op::DeleteProperty { multiname } => self.op_delete_property(*multiname),
+            Op::GetSuper { multiname } => self.op_get_super(*multiname),
+            Op::SetSuper { multiname } => self.op_set_super(*multiname),
+            Op::In => self.op_in(),
+            Op::PushScope => self.op_push_scope(),
+            Op::NewCatch { index } => self.op_newcatch(method, *index),
+            Op::PushWith => self.op_push_with(),
+            Op::PopScope => self.op_pop_scope(),
+            Op::GetOuterScope { index } => self.op_get_outer_scope(*index),
+            Op::GetScopeObject { index } => self.op_get_scope_object(*index),
+            Op::FindDef { multiname } => self.op_find_def(*multiname),
+            Op::FindProperty { multiname } => self.op_find_property(*multiname),
+            Op::FindPropStrict { multiname } => self.op_find_prop_strict(*multiname),
+            Op::GetScriptGlobals { script } => self.op_get_script_globals(*script),
+            Op::GetDescendants { multiname } => self.op_get_descendants(*multiname),
+            Op::GetSlot { index } => self.op_get_slot(*index),
+            Op::SetSlot { index } => self.op_set_slot(*index),
+            Op::SetSlotNoCoerce { index } => self.op_set_slot_no_coerce(*index),
+            Op::SetGlobalSlot { index } => self.op_set_global_slot(*index),
+            Op::Construct { num_args } => self.op_construct(*num_args),
+            Op::ConstructProp {
+                multiname,
+                num_args,
+            } => self.op_construct_prop(*multiname, *num_args),
+            Op::ConstructSlot { index, num_args } => self.op_construct_slot(*index, *num_args),
+            Op::ConstructSuper { num_args } => self.op_construct_super(*num_args),
+            Op::NewActivation { activation_class } => self.op_new_activation(*activation_class),
+            Op::NewObject { num_args } => self.op_new_object(*num_args),
+            Op::NewFunction { method } => self.op_new_function(*method),
+            Op::NewClass { class } => self.op_new_class(*class),
+            Op::ApplyType { num_types } => self.op_apply_type(*num_types),
+            Op::NewArray { num_args } => self.op_new_array(*num_args),
+            Op::CoerceA => Ok(()),
+            Op::CoerceB => self.op_coerce_b(),
+            Op::CoerceD => self.op_coerce_d(),
+            Op::CoerceDSwapPop => self.op_coerce_d_swap_pop(),
+            Op::CoerceI => self.op_coerce_i(),
+            Op::CoerceISwapPop => self.op_coerce_i_swap_pop(),
+            Op::CoerceO => self.op_coerce_o(),
+            Op::CoerceS => self.op_coerce_s(),
+            Op::CoerceU => self.op_coerce_u(),
+            Op::CoerceUSwapPop => self.op_coerce_u_swap_pop(),
+            Op::ConvertO => self.op_convert_o(),
+            Op::ConvertS => self.op_convert_s(),
+            Op::Add => self.op_add(),
+            Op::AddI => self.op_add_i(),
+            Op::BitAnd => self.op_bitand(),
+            Op::BitNot => self.op_bitnot(),
+            Op::BitOr => self.op_bitor(),
+            Op::BitXor => self.op_bitxor(),
+            Op::DecLocal { index } => self.op_declocal(*index),
+            Op::DecLocalI { index } => self.op_declocal_i(*index),
+            Op::Decrement => self.op_decrement(),
+            Op::DecrementI => self.op_decrement_i(),
+            Op::Divide => self.op_divide(),
+            Op::IncLocal { index } => self.op_inclocal(*index),
+            Op::IncLocalI { index } => self.op_inclocal_i(*index),
+            Op::Increment => self.op_increment(),
+            Op::IncrementI => self.op_increment_i(),
+            Op::LShift => self.op_lshift(),
+            Op::Modulo => self.op_modulo(),
+            Op::Multiply => self.op_multiply(),
+            Op::MultiplyI => self.op_multiply_i(),
+            Op::Negate => self.op_negate(),
+            Op::NegateI => self.op_negate_i(),
+            Op::RShift => self.op_rshift(),
+            Op::Subtract => self.op_subtract(),
+            Op::SubtractI => self.op_subtract_i(),
+            Op::Swap => self.op_swap(),
+            Op::URShift => self.op_urshift(),
+            Op::StrictEquals => self.op_strict_equals(),
+            Op::Equals => self.op_equals(),
+            Op::GreaterEquals => self.op_greater_equals(),
+            Op::GreaterThan => self.op_greater_than(),
+            Op::LessEquals => self.op_less_equals(),
+            Op::LessThan => self.op_less_than(),
+            Op::Nop => Ok(()),
+            Op::Not => self.op_not(),
+            Op::HasNext => self.op_has_next(),
+            Op::HasNext2 {
+                object_register,
+                index_register,
+            } => self.op_has_next_2(*object_register, *index_register),
+            Op::NextName => self.op_next_name(),
+            Op::NextValue => self.op_next_value(),
+            Op::IsType { class } => self.op_is_type(*class),
+            Op::IsTypeLate => self.op_is_type_late(),
+            Op::AsType { class } => self.op_as_type(*class),
+            Op::AsTypeLate => self.op_as_type_late(),
+            Op::InstanceOf => self.op_instance_of(),
+            Op::Debug {
+                is_local_register,
+                register_name,
+                register,
+            } => self.op_debug(*is_local_register, *register_name, *register),
+            Op::DebugFile { file_name } => self.op_debug_file(*file_name),
+            Op::DebugLine { line_num } => self.op_debug_line(*line_num),
+            Op::Bkpt => self.op_bkpt(),
+            Op::BkptLine { line_num } => self.op_bkpt_line(*line_num),
+            Op::Timestamp => self.op_timestamp(),
+            Op::TypeOf => self.op_type_of(),
+            Op::Dxns { .. } => self.op_dxns(),
+            Op::DxnsLate => self.op_dxns_late(),
+            Op::EscXAttr => self.op_esc_xattr(),
+            Op::EscXElem => self.op_esc_elem(),
+            Op::Coerce { class } => self.op_coerce(*class),
+            Op::CoerceSwapPop { class } => self.op_coerce_swap_pop(*class),
+            Op::CheckFilter => self.op_check_filter(),
+            Op::Si8 => self.op_si8(),
+            Op::Si16 => self.op_si16(),
+            Op::Si32 => self.op_si32(),
+            Op::Sf32 => self.op_sf32(),
+            Op::Sf64 => self.op_sf64(),
+            Op::Li8 => self.op_li8(),
+            Op::Li16 => self.op_li16(),
+            Op::Li32 => self.op_li32(),
+            Op::Lf32 => self.op_lf32(),
+            Op::Lf64 => self.op_lf64(),
+            Op::Sxi1 => self.op_sxi1(),
+            Op::Sxi8 => self.op_sxi8(),
+            Op::Sxi16 => self.op_sxi16(),
+            Op::Throw => self.op_throw(),
+
+            _ => unreachable!("JIT: a control flow op can't be stepped: {op:?}"),
+        }
+    }
+}
+
+#[cfg(target_arch = "arm")]
+impl<'gc> Activation<'_, 'gc> {
+    #[inline(always)]
+    pub(crate) fn jit_call_method(&mut self, op: &Op<'gc>) -> Result<(), Error<'gc>> {
+        let Op::CallMethod { index, num_args, push_return_value } = op else { unreachable!("not CallMethod") };
+        self.op_call_method(*index, *num_args, *push_return_value)
+    }
+    #[inline(always)]
+    pub(crate) fn jit_call_native(&mut self, op: &Op<'gc>) -> Result<(), Error<'gc>> {
+        let Op::CallNative { method, num_args, push_return_value } = op else { unreachable!("not CallNative") };
+        self.op_call_native(*method, *num_args, *push_return_value)
+    }
+    #[inline(always)]
+    pub(crate) fn jit_call_property(&mut self, op: &Op<'gc>) -> Result<(), Error<'gc>> {
+        let Op::CallProperty { multiname, num_args } = op else { unreachable!("not CallProperty") };
+        self.op_call_property(*multiname, *num_args)
+    }
+    #[inline(always)]
+    pub(crate) fn jit_call_prop_void(&mut self, op: &Op<'gc>) -> Result<(), Error<'gc>> {
+        let Op::CallPropVoid { multiname, num_args } = op else { unreachable!("not CallPropVoid") };
+        self.op_call_prop_void(*multiname, *num_args)
+    }
+    #[inline(always)]
+    pub(crate) fn jit_get_property_static(&mut self, op: &Op<'gc>) -> Result<(), Error<'gc>> {
+        let Op::GetPropertyStatic { multiname } = op else { unreachable!("not GetPropertyStatic") };
+        self.op_get_property_static(*multiname)
+    }
+    #[inline(always)]
+    pub(crate) fn jit_set_property_static(&mut self, op: &Op<'gc>) -> Result<(), Error<'gc>> {
+        let Op::SetPropertyStatic { multiname } = op else { unreachable!("not SetPropertyStatic") };
+        self.op_set_property_static(*multiname)
+    }
+    #[inline(always)]
+    pub(crate) fn jit_coerce(&mut self, op: &Op<'gc>) -> Result<(), Error<'gc>> {
+        let Op::Coerce { class } = op else { unreachable!("not Coerce") };
+        self.op_coerce(*class)
+    }
+    #[inline(always)]
+    pub(crate) fn jit_construct_slot(&mut self, op: &Op<'gc>) -> Result<(), Error<'gc>> {
+        let Op::ConstructSlot { index, num_args } = op else { unreachable!("not ConstructSlot") };
+        self.op_construct_slot(*index, *num_args)
+    }
+    #[inline(always)]
+    pub(crate) fn jit_construct(&mut self, op: &Op<'gc>) -> Result<(), Error<'gc>> {
+        let Op::Construct { num_args } = op else { unreachable!("not Construct") };
+        self.op_construct(*num_args)
+    }
+    #[inline(always)]
+    pub(crate) fn jit_set_slot(&mut self, op: &Op<'gc>) -> Result<(), Error<'gc>> {
+        let Op::SetSlot { index } = op else { unreachable!("not SetSlot") };
+        self.op_set_slot(*index)
+    }
+    #[inline(always)]
+    pub(crate) fn jit_set_slot_no_coerce(&mut self, op: &Op<'gc>) -> Result<(), Error<'gc>> {
+        let Op::SetSlotNoCoerce { index } = op else { unreachable!("not SetSlotNoCoerce") };
+        self.op_set_slot_no_coerce(*index)
+    }
+    #[inline(always)]
+    pub(crate) fn jit_get_slot(&mut self, op: &Op<'gc>) -> Result<(), Error<'gc>> {
+        let Op::GetSlot { index } = op else { unreachable!("not GetSlot") };
+        self.op_get_slot(*index)
+    }
+    #[inline(always)]
+    pub(crate) fn jit_get_outer_scope(&mut self, op: &Op<'gc>) -> Result<(), Error<'gc>> {
+        let Op::GetOuterScope { index } = op else { unreachable!("not GetOuterScope") };
+        self.op_get_outer_scope(*index)
+    }
+    #[inline(always)]
+    pub(crate) fn jit_get_scope_object(&mut self, op: &Op<'gc>) -> Result<(), Error<'gc>> {
+        let Op::GetScopeObject { index } = op else { unreachable!("not GetScopeObject") };
+        self.op_get_scope_object(*index)
+    }
+    #[inline(always)]
+    pub(crate) fn jit_push_string(&mut self, op: &Op<'gc>) -> Result<(), Error<'gc>> {
+        let Op::PushString { string } = op else { unreachable!("not PushString") };
+        self.op_push_string(*string)
+    }
+    #[inline(always)]
+    pub(crate) fn jit_new_array(&mut self, op: &Op<'gc>) -> Result<(), Error<'gc>> {
+        let Op::NewArray { num_args } = op else { unreachable!("not NewArray") };
+        self.op_new_array(*num_args)
+    }
+    #[inline(always)]
+    pub(crate) fn jit_is_type(&mut self, op: &Op<'gc>) -> Result<(), Error<'gc>> {
+        let Op::IsType { class } = op else { unreachable!("not IsType") };
+        self.op_is_type(*class)
+    }
+    #[inline(always)]
+    pub(crate) fn jit_as_type(&mut self, op: &Op<'gc>) -> Result<(), Error<'gc>> {
+        let Op::AsType { class } = op else { unreachable!("not AsType") };
+        self.op_as_type(*class)
+    }
+    #[inline(always)]
+    pub(crate) fn jit_push_scope(&mut self, op: &Op<'gc>) -> Result<(), Error<'gc>> {
+        let Op::PushScope = op else { unreachable!("not PushScope") };
+        self.op_push_scope()
+    }
+    #[inline(always)]
+    pub(crate) fn jit_equals(&mut self, op: &Op<'gc>) -> Result<(), Error<'gc>> {
+        let Op::Equals = op else { unreachable!("not Equals") };
+        self.op_equals()
+    }
+    #[inline(always)]
+    pub(crate) fn jit_add(&mut self, op: &Op<'gc>) -> Result<(), Error<'gc>> {
+        let Op::Add = op else { unreachable!("not Add") };
+        self.op_add()
+    }
+}
+
+#[cfg(target_arch = "arm")]
+impl<'gc> Activation<'_, 'gc> {
+    /// `CallMethod` where the callee is compiled and takes exactly these
+    /// arguments: what `Value::call_method_with_args`, `exec` and
+    /// `init_from_method` do for it, minus everything already known. `None`
+    /// (with nothing done) for any other call.
+    #[inline(always)]
+    fn jit_fast_call(&mut self, index: u32, arg_count: u32) -> Option<Result<Value<'gc>, Error<'gc>>> {
+        let arg_count = arg_count as usize;
+        let receiver = self.stack.peek(arg_count);
+        let Value::Object(object) = receiver else { return None };
+        if object.get_bound_method(index).is_some() {
+            return None;
+        }
+        let callee = object.vtable().get_full_method(index)?;
+        let method = callee.method;
+        let compiled = crate::avm2::jit::compiled(method)?;
+        if compiled.fast_params? != arg_count {
+            return None;
+        }
+        let budget = compiled.leaf.get();
+        if budget != 0 {
+            let arg = |i: usize| self.stack.peek(arg_count - 1 - i);
+            let result = crate::avm2::jit::leaf::call(self.context.gc(), callee, compiled.num_locals, receiver, arg);
+            if let Some(value) = result {
+                for _ in 0..=arg_count {
+                    let _ = self.pop_stack();
+                }
+                return Some(Ok(value));
+            }
+            compiled.leaf.set(budget - 1);
+        }
+        if crate::rv_stack::exhausted() {
+            return None; // The slow way throws.
+        }
+        let args = self.stack.get_args(arg_count);
+        let _ = self.pop_stack();
+
+        let stack = self.context.avm2.stack;
+        let outer = callee.scope();
+        let mut act = Activation {
+            num_locals: compiled.num_locals,
+            outer,
+            caller_domain: Some(outer.domain()),
+            caller_movie: CallerMovie::Unit(method.translation_unit()),
+            bound_superclass_object: callee.super_class_obj,
+            stack: stack.get_sized_frame(compiled.num_locals, compiled.frame_size),
+            scope_depth: self.context.avm2.scope_stack.len(),
+            is_interpreter: method.is_interpreted(),
+            context: &mut *self.context,
+        };
+        act.push_stack(receiver);
+        for (i, param) in method.resolved_param_config().iter().enumerate() {
+            let arg = args.get_at(i);
+            let arg = match param.param_type {
+                None => arg,
+                Some(class) => match arg.coerce_to_type(&mut act, class) {
+                    Ok(arg) => arg,
+                    Err(error) => {
+                        act.cleanup();
+                        return Some(Err(error));
+                    }
+                },
+            };
+            act.push_stack(arg);
+        }
+        act.reset_stack();
+        let mc = act.gc();
+        act.context.avm2.push_call(mc, method);
+        let result = crate::avm2::jit::execute(&mut act, method, compiled);
+        act.cleanup();
+        act.context.avm2.pop_call(mc);
+        Some(result)
+    }
+
+    /// `CallMethod`.
+    #[inline(always)]
+    pub(crate) fn jit_watch_call(&mut self, compiled: &crate::avm2::jit::Compiled, ip: u32, op: &Op<'gc>) {
+        let Op::CallMethod { index, num_args, .. } = *op else { unreachable!("not CallMethod") };
+        let receiver = self.stack.peek(num_args as usize);
+        crate::avm2::jit::watch(self, compiled, ip, receiver, index);
+    }
+
+    pub(crate) fn jit_call_method_op(&mut self, op: &Op<'gc>) -> Result<(), Error<'gc>> {
+        let Op::CallMethod { index, num_args, push_return_value } = *op else { unreachable!("not CallMethod") };
+        match self.jit_fast_call(index, num_args) {
+            Some(result) => {
+                let value = result?;
+                if push_return_value {
+                    self.push_stack(value);
+                }
+                Ok(())
+            }
+            None => self.op_call_method(index, num_args, push_return_value),
+        }
     }
 }

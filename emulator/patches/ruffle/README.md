@@ -1,6 +1,6 @@
 # Ruffle core, patched for the Vita
 
-A copy of Ruffle's `ruffle_core` and `ruffle_common` crates at commit
+A copy of Ruffle's `ruffle_core`, `ruffle_common` and `ruffle_render` crates at commit
 [`563854a8911e`](https://github.com/ruffle-rs/ruffle/tree/563854a8911eda672b1836fb374063162879035d),
 the same commit every other Ruffle crate is pinned to in `../../Cargo.toml`.
 `[patch]` in that file swaps these in for the git versions. Only the Cargo
@@ -56,10 +56,51 @@ which went from about 3 to about 12 FPS on the Vita.
   and each class object holding its own copy. Flipline's games have over
   2,000 symbol classes; Papa Louie 3 needs 58 MB less on the desktop.
 
+**`drawTriangles` without Lyon, textured (from FlashNX, after
+ruffle#24254).**
+
+- `core/src/drawing.rs`, `core/src/avm2/globals/flash/display/graphics.rs`,
+  `render/src/shape_utils.rs`, `render/src/tessellator.rs`: the triangles go
+  to the renderer as triangles (`DrawPath::Triangles`) instead of as closed
+  paths that Lyon cuts back into triangles, and `uvtData`, which upstream
+  ignores, maps the bitmap. 3D Taxi Racing draws its road, car and sky right.
+- `render/src/tessellator.rs`: a fill that is one convex polygon of 3 or 4
+  corners is fanned without Lyon.
+
+**Faster `BitmapData.colorTransform`.**
+
+- `core/src/bitmap/operations.rs`: row by row, and a pixel equal to the one
+  before it reuses its result.
+
+**AS3 JIT, 32-bit ARM only (docs/JIT.md).**
+
+- `core/src/avm2/jit.rs`, `core/src/avm2/jit/`: the compiler. `activation.rs`,
+  `function.rs`, `method.rs`, `stack.rs`, `value.rs`, `object/script_object.rs`,
+  `script.rs`, `aot.rs`, `aot/translate.rs`: what it needs from the interpreter.
+
+**Small-object pool.**
+
+- `core/src/rv_alloc.rs` (new), `core/src/lib.rs`: the Vita's global allocator.
+
+**Memory (after FlashNX).**
+
+- `core/src/character.rs`, `library.rs`, `display_object/movie_clip.rs`,
+  `display_object/bitmap.rs`: bitmap tags reference the movie's bytes, and
+  instances share the decoded pixels until written.
+- `core/src/avm2/dynamic_map.rs`, `object/script_object.rs`,
+  `property_map.rs`, `regexp.rs`: tables allocated on first use, one inline
+  namespace per name, compiled patterns shared.
+
+**ByteArray lengths on 32-bit.**
+
+- `core/src/avm2/bytearray.rs`, `globals/flash/utils/byte_array.rs`: a write
+  past 4 GB or past the free memory is an error the movie can catch. The check
+  overflowed on 32-bit and the player panicked.
+
 ## Updating
 
-Copy `core/` and `core/common/` from the new Ruffle commit, re-apply the
+Copy `core/`, `core/common/` and `render/` (`Cargo.toml` and `src/` only) from the new Ruffle commit, re-apply the
 changes above (search upstream for the functions named here), point the
 `rev` in `../../Cargo.toml`, `../../ruffle_render_glow/Cargo.toml` and these
-two manifests at the new commit, and restore the git dependencies in the
+manifests at the new commit, and restore the git dependencies in the
 manifests.
