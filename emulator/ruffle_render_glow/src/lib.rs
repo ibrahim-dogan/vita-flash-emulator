@@ -437,6 +437,18 @@ impl Drop for GlowRenderBackend {
     }
 }
 
+/// Counts the frames sent to the screen.
+static FRAME: AtomicU32 = AtomicU32::new(RECENT_FRAMES + 1);
+
+/// For how many frames vitaGL takes a drawn texture to be in use by the GPU.
+/// Changing a part of one makes it copy the whole texture first, out of GPU
+/// memory, which the CPU reads very slowly; sending all of it again is faster.
+const RECENT_FRAMES: u32 = 4;
+
+fn used_recently(last_used: u32) -> bool {
+    FRAME.load(Ordering::Relaxed).wrapping_sub(last_used) <= RECENT_FRAMES
+}
+
 #[derive(Debug)]
 struct RegistryData {
     gl: Arc<glow::Context>,
@@ -451,6 +463,8 @@ struct RegistryData {
     params: Cell<(u32, u32)>,
     /// `BitmapData.draw` calls into this texture so far.
     offscreen_draws: Cell<u32>,
+    /// The last frame (see `FRAME`) that drew this texture or into it.
+    last_used: Cell<u32>,
     /// A framebuffer of its own, once this texture is drawn into often.
     framebuffer: Cell<Option<glow::Framebuffer>>,
 }
@@ -474,6 +488,7 @@ impl RegistryData {
 
     /// Binds the texture to unit 0 and applies the sampler state if it changed.
     fn bind(&self, gl: &glow::Context, filter: u32, wrap: u32) {
+        self.last_used.set(FRAME.load(Ordering::Relaxed));
         unsafe {
             gl.bind_texture(glow::TEXTURE_2D, Some(self.texture));
             let (cur_filter, cur_wrap) = self.params.get();
@@ -2124,6 +2139,7 @@ impl RenderBackend for GlowRenderBackend {
         let entry = as_registry_data(&handle);
         let (width, height) = entry.tex_size;
         log_large_texture("Drawing into", width, height);
+        entry.last_used.set(FRAME.load(Ordering::Relaxed));
         let draws = entry.offscreen_draws.get() + 1;
         entry.offscreen_draws.set(draws);
 
@@ -2219,6 +2235,7 @@ impl RenderBackend for GlowRenderBackend {
         self.begin_frame(clear);
         commands.execute(self);
         self.end_frame();
+        FRAME.fetch_add(1, Ordering::Relaxed);
     }
 
     fn register_bitmap(&mut self, bitmap: Bitmap<'_>) -> Result<BitmapHandle, BitmapError> {
@@ -2260,6 +2277,7 @@ impl RenderBackend for GlowRenderBackend {
                 texture,
                 params: Cell::new((0, 0)),
                 offscreen_draws: Cell::new(0),
+                last_used: Cell::new(0),
                 framebuffer: Cell::new(None),
             };
             TEXTURE_BYTES.fetch_add(entry.bytes(), Ordering::Relaxed);
@@ -2285,20 +2303,36 @@ impl RenderBackend for GlowRenderBackend {
 
         unsafe {
             self.gl.bind_texture(glow::TEXTURE_2D, Some(entry.texture));
-            let whole = region.width() >= bitmap.width() && region.height() >= bitmap.height();
+            let whole = (region.width() >= bitmap.width() && region.height() >= bitmap.height())
+                || used_recently(entry.last_used.get());
+            entry.last_used.set(0);
             if (bitmap.width(), bitmap.height()) != entry.tex_size {
                 let (to, pixels) = scale_region(&bitmap, region, entry.tex_size, bpp);
-                self.gl.tex_sub_image_2d(
-                    glow::TEXTURE_2D,
-                    0,
-                    to.x_min as i32,
-                    to.y_min as i32,
-                    to.width() as i32,
-                    to.height() as i32,
-                    format,
-                    glow::UNSIGNED_BYTE,
-                    glow::PixelUnpackData::Slice(Some(&pixels)),
-                );
+                if (to.width(), to.height()) == entry.tex_size {
+                    self.gl.tex_image_2d(
+                        glow::TEXTURE_2D,
+                        0,
+                        format as i32,
+                        to.width() as i32,
+                        to.height() as i32,
+                        0,
+                        format,
+                        glow::UNSIGNED_BYTE,
+                        glow::PixelUnpackData::Slice(Some(&pixels)),
+                    );
+                } else {
+                    self.gl.tex_sub_image_2d(
+                        glow::TEXTURE_2D,
+                        0,
+                        to.x_min as i32,
+                        to.y_min as i32,
+                        to.width() as i32,
+                        to.height() as i32,
+                        format,
+                        glow::UNSIGNED_BYTE,
+                        glow::PixelUnpackData::Slice(Some(&pixels)),
+                    );
+                }
             } else if whole {
                 self.gl.tex_image_2d(
                     glow::TEXTURE_2D,
@@ -2448,6 +2482,7 @@ impl RenderBackend for GlowRenderBackend {
                 texture,
                 params: Cell::new((0, 0)),
                 offscreen_draws: Cell::new(0),
+                last_used: Cell::new(0),
                 framebuffer: Cell::new(None),
             };
             TEXTURE_BYTES.fetch_add(entry.bytes(), Ordering::Relaxed);
@@ -2937,6 +2972,8 @@ struct RampAtlas {
     /// most, however many gradients a game creates.
     pixels: Vec<u8>,
     dirty: Option<(usize, usize)>,
+    /// The last frame (see `FRAME`) that drew with it.
+    last_used: u32,
     rows: Arc<std::sync::Mutex<RampRows>>,
 }
 
@@ -2978,6 +3015,7 @@ impl RampAtlas {
                 texture,
                 pixels,
                 dirty: None,
+                last_used: 0,
                 rows: Arc::new(std::sync::Mutex::new(RampRows {
                     free: (0..RAMP_ATLAS_ROWS as u16).rev().collect(),
                     refs: vec![0; RAMP_ATLAS_ROWS],
@@ -3022,7 +3060,20 @@ impl RampAtlas {
     fn bind(&mut self, gl: &glow::Context) {
         unsafe {
             gl.bind_texture(glow::TEXTURE_2D, Some(self.texture));
-            if let Some((first, last)) = self.dirty.take() {
+            let dirty = self.dirty.take();
+            if dirty.is_some() && used_recently(self.last_used) {
+                gl.tex_image_2d(
+                    glow::TEXTURE_2D,
+                    0,
+                    glow::RGBA as i32,
+                    RAMP_SIZE as i32,
+                    RAMP_ATLAS_ROWS as i32,
+                    0,
+                    glow::RGBA,
+                    glow::UNSIGNED_BYTE,
+                    glow::PixelUnpackData::Slice(Some(&self.pixels)),
+                );
+            } else if let Some((first, last)) = dirty {
                 let stride = RAMP_SIZE * 4;
                 gl.tex_sub_image_2d(
                     glow::TEXTURE_2D,
@@ -3037,6 +3088,7 @@ impl RampAtlas {
                 );
             }
         }
+        self.last_used = FRAME.load(Ordering::Relaxed);
     }
 }
 
