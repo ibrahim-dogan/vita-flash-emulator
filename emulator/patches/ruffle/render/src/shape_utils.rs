@@ -238,6 +238,11 @@ impl PathSegment {
         Some((*self.points.last()?).into())
     }
 
+    /// Where a segment that isn't empty starts and ends.
+    fn ends(&self) -> [swf::Point<Twips>; 2] {
+        [self.points[0].into(), self.points[self.points.len() - 1].into()]
+    }
+
     fn is_closed(&self) -> bool {
         self.start() == self.end()
     }
@@ -285,11 +290,15 @@ struct PendingPath {
     /// For fills, this should turn into a list of closed paths when the shape is complete.
     /// Strokes may or may not be closed.
     segments: Vec<PathSegment>,
+    /// RuffleVita: the start and end of each of a fill's `segments`. Every new
+    /// segment is compared with all others, and there are thousands in detailed
+    /// art: this keeps that from reading each one's points.
+    ends: Vec<[swf::Point<Twips>; 2]>,
 }
 
 impl PendingPath {
     fn new() -> Self {
-        Self { segments: vec![] }
+        Self { segments: vec![], ends: vec![] }
     }
 
     /// Adds a path segment to the path, attempting to link it to existing segments.
@@ -300,23 +309,30 @@ impl PendingPath {
             let mut start_open = true;
             let mut end_open = true;
             let mut i = 0;
-            while (start_open || end_open) && i < self.segments.len() {
-                let other = &mut self.segments[i];
-                if start_open && other.end() == new_segment.start() {
+            let [mut start, mut end] = new_segment.ends();
+            while start_open || end_open {
+                let Some(next) = self.ends[i..].iter().position(|&[other_start, other_end]| {
+                    start_open && other_end == start || end_open && end == other_start
+                }) else {
+                    break;
+                };
+                i += next;
+                let [other_start, other_end] = self.ends.swap_remove(i);
+                let mut other = self.segments.swap_remove(i);
+                if start_open && other_end == start {
                     other.points.extend_from_slice(&new_segment.points[1..]);
-                    new_segment = self.segments.swap_remove(i);
+                    new_segment = other;
+                    start = other_start;
                     start_open = false;
-                } else if end_open && new_segment.end() == other.start() {
-                    std::mem::swap(&mut other.points, &mut new_segment.points);
-                    other.points.extend_from_slice(&new_segment.points[1..]);
-                    new_segment = self.segments.swap_remove(i);
-                    end_open = false;
                 } else {
-                    i += 1;
+                    new_segment.points.extend_from_slice(&other.points[1..]);
+                    end = other_end;
+                    end_open = false;
                 }
             }
             // The segment can't link to any further segments. Add it to list.
             self.segments.push(new_segment);
+            self.ends.push([start, end]);
         }
     }
 
@@ -546,6 +562,7 @@ impl<'a> ShapeConverter<'a> {
                 winding_rule: self.winding_rule,
             });
             path.segments.clear();
+            path.ends.clear();
         }
 
         // Strokes are drawn last because they always appear on top of fills in the same layer.
