@@ -383,6 +383,8 @@ pub struct GlowRenderBackend {
 
     active_program: *const ShaderProgram,
     blend_modes: Vec<RenderBlendMode>,
+    /// Drawing into a bitmap or the picture of one object, not on the screen.
+    into_bitmap: bool,
     mult_color: Option<[f32; 4]>,
     add_color: Option<[f32; 4]>,
 
@@ -574,6 +576,7 @@ impl GlowRenderBackend {
                 is_transparent,
                 active_program: std::ptr::null(),
                 blend_modes: vec![],
+                into_bitmap: false,
                 mult_color: None,
                 add_color: None,
                 viewport_scale_factor: 1.0,
@@ -1160,9 +1163,22 @@ impl GlowRenderBackend {
             RenderBlendMode::Builtin(BlendMode::Darken) => {
                 (glow::MIN, glow::ONE, glow::ONE, glow::ONE, glow::ONE)
             }
-            // Erase/Alpha only affect the parent *layer*, which we don't
-            // have; applied to the screen they would paint black. Skip the
-            // drawing instead (the effect is missing but nothing breaks).
+            // Erase and Alpha change the opacity of the parent *layer*. A
+            // bitmap that is drawn into is one (Bloons TD 5 makes the map of
+            // where towers may stand with Erase).
+            RenderBlendMode::Builtin(BlendMode::Erase) if self.blends_into_bitmap() => (
+                glow::FUNC_ADD,
+                glow::ZERO,
+                glow::ONE_MINUS_SRC_ALPHA,
+                glow::ZERO,
+                glow::ONE_MINUS_SRC_ALPHA,
+            ),
+            RenderBlendMode::Builtin(BlendMode::Alpha) if self.blends_into_bitmap() => {
+                (glow::FUNC_ADD, glow::ZERO, glow::SRC_ALPHA, glow::ZERO, glow::SRC_ALPHA)
+            }
+            // The screen has no layers; applied to it they would paint black.
+            // Skip the drawing instead (the effect is missing but nothing
+            // breaks).
             RenderBlendMode::Builtin(BlendMode::Erase | BlendMode::Alpha) => {
                 (glow::FUNC_ADD, glow::ZERO, glow::ONE, glow::ZERO, glow::ONE)
             }
@@ -1183,6 +1199,15 @@ impl GlowRenderBackend {
             self.gl.blend_equation_separate(op, alpha_op);
             self.gl.blend_func_separate(src_rgb, dst_rgb, src_a, dst_a);
         }
+    }
+
+    /// Whether the innermost blend mode has a bitmap as its backdrop.
+    fn blends_into_bitmap(&self) -> bool {
+        let outer = self.blend_modes.split_last().map_or(&[][..], |(_, outer)| outer);
+        self.into_bitmap
+            && outer.iter().all(|mode| {
+                matches!(mode, RenderBlendMode::Builtin(BlendMode::Normal | BlendMode::Layer))
+            })
     }
 
     fn current_blend_mode(&self) -> RenderBlendMode {
@@ -1561,8 +1586,10 @@ impl GlowRenderBackend {
             }
         }
         self.set_stencil_state();
+        self.into_bitmap = true;
         commands.execute(self);
         self.flush_batch();
+        self.into_bitmap = false;
     }
 
     /// Copies the `w` x `h` area of `entry` at `x`, `y` to the bound
@@ -1715,11 +1742,14 @@ impl GlowRenderBackend {
     }
 
     fn push_blend_mode(&mut self, blend: RenderBlendMode) {
-        if !same_blend_mode(self.blend_modes.last(), &blend) {
+        let same = same_blend_mode(self.blend_modes.last(), &blend);
+        if !same {
             self.flush_batch();
-            self.apply_blend_mode(&blend);
         }
         self.blend_modes.push(blend);
+        if !same {
+            self.apply_blend_mode(&self.current_blend_mode());
+        }
     }
 
     fn pop_blend_mode(&mut self) {
