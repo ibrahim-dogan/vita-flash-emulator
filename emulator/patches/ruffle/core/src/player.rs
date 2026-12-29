@@ -3240,6 +3240,13 @@ fn run_mouse_pick<'gc>(
     context: &mut UpdateContext<'gc>,
     require_button_mode: bool,
 ) -> Option<InteractiveObject<'gc>> {
+    crate::display_object::with_kept_matrices(|| pick_in_levels(context, require_button_mode))
+}
+
+fn pick_in_levels<'gc>(
+    context: &mut UpdateContext<'gc>,
+    require_button_mode: bool,
+) -> Option<InteractiveObject<'gc>> {
     context.stage.iter_render_list().rev().find_map(|level| {
         level.as_interactive().and_then(|l| {
             if l.as_displayobject().movie().is_action_script_3() {

@@ -49,7 +49,7 @@ use ruffle_render::perspective_projection::PerspectiveProjection;
 use smallvec::SmallVec;
 use std::cell::{Cell, OnceCell, Ref, RefCell, RefMut};
 use std::cmp::max;
-use std::collections::HashMap;
+use fnv::FnvHashMap as HashMap;
 use std::sync::Arc;
 use swf::extensions::ReadSwfExt;
 use swf::{ClipEventFlag, FrameLabelData, TagCode, UTF_8};
@@ -4683,7 +4683,7 @@ impl<'gc> MovieClipShared<'gc> {
         let tags = write.eager_tags.remove(&frame);
         // Optimization: free memory when the last tag is removed.
         if tags.is_some() && write.eager_tags.is_empty() {
-            write.eager_tags = HashMap::new();
+            write.eager_tags = HashMap::default();
         }
         tags
     }

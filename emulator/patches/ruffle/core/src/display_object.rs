@@ -1189,6 +1189,54 @@ pub fn only_bitmap<'gc>(
     }
 }
 
+const KEPT_MATRICES: usize = 32;
+
+thread_local! {
+    static PICKING: Cell<bool> = const { Cell::new(false) };
+    /// By (some bits of) the object's address.
+    static KEPT: [Cell<(usize, Matrix)>; KEPT_MATRICES] =
+        const { [const { Cell::new((0, Matrix::IDENTITY)) }; KEPT_MATRICES] };
+}
+
+/// RuffleVita: runs `f`, which looks for the object under the mouse and changes
+/// none. It asks for the global matrix of nearly every object, each the product
+/// of those of all its parents, so the parents' are kept meanwhile.
+pub fn with_kept_matrices<T>(f: impl FnOnce() -> T) -> T {
+    struct Stop;
+    impl Drop for Stop {
+        fn drop(&mut self) {
+            PICKING.with(|p| p.set(false));
+        }
+    }
+    KEPT.with(|kept| kept.iter().for_each(|k| k.set((0, Matrix::IDENTITY))));
+    PICKING.with(|p| p.set(true));
+    let _stop = Stop;
+    f()
+}
+
+/// From the space in `parent`, with its scroll rect, to the stage.
+fn kept_matrix(parent: DisplayObject<'_>) -> Matrix {
+    // We want stage coordinates, so do *not* apply the Stage's matrix.
+    if parent.as_stage().is_some() {
+        return Matrix::IDENTITY;
+    }
+    let address = parent.as_ptr() as usize;
+    let place = (address >> 4) % KEPT_MATRICES;
+    let (whose, matrix) = KEPT.with(|kept| kept[place].get());
+    if whose == address {
+        return matrix;
+    }
+    let mut matrix = parent.base().matrix();
+    if let Some(rect) = parent.scroll_rect() {
+        matrix = matrix * Matrix::translate(-rect.x_min, -rect.y_min);
+    }
+    if let Some(grandparent) = parent.parent() {
+        matrix = kept_matrix(grandparent) * matrix;
+    }
+    KEPT.with(|kept| kept[place].set((address, matrix)));
+    matrix
+}
+
 pub fn render_base<'gc>(
     this: DisplayObject<'gc>,
     context: &mut RenderContext<'_, 'gc>,
@@ -1780,6 +1828,12 @@ pub trait TDisplayObject<'gc>:
     /// Should only be used to implement 'Transform.concatenatedMatrix'
     #[no_dynamic]
     fn local_to_global_matrix_without_own_scroll_rect(self) -> Matrix {
+        if PICKING.with(Cell::get) {
+            return match self.parent() {
+                Some(parent) => kept_matrix(parent) * self.base().matrix(),
+                None => self.base().matrix(),
+            };
+        }
         let mut node = self.parent();
         let mut matrix = self.base().matrix();
         while let Some(display_object) = node {

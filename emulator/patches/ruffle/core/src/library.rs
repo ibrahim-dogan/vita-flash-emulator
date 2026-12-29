@@ -17,7 +17,7 @@ use ruffle_render::utils::remove_invalid_jpeg_data;
 use crate::backend::ui::{FontDefinition, UiBackend};
 use crate::DefaultFont;
 use fnv::{FnvHashMap, FnvHashSet};
-use std::collections::HashMap;
+use fnv::FnvHashMap as HashMap;
 use std::sync::{Arc, Weak};
 use weak_table::{traits::WeakElement, PtrWeakKeyHashMap, WeakValueHashMap};
 
@@ -132,8 +132,8 @@ impl<'gc> MovieLibrary<'gc> {
     pub fn new(swf: Arc<SwfMovie>) -> Self {
         Self {
             swf,
-            characters: HashMap::new(),
-            imported_assets: HashMap::new(),
+            characters: HashMap::default(),
+            imported_assets: HashMap::default(),
             export_characters: Avm1PropertyMap::new(),
             jpeg_tables: None,
             fonts: Default::default(),
@@ -393,7 +393,7 @@ impl ruffle_render::bitmap::BitmapSource for MovieLibrarySource<'_, '_> {
     }
 }
 
-struct MovieLibraries<'gc>(PtrWeakKeyHashMap<Weak<SwfMovie>, MovieLibrary<'gc>>);
+struct MovieLibraries<'gc>(PtrWeakKeyHashMap<Weak<SwfMovie>, MovieLibrary<'gc>, fnv::FnvBuildHasher>);
 
 unsafe impl<'gc> Collect<'gc> for MovieLibraries<'gc> {
     #[inline]
@@ -406,7 +406,7 @@ unsafe impl<'gc> Collect<'gc> for MovieLibraries<'gc> {
 
 impl<'gc> MovieLibraries<'gc> {
     fn new() -> Self {
-        Self(PtrWeakKeyHashMap::new())
+        Self(PtrWeakKeyHashMap::with_hasher(Default::default()))
     }
 
     fn get(&self, key: &Arc<SwfMovie>) -> Option<&MovieLibrary<'gc>> {
