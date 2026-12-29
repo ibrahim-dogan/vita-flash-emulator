@@ -345,6 +345,9 @@ pub struct Player {
     mouse_cursor: MouseCursor,
     mouse_cursor_needs_check: bool,
 
+    /// RuffleVita: frames since the mouse was moved or a button of it used.
+    mouse_rest: u32,
+
     system: SystemProperties,
 
     page_url: Option<String>,
@@ -1539,6 +1542,9 @@ impl Player {
         is_mouse_moved: bool,
         player_event_handled: &mut bool,
     ) -> bool {
+        if is_mouse_moved || !changed_mouse_buttons.is_empty() {
+            self.mouse_rest = 0;
+        }
         let mut new_cursor = self.mouse_cursor;
         let mut mouse_cursor_needs_check = self.mouse_cursor_needs_check;
         let mouse_in_stage = self.mouse_in_stage();
@@ -2498,7 +2504,14 @@ impl Player {
         });
         {
             let _zone = crate::rv_prof::zone(crate::rv_prof::Zone::Mouse);
-            self.update_mouse_state(&HashSet::new(), false, &mut false);
+            // RuffleVita: looking for the object under the mouse goes through
+            // every clip. While the mouse rests, which it does in games played
+            // with keys, something moving under it may be noticed a bit later.
+            const RESTING: u32 = 30;
+            self.mouse_rest = self.mouse_rest.saturating_add(1);
+            if self.mouse_rest < RESTING || self.mouse_rest % 4 == 0 {
+                self.update_mouse_state(&HashSet::new(), false, &mut false);
+            }
         }
 
         // GC
@@ -3099,6 +3112,7 @@ impl PlayerBuilder {
                 mouse_position: Point::ZERO,
                 mouse_cursor: MouseCursor::Arrow,
                 mouse_cursor_needs_check: false,
+                mouse_rest: 0,
 
                 // Misc. state
                 // TODO: AVM1 and AVM2 use separate RNGs (though algorithm is same), so this is technically incorrect.
