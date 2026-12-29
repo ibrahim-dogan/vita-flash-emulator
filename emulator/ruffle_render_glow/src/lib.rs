@@ -13,7 +13,7 @@
 
 use bytemuck::{Pod, Zeroable};
 use glow::*;
-use ruffle_render::backend::{
+use ruffle_render::backend::{CpuGradient, CpuTriangle, CpuTriangles, 
     BitmapCacheEntry, Context3D, Context3DProfile, PixelBenderOutput, PixelBenderTarget,
     RenderBackend, ShapeHandle, ShapeHandleImpl, ViewportDimensions,
 };
@@ -2289,12 +2289,7 @@ impl RenderBackend for GlowRenderBackend {
         drawn.then(|| Box::new(QueueSyncHandle { texture: handle, bounds: sync_bounds }) as Box<dyn SyncHandle>)
     }
 
-    fn rv_solid_triangles(
-        &self,
-        shape: &ShapeHandle,
-        transform: &Transform,
-        out: &mut Vec<([[f32; 2]; 3], u32)>,
-    ) -> bool {
+    fn rv_cpu_triangles(&self, shape: &ShapeHandle, transform: &Transform, out: &mut CpuTriangles) -> bool {
         /// Enough for a few round shapes; the GPU is better at drawings.
         const MAX_TRIANGLES: usize = 2000;
 
@@ -2304,26 +2299,56 @@ impl RenderBackend for GlowRenderBackend {
             .iter()
             .map(|draw| match draw {
                 MeshDraw::Cpu(draw) => draw.indices.len() / 3,
+                MeshDraw::CpuGradient(draw) => draw.indices.len() / 3,
                 _ => MAX_TRIANGLES + 1,
             })
             .sum();
-        if out.len() + count > MAX_TRIANGLES {
+        if out.triangles.len() + count > MAX_TRIANGLES {
             return false;
         }
         let ct = &transform.color_transform;
         let mut color = ColorTransformer::new(ct.mult_rgba_normalized(), ct.add_rgba_normalized());
         let m = &transform.matrix;
         let (tx, ty) = (m.tx.to_pixels() as f32, m.ty.to_pixels() as f32);
+        let place = |[x, y]: [f32; 2]| [m.a * x + m.c * y + tx, m.b * x + m.d * y + ty];
         for draw in &mesh.draws {
-            let MeshDraw::Cpu(draw) = draw else { return false };
-            for corners in draw.indices.as_chunks::<3>().0 {
-                let place = |i: u16| {
-                    let [x, y] = draw.positions[usize::from(i)];
-                    [m.a * x + m.c * y + tx, m.b * x + m.d * y + ty]
-                };
-                let raw = usize::from(corners[0]);
-                let color = if color.identity { draw.premultiplied[raw] } else { color.apply(draw.colors[raw]) };
-                out.push((corners.map(place), color));
+            match draw {
+                MeshDraw::Cpu(draw) => {
+                    out.triangles.extend(draw.indices.as_chunks::<3>().0.iter().map(|corners| {
+                        let first = usize::from(corners[0]);
+                        CpuTriangle {
+                            corners: corners.map(|i| place(draw.positions[usize::from(i)])),
+                            color: if color.identity { draw.premultiplied[first] } else { color.apply(draw.colors[first]) },
+                            gradient: None,
+                        }
+                    }));
+                }
+                MeshDraw::CpuGradient(draw) => {
+                    let triangles = draw.indices.as_chunks::<3>().0;
+                    let Some(matrix) = gradient_matrix(draw, triangles, place) else { continue };
+                    let [row, kind, repeat, focal_point] = draw.params;
+                    let row = (row * RAMP_ATLAS_ROWS as f32) as usize;
+                    let raw = &self.ramp_atlas.pixels[row * RAMP_SIZE * 4..][..RAMP_SIZE * 4];
+                    let ramp = std::array::from_fn(|i| {
+                        let straight = [raw[i * 4], raw[i * 4 + 1], raw[i * 4 + 2], raw[i * 4 + 3]];
+                        let straight = u32::from_le_bytes(straight);
+                        if color.identity { premultiply(straight) } else { color.apply(straight) }
+                    });
+                    let gradient = Some(out.gradients.len() as u16);
+                    out.gradients.push(CpuGradient {
+                        ramp: Box::new(ramp),
+                        matrix,
+                        kind: kind as u8,
+                        repeat: repeat as u8,
+                        focal_point,
+                    });
+                    out.triangles.extend(triangles.iter().map(|corners| CpuTriangle {
+                        corners: corners.map(|i| place(draw.positions[usize::from(i)])),
+                        color: 0,
+                        gradient,
+                    }));
+                }
+                _ => return false,
             }
         }
         true
@@ -3323,6 +3348,33 @@ struct CpuGradientDraw {
     /// Atlas row v, type, repeat mode, focal point.
     params: [f32; 4],
     _row: RampRow,
+}
+
+/// From pixels to the space of a gradient (see `CpuGradient`), worked out from
+/// the largest triangle. `None` if all of them are flat.
+fn gradient_matrix(
+    draw: &CpuGradientDraw,
+    triangles: &[[u16; 3]],
+    place: impl Fn([f32; 2]) -> [f32; 2],
+) -> Option<[f32; 6]> {
+    let corners = |t: &[u16; 3]| t.map(|i| place(draw.positions[usize::from(i)]).map(f64::from));
+    let area = |[a, b, c]: [[f64; 2]; 3]| (b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1]);
+    let size = |t: &[u16; 3]| area(corners(t)).abs();
+    let largest = triangles.iter().max_by(|a, b| size(a).total_cmp(&size(b)))?;
+    let [a, b, c] = corners(largest);
+    let det = area([a, b, c]);
+    if !det.is_finite() || det.abs() < 1e-6 {
+        return None;
+    }
+    let uvs = largest.map(|i| draw.uvs[usize::from(i)].map(f64::from));
+    let row = |i: usize| {
+        let (db, dc) = (uvs[1][i] - uvs[0][i], uvs[2][i] - uvs[0][i]);
+        let x = (db * (c[1] - a[1]) - dc * (b[1] - a[1])) / det;
+        let y = (dc * (b[0] - a[0]) - db * (c[0] - a[0])) / det;
+        [x as f32, y as f32, (uvs[0][i] - x * a[0] - y * a[1]) as f32]
+    };
+    let ([a, b, c], [d, e, f]) = (row(0), row(1));
+    Some([a, b, c, d, e, f])
 }
 
 #[repr(C)]

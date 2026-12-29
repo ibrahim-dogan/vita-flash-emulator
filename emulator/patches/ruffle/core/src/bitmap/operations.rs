@@ -12,7 +12,7 @@ use crate::bitmap::turbulence::{Noise, Turbulence};
 use crate::context::{RenderContext, UpdateContext};
 use crate::display_object::{RenderOptions, TDisplayObject};
 use gc_arena::Mutation;
-use ruffle_render::backend::RenderBackend;
+use ruffle_render::backend::{CpuTriangles, RenderBackend};
 use ruffle_render::bitmap::{PixelRegion, PixelSnapping};
 use ruffle_render::commands::{Command, CommandHandler, CommandList, RenderBlendMode};
 use ruffle_render::filters::Filter;
@@ -1622,20 +1622,61 @@ fn blend_and_transform<'gc>(
     }
 }
 
+/// Applies `transform` to premultiplied pixels.
+fn recolor_pixels(pixels: &mut [u32], transform: &ColorTransform) {
+    let fade = ColorTransform { a_multiply: transform.a_multiply, ..Default::default() };
+    let alpha = transform.a_multiply.to_f32() * 256.0;
+    if *transform == fade && (0.0..=256.0).contains(&alpha) {
+        // Only more transparent.
+        let alpha = alpha as u32;
+        for p in pixels {
+            const LANES: u32 = 0x00ff_00ff;
+            let (rb, ga) = ((*p & LANES) * alpha + 0x0080_0080, ((*p >> 8) & LANES) * alpha + 0x0080_0080);
+            *p = ((rb >> 8) & LANES) | (ga & !LANES);
+        }
+        return;
+    }
+    // Neighbours are often the same.
+    let mut last = (0, 0);
+    let mut known = false;
+    for p in pixels {
+        if !known || last.0 != *p {
+            let [r, g, b, a] = p.to_le_bytes();
+            let color = swf::Color::from(Color::rgba(r, g, b, a).to_un_multiplied_alpha());
+            let color = Color::from(transform * color).to_premultiplied_alpha(true);
+            last = (*p, u32::from_le_bytes([color.red(), color.green(), color.blue(), color.alpha()]));
+            known = true;
+        }
+        *p = last.1;
+    }
+}
+
 /// RuffleVita: `draw` for a small scaled or rotated bitmap, for targets that
 /// the game also changes on the CPU. `false` if it's better left to the GPU.
 fn draw_bitmap_on_cpu<'gc>(
     context: &mut UpdateContext<'gc>,
     target: BitmapData<'gc>,
     source: BitmapData<'gc>,
-    matrix: &Matrix,
+    transform: &Transform,
     region: PixelRegion,
     smoothing: bool,
 ) -> bool {
     /// About what the CPU draws in the time a buffer takes to the GPU and back.
     const MAX_PIXELS: u32 = 40_000;
 
+    let recolor = transform.color_transform != ColorTransform::default();
+    // The rows of `source` that are needed, with one more for smoothing.
+    let matrix = &transform.matrix;
+    let rows = if matrix.b == 0.0 && matrix.d != 0.0 {
+        let row = |y: u32| (f64::from(y) - matrix.ty.to_pixels()) / f64::from(matrix.d);
+        let (a, b) = (row(region.y_min), row(region.y_max));
+        let limit = |v: f64| v.clamp(0.0, source.height().into()) as usize;
+        limit(a.min(b).floor() - 1.0)..limit(a.max(b).ceil() + 1.0)
+    } else {
+        0..source.height() as usize
+    };
     if region.width() * region.height() > MAX_PIXELS
+        || (recolor && source.width() as usize * rows.len() > MAX_PIXELS as usize)
         || target.ptr_eq(source)
         || source.disposed()
         || !source.can_read(PixelRegion::for_whole_size(source.width(), source.height()))
@@ -1647,8 +1688,16 @@ fn draw_bitmap_on_cpu<'gc>(
     let mut write = target.sync(context.renderer).borrow_mut(context.gc());
     let read = source.read_area(PixelRegion::for_whole_size(source.width(), source.height()), context.renderer);
     let Ok(pixels) = read.pixels_or_fill() else { return false };
+    let mut pixels = Color::slice_as_raw(pixels);
+    let mut recolored = vec![];
+    if recolor {
+        recolored.extend_from_slice(pixels);
+        let width = read.width() as usize;
+        recolor_pixels(&mut recolored[rows.start * width..rows.end * width], &transform.color_transform);
+        pixels = &recolored;
+    }
     let picture = cpu_draw::Source {
-        pixels: Color::slice_as_raw(pixels),
+        pixels,
         width: read.width() as usize,
         height: read.height() as usize,
     };
@@ -1676,8 +1725,32 @@ fn draw_bitmap_on_cpu<'gc>(
     true
 }
 
-/// RuffleVita: runs `commands` on the CPU if they are only shapes with solid
-/// colours. A game that changes the bitmap on the CPU as well, or prepares its
+/// RuffleVita: `draw` of an unscaled bitmap with `Screen` or `Multiply`.
+fn blend_bitmap_on_cpu<'gc>(
+    context: &mut UpdateContext<'gc>,
+    target: BitmapData<'gc>,
+    source: BitmapData<'gc>,
+    source_region: PixelRegion,
+    dest_region: PixelRegion,
+    screen: bool,
+) {
+    let mut write = target.sync(context.renderer).borrow_mut(context.gc());
+    let read = source.read_area(source_region, context.renderer);
+    let (from_width, to_width) = (read.width() as usize, write.width() as usize);
+    let (width, opaque) = (dest_region.width() as usize, !write.transparency());
+    let from = Color::slice_as_raw(read.raw_pixels());
+    let to = Color::slice_as_raw_mut(write.raw_pixels_mut());
+    for y in 0..dest_region.height() as usize {
+        let s = (source_region.y_min as usize + y) * from_width + source_region.x_min as usize;
+        let d = (dest_region.y_min as usize + y) * to_width + dest_region.x_min as usize;
+        cpu_draw::blend_row(&mut to[d..d + width], &from[s..s + width], screen, opaque);
+    }
+    write.add_cpu_draw();
+    write.set_cpu_dirty(context.gc(), dest_region);
+}
+
+/// RuffleVita: runs `commands` on the CPU if they are only shapes with colours
+/// and gradients. A game that changes the bitmap on the CPU as well, or prepares its
 /// sprites like this, has it sent to the GPU and read back otherwise. `false` (with nothing done) for others.
 fn draw_shapes_on_cpu<'gc>(
     mc: &Mutation<'gc>,
@@ -1694,10 +1767,38 @@ fn draw_shapes_on_cpu<'gc>(
     if region.width() * region.height() > MAX_PIXELS {
         return false;
     }
-    let mut triangles = vec![];
-    for command in &commands.commands {
+    let mut commands = commands.commands.as_slice();
+    let mut area = [region.x_min, region.y_min, region.x_max, region.y_max].map(|v| v as usize);
+    // Rectangles as masks around everything: `clipRect`, and that of a text field.
+    while let [
+        Command::PushMask,
+        Command::DrawRect { matrix: m, .. },
+        Command::ActivateMask,
+        inner @ ..,
+        Command::DeactivateMask,
+        Command::DrawRect { .. },
+        Command::PopMask,
+    ] = commands
+    {
+        // (Two masks side by side leave their commands in the middle, which
+        // aren't shapes.)
+        if m.b != 0.0 || m.c != 0.0 {
+            return false;
+        }
+        commands = inner;
+        // The pixels whose middle is inside.
+        let first = |v: f64| (v - 0.5).ceil().max(0.0) as usize;
+        let ends = |from: f64, size: f32| (first(from.min(from + f64::from(size))), first(from.max(from + f64::from(size))));
+        let (x, y) = (ends(m.tx.to_pixels(), m.a), ends(m.ty.to_pixels(), m.d));
+        area[2] = area[2].min(x.1);
+        area[3] = area[3].min(y.1);
+        area[0] = area[0].max(x.0).min(area[2]);
+        area[1] = area[1].max(y.0).min(area[3]);
+    }
+    let mut triangles = CpuTriangles::default();
+    for command in commands {
         let Command::RenderShape { shape, transform } = command else { return false };
-        if !renderer.rv_solid_triangles(shape, transform, &mut triangles) {
+        if !renderer.rv_cpu_triangles(shape, transform, &mut triangles) {
             return false;
         }
     }
@@ -1711,12 +1812,7 @@ fn draw_shapes_on_cpu<'gc>(
 
     let mut write = target.sync(renderer).borrow_mut(mc);
     let (width, opaque) = (write.width() as usize, !write.transparency());
-    let area = (
-        region.x_min as usize,
-        region.y_min as usize,
-        region.x_max as usize,
-        region.y_max as usize,
-    );
+    let area = area.into();
     let dest = Color::slice_as_raw_mut(write.raw_pixels_mut());
     if smooth {
         cpu_draw::fill_triangles_smooth(dest, width, area, &mut triangles, opaque);
@@ -1766,7 +1862,9 @@ pub fn draw<'gc>(
             return Ok(());
         }
 
-        if (blend_mode == BlendMode::Normal || blend_mode == BlendMode::Layer)
+        let blend_on_cpu = matches!(blend_mode, BlendMode::Multiply | BlendMode::Screen)
+            && transform.color_transform == ColorTransform::default();
+        if (blend_mode == BlendMode::Normal || blend_mode == BlendMode::Layer || blend_on_cpu)
             && transform.matrix.a == 1.0
             && transform.matrix.b == 0.0
             && transform.matrix.c == 0.0
@@ -1803,7 +1901,12 @@ pub fn draw<'gc>(
             // If that area exists on the CPU, perform the equivalent operation locally to avoid potential future readbacks
             // Otherwise, continue as normal and do a full GPU draw
             // (blend_and_transform and copy_on_cpu are 100% identical to a GPU draw under the conditions checked above)
-            if source_is_cpu && dest_is_cpu {
+            if blend_on_cpu {
+                if source_is_cpu && !target.ptr_eq(*source) && target.ready_for_cpu(context.renderer) {
+                    blend_bitmap_on_cpu(context, target, *source, source_region, dest_region, blend_mode == BlendMode::Screen);
+                    return Ok(());
+                }
+            } else if source_is_cpu && dest_is_cpu {
                 if transform.color_transform != ColorTransform::default() {
                     blend_and_transform(
                         context,
@@ -1830,8 +1933,7 @@ pub fn draw<'gc>(
 
         if blend_mode == BlendMode::Normal
             && clip_rect.is_none()
-            && transform.color_transform == ColorTransform::default()
-            && draw_bitmap_on_cpu(context, target, *source, &transform.matrix, dirty_region, smoothing)
+            && draw_bitmap_on_cpu(context, target, *source, &transform, dirty_region, smoothing)
         {
             return Ok(());
         }
@@ -1901,7 +2003,6 @@ pub fn draw<'gc>(
     }
 
     if blend_mode == BlendMode::Normal
-        && clip_mat.is_none()
         && render_context.cache_draws.is_empty()
         && draw_shapes_on_cpu(render_context.gc_context, render_context.renderer, target, &render_context.commands, dirty_region, quality != StageQuality::Low)
     {

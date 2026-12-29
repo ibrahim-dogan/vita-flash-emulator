@@ -24,6 +24,36 @@ pub struct BitmapCacheEntry {
     pub filters: Vec<Filter>,
 }
 
+/// RuffleVita: a shape for the CPU to draw.
+#[derive(Clone, Debug, Default)]
+pub struct CpuTriangles {
+    pub triangles: Vec<CpuTriangle>,
+    pub gradients: Vec<CpuGradient>,
+}
+
+#[derive(Clone, Debug)]
+pub struct CpuTriangle {
+    /// In pixels.
+    pub corners: [[f32; 2]; 3],
+    /// Premultiplied RGBA (little endian).
+    pub color: u32,
+    /// Index of the gradient that is used instead of `color`.
+    pub gradient: Option<u16>,
+}
+
+#[derive(Clone, Debug)]
+pub struct CpuGradient {
+    /// Premultiplied RGBA (little endian).
+    pub ramp: Box<[u32; 256]>,
+    /// `u = m[0] * x + m[1] * y + m[2]`, `v = m[3] * x + m[4] * y + m[5]`.
+    pub matrix: [f32; 6],
+    /// 0 linear, 1 radial, 2 focal.
+    pub kind: u8,
+    /// 0 pad, 1 repeat, 2 reflect.
+    pub repeat: u8,
+    pub focal_point: f32,
+}
+
 pub trait RenderBackend: Any {
     fn viewport_dimensions(&self) -> ViewportDimensions;
     // Do not call this method directly - use `player.set_viewport_dimensions`,
@@ -95,14 +125,14 @@ pub trait RenderBackend: Any {
         true
     }
 
-    /// RuffleVita: adds the triangles of `shape` to `out`, in pixels and with
-    /// premultiplied RGBA colours, in drawing order. `false` if it has anything
-    /// but solid colours, or more triangles than are worth drawing on the CPU.
-    fn rv_solid_triangles(
+    /// RuffleVita: adds the triangles of `shape` to `out`, in drawing order.
+    /// `false` if it has bitmap fills, or more triangles than are worth drawing
+    /// on the CPU.
+    fn rv_cpu_triangles(
         &self,
         _shape: &ShapeHandle,
         _transform: &crate::transform::Transform,
-        _out: &mut Vec<([[f32; 2]; 3], u32)>,
+        _out: &mut CpuTriangles,
     ) -> bool {
         false
     }

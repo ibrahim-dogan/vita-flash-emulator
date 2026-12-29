@@ -3,6 +3,8 @@
 //! Games that paint their screen with `copyPixels` and turn some sprites with
 //! `draw` had the whole buffer sent to the GPU and read back for each of them.
 
+use ruffle_render::backend::{CpuGradient, CpuTriangle, CpuTriangles};
+
 /// The affine part of a matrix, in pixels: `x' = a x + c y + tx`.
 #[derive(Clone, Copy, Debug)]
 pub struct Affine {
@@ -194,21 +196,62 @@ fn fill_row(dest: &mut [u32], color: u32, opaque: bool) {
     }
 }
 
-/// Fills triangles, each with its (premultiplied) colour, inside `region` of
-/// `dest`. Like the GPU, a pixel is drawn if its middle is in the triangle, and
-/// one on the edge between two triangles only once.
+/// The colour of the ramp at `u`, `v`, as in `gradient.frag`.
+#[inline(always)]
+fn gradient_color(gradient: &CpuGradient, u: f32, v: f32) -> u32 {
+    let t = match gradient.kind {
+        0 => u,
+        1 => {
+            let (x, y) = (u * 2.0 - 1.0, v * 2.0 - 1.0);
+            (x * x + y * y).sqrt()
+        }
+        _ => {
+            let focal = gradient.focal_point;
+            let (x, y) = (focal - (u * 2.0 - 1.0), -(v * 2.0 - 1.0));
+            let l = (x * x + y * y).sqrt().max(0.00001);
+            let (x, y) = (x / l, y / l);
+            l / ((1.0 - focal * focal * y * y).max(0.0).sqrt() + focal * x)
+        }
+    };
+    let t = match gradient.repeat {
+        0 => t.clamp(0.0, 1.0),
+        1 => t - t.floor(),
+        _ => 1.0 - ((t - (t * 0.5).floor() * 2.0) - 1.0).abs(),
+    };
+    // (NaN becomes 0.)
+    gradient.ramp[((t * 255.0 + 0.5) as usize).min(255)]
+}
+
+fn gradient_row(dest: &mut [u32], x: usize, y: usize, gradient: &CpuGradient, buffer: &mut Vec<u32>, opaque: bool) {
+    let m = &gradient.matrix;
+    let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+    let (u, v) = (m[0] * px + m[1] * py + m[2], m[3] * px + m[4] * py + m[5]);
+    if gradient.kind == 0 && (m[0] * dest.len() as f32).abs() < 1.0 / 1024.0 {
+        fill_row(dest, gradient_color(gradient, u, v), opaque);
+        return;
+    }
+    buffer.clear();
+    buffer.extend((0..dest.len()).map(|i| gradient_color(gradient, u + m[0] * i as f32, v + m[3] * i as f32)));
+    over_row(dest, buffer, opaque);
+}
+
+/// Fills triangles inside `region` of `dest`. Like the GPU, a pixel is drawn if
+/// its middle is in the triangle, and one on the edge between two triangles
+/// only once.
 pub fn fill_triangles(
     dest: &mut [u32],
     dest_width: usize,
     region: (usize, usize, usize, usize),
-    triangles: &[([[f32; 2]; 3], u32)],
+    shape: &CpuTriangles,
     opaque: bool,
 ) {
     let (x0, y0, x1, y1) = region;
+    let mut buffer = vec![];
     // The first pixel whose middle isn't before `v`.
     let first = |v: f64, from: usize, to: usize| (v - 0.5).ceil().clamp(from as f64, to as f64) as usize;
-    for (corners, color) in triangles {
-        if *color == 0 || corners.iter().flatten().any(|v| !v.is_finite()) {
+    for CpuTriangle { corners, color, gradient } in &shape.triangles {
+        let gradient = gradient.map(|i| &shape.gradients[usize::from(i)]);
+        if (*color == 0 && gradient.is_none()) || corners.iter().flatten().any(|v| !v.is_finite()) {
             continue;
         }
         // From top to bottom, so that both triangles at an edge get the same
@@ -224,7 +267,14 @@ pub fn fill_triangles(
             let short = if row < turn { at(top, middle, y) } else { at(middle, bottom, y) };
             let short = first(short, x0, x1);
             let (from, to) = (long.min(short), long.max(short));
-            fill_row(&mut dest[row * dest_width + from..row * dest_width + to], *color, opaque);
+            if from == to {
+                continue;
+            }
+            let dest = &mut dest[row * dest_width + from..row * dest_width + to];
+            match gradient {
+                Some(gradient) => gradient_row(dest, from, row, gradient, &mut buffer, opaque),
+                None => fill_row(dest, *color, opaque),
+            }
         }
     }
 }
@@ -234,7 +284,7 @@ pub fn fill_triangles_smooth(
     dest: &mut [u32],
     dest_width: usize,
     region: (usize, usize, usize, usize),
-    triangles: &mut [([[f32; 2]; 3], u32)],
+    shape: &mut CpuTriangles,
     opaque: bool,
 ) {
     let (x0, y0, x1, y1) = region;
@@ -242,13 +292,18 @@ pub fn fill_triangles_smooth(
     if width == 0 || height == 0 {
         return;
     }
-    for [x, y] in triangles.iter_mut().flat_map(|(corners, _)| corners) {
+    for [x, y] in shape.triangles.iter_mut().flat_map(|t| &mut t.corners) {
         *x = (*x - x0 as f32) * 2.0;
         *y = (*y - y0 as f32) * 2.0;
     }
+    for CpuGradient { matrix: m, .. } in &mut shape.gradients {
+        for m in m.as_chunks_mut::<3>().0 {
+            *m = [m[0] * 0.5, m[1] * 0.5, m[2] + m[0] * x0 as f32 + m[1] * y0 as f32];
+        }
+    }
     let wide = width * 2;
     let mut large = vec![0u32; wide * height * 2];
-    fill_triangles(&mut large, wide, (0, 0, wide, height * 2), triangles, false);
+    fill_triangles(&mut large, wide, (0, 0, wide, height * 2), shape, false);
     let mut row = vec![0u32; width];
     for (y, rows) in large.chunks_exact(wide * 2).enumerate() {
         let (upper, lower) = rows.split_at(wide);
@@ -262,9 +317,115 @@ pub fn fill_triangles_smooth(
     }
 }
 
+/// `x * y / 255`, rounded, for bytes.
+#[inline(always)]
+fn mul(x: u32, y: u32) -> u32 {
+    (x * y + 128) * 257 >> 16
+}
+
+/// A row with `BlendMode::Screen` or else `Multiply`, as the GPU does it:
+/// `s + d * (1 - s)`, and `s * d + d * (1 - sa)`.
+pub fn blend_row(dest: &mut [u32], source: &[u32], screen: bool, opaque: bool) {
+    let force = if opaque { 0xff00_0000 } else { 0 };
+    macro_rules! row {
+        ($channel:expr) => {
+            for (d, s) in dest.iter_mut().zip(source) {
+                let (old, new) = (*d, *s);
+                let keep = 255 - (new >> 24);
+                let channel = |shift: u32| $channel((new >> shift) & 255, (old >> shift) & 255, keep) << shift;
+                let alpha = (new >> 24) + mul(old >> 24, keep);
+                *d = channel(0) | channel(8) | channel(16) | alpha << 24 | force;
+            }
+        };
+    }
+    if screen {
+        row!(|s: u32, d: u32, _| s + mul(d, 255 - s));
+    } else {
+        // (Never more than 255 for premultiplied colours.)
+        row!(|s: u32, d: u32, keep: u32| mul(d, (s + keep).min(255)));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn solid(triangles: &[([[f32; 2]; 3], u32)]) -> CpuTriangles {
+        let triangles = triangles.iter().map(|&(corners, color)| CpuTriangle { corners, color, gradient: None }).collect();
+        CpuTriangles { triangles, gradients: vec![] }
+    }
+
+    #[test]
+    fn blends_like_the_formula() {
+        let mut seed = 3u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(0x915f_77f5).wrapping_add(12345);
+            seed ^ (seed >> 15)
+        };
+        for i in 0..300_000 {
+            let (d, a) = (next(), next() >> 24);
+            let s = [0, 8, 16].iter().fold(a << 24, |s, shift| s | (next() >> 24).min(a) << shift);
+            for screen in [false, true] {
+                let mut row = [d];
+                blend_row(&mut row, &[s], screen, i % 2 == 0);
+                for shift in [0, 8, 16, 24] {
+                    let of = |v: u32| f64::from((v >> shift) & 255) / 255.0;
+                    let (sc, dc, sa) = (of(s), of(d), f64::from(a) / 255.0);
+                    let want = match (shift, screen) {
+                        (24, _) if i % 2 == 0 => 1.0,
+                        (24, _) => sc + dc * (1.0 - sa),
+                        (_, true) => sc + dc * (1.0 - sc),
+                        _ => sc * dc + dc * (1.0 - sa),
+                    };
+                    assert!((of(row[0]) - want).abs() * 255.0 < 0.51, "{d:x} {s:x} {screen}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gradients() {
+        let ramp: Box<[u32; 256]> = Box::new(std::array::from_fn(|i| 0xff00_0000 | i as u32));
+        let square = |gradient: CpuGradient| CpuTriangles {
+            triangles: [[[0.0, 0.0], [64.0, 0.0], [0.0, 64.0]], [[64.0, 64.0], [64.0, 0.0], [0.0, 64.0]]]
+                .map(|corners| CpuTriangle { corners, color: 0, gradient: Some(0) })
+                .to_vec(),
+            gradients: vec![gradient],
+        };
+        let scale = 1.0 / 64.0;
+        let linear = CpuGradient { ramp, matrix: [scale, 0.0, 0.0, 0.0, scale, 0.0], kind: 0, repeat: 0, focal_point: 0.0 };
+        for (kind, repeat, turned) in [(0, 0, false), (0, 0, true), (0, 1, false), (0, 2, false), (1, 0, false), (2, 0, false)] {
+            let mut gradient = CpuGradient { kind, repeat, ..linear.clone() };
+            if turned {
+                gradient.matrix = [0.0, scale, 0.0, scale, 0.0, 0.0];
+            }
+            if repeat != 0 {
+                gradient.matrix[0] *= 3.0;
+            }
+            let mut dest = vec![0u32; 64 * 64];
+            fill_triangles(&mut dest, 64, (0, 0, 64, 64), &square(gradient.clone()), false);
+            let mut soft = vec![0u32; 64 * 64];
+            fill_triangles_smooth(&mut soft, 64, (0, 0, 64, 64), &mut square(gradient), false);
+            for y in 0..64 {
+                for x in 0..64 {
+                    let (u, v) = ((x as f32 + 0.5) / 64.0, (y as f32 + 0.5) / 64.0);
+                    let r = ((u * 2.0 - 1.0).powi(2) + (v * 2.0 - 1.0).powi(2)).sqrt().min(1.0);
+                    let want = match (kind, repeat) {
+                        (0, 0) if turned => v,
+                        (0, 0) => u,
+                        (0, 1) => (u * 3.0).fract(),
+                        (0, _) => 1.0 - ((u * 3.0) % 2.0 - 1.0).abs(),
+                        _ => r,
+                    } * 255.0;
+                    let got = dest[y * 64 + x];
+                    assert!(got >= 0xff00_0000 && ((got & 255) as f32 - want).abs() < 1.1, "{kind} {repeat} {x} {y} {got:x} {want}");
+                    let jump = repeat == 1 && !(8.0..247.0).contains(&want);
+                    let got = soft[y * 64 + x];
+                    assert!(jump || ((got & 255) as f32 - want).abs() < 7.0, "soft {kind} {repeat} {x} {y} {got:x} {want}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn triangles_share_edges() {
@@ -277,7 +438,7 @@ mod tests {
         };
         let fan: Vec<_> = (0..50).map(|i| ([[40.0, 40.0], circle(i), circle((i + 1) % 50)], color)).collect();
         let mut dest = vec![0u32; 80 * 80];
-        fill_triangles(&mut dest, 80, (0, 0, 80, 80), &fan, false);
+        fill_triangles(&mut dest, 80, (0, 0, 80, 80), &solid(&fan), false);
         assert!(dest.iter().all(|&p| p == 0 || p == color));
         let drawn = dest.iter().filter(|&&p| p != 0).count() as f32;
         assert!((drawn - 30.7 * 30.7 * std::f32::consts::PI).abs() < 40.0, "{drawn}");
@@ -296,7 +457,7 @@ mod tests {
             }
         }
         let mut dest = vec![0u32; 80 * 80];
-        fill_triangles(&mut dest, 80, (5, 5, 60, 50), &grid, false);
+        fill_triangles(&mut dest, 80, (5, 5, 60, 50), &solid(&grid), false);
         for y in 0..80 {
             for x in 0..80 {
                 let inside = (5..60).contains(&x) && (5..50).contains(&y);
@@ -311,7 +472,7 @@ mod tests {
         let color = 0xff10_20f0;
         let square = [([[3.0, 2.0], [7.5, 2.0], [3.0, 6.0]], color), ([[7.5, 2.0], [7.5, 6.0], [3.0, 6.0]], color)];
         let mut dest = vec![0u32; 100];
-        fill_triangles_smooth(&mut dest, 10, (1, 1, 9, 9), &mut square.clone(), false);
+        fill_triangles_smooth(&mut dest, 10, (1, 1, 9, 9), &mut solid(&square), false);
         for y in 0..10 {
             for x in 0..10 {
                 let want = match (x, y) {
@@ -330,7 +491,7 @@ mod tests {
         for i in 0..odd.len().pow(3) {
             let v = |n: usize| odd[(i * 7 + n * 5 + i / 9 * n) % odd.len()];
             let mut dest = vec![0u32; 100];
-            fill_triangles(&mut dest, 10, (1, 2, 9, 8), &[([[v(0), v(1)], [v(2), v(3)], [v(4), v(5)]], !0)], true);
+            fill_triangles(&mut dest, 10, (1, 2, 9, 8), &solid(&[([[v(0), v(1)], [v(2), v(3)], [v(4), v(5)]], !0)]), true);
         }
     }
 
