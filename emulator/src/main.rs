@@ -1051,6 +1051,12 @@ impl App {
             self.keys_found(&key, keys);
             return;
         }
+        if ruffle_core::STAGE3D_REFUSED.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            self.toast = Some(
+                Toast::new(Tone::Problem, "This game needs Stage3D")
+                    .body("Its 3D graphics don't work in RuffleVita, so the screen may stay empty"),
+            );
+        }
         let missing = session.take_missing();
         if !missing.is_empty() {
             tracing::warn!("{} asked for missing files: {missing:?}", session.key);

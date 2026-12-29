@@ -24,6 +24,10 @@ pub mod rv_lenient;
 pub mod rv_stack;
 pub use rv_prof;
 
+/// RuffleVita: set when a game asked for Stage3D and didn't get it.
+pub static STAGE3D_REFUSED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// RuffleVita: an `rv_prof` zone that only exists in profiling builds
 /// (`rv_prof_ops`), for hot paths where even a few stores matter.
 macro_rules! rv_deep_zone {

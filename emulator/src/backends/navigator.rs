@@ -225,8 +225,14 @@ impl SuccessResponse for LocalResponse {
 /// Ads, visitor counters and score services. Most are gone, and games do without
 /// them, so nobody has to look for their files.
 fn is_ad_or_counter(url: &Url) -> bool {
-    const HOSTS: [&str; 6] =
-        ["mochiads.com", "mochibot.com", "google-analytics.com", "cpmstar.com", "doubleclick.net", "googlesyndication.com"];
+    // A script that runs on the game's server: nothing to copy.
+    const SCRIPTS: [&str; 7] = ["php", "asp", "aspx", "jsp", "cgi", "cfm", "pl"];
+    let name = url.path().rsplit('/').next().unwrap_or_default();
+    if name.rsplit_once('.').is_some_and(|(_, e)| SCRIPTS.iter().any(|s| e.eq_ignore_ascii_case(s))) {
+        return true;
+    }
+    const HOSTS: [&str; 7] =
+        ["agi.armorgames.com", "mochiads.com", "mochibot.com", "google-analytics.com", "cpmstar.com", "doubleclick.net", "googlesyndication.com"];
     url.host_str().is_some_and(|host| {
         HOSTS.iter().any(|h| host.strip_suffix(h).is_some_and(|sub| sub.is_empty() || sub.ends_with('.')))
     })

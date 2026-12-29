@@ -2,6 +2,7 @@ use crate::avm2::globals::methods::flash_events_event_dispatcher as event_dispat
 use crate::avm2::object::{Context3DObject, EventObject};
 use crate::avm2::parameters::ParametersExt;
 use crate::avm2::{Activation, Error, Value};
+use crate::string::AvmString;
 use ruffle_render::backend::Context3DProfile;
 
 const PROFILES_HIGH_TO_LOW: &[(&[u8], Context3DProfile)] = [
@@ -54,7 +55,35 @@ pub fn request_context3d_internal<'gc>(
         .unwrap();
 
     if this_stage3d.context3d().is_none() {
-        let context = activation.context.renderer.create_context3d(profile)?;
+        // RuffleVita: like Flash without a GPU it can use, tell the game, which
+        // may have another way to draw. Remember it to tell the player, too.
+        let context = match activation.context.renderer.create_context3d(profile) {
+            Ok(context) => context,
+            Err(error) => {
+                tracing::warn!("No Context3D: {error}");
+                crate::STAGE3D_REFUSED.store(true, std::sync::atomic::Ordering::Relaxed);
+                let class = activation.avm2().classes().errorevent;
+                let text = "Error #3702: Context3D not available.";
+                let text = AvmString::new_utf8(activation.gc(), text);
+                let event = EventObject::from_class_and_args(
+                    activation,
+                    class,
+                    &[
+                        AvmString::new_utf8(activation.gc(), "error").into(),
+                        false.into(),
+                        false.into(),
+                        text.into(),
+                        3702.into(),
+                    ],
+                );
+                this.call_method(
+                    event_dispatcher_methods::DISPATCH_EVENT,
+                    &[event.into()],
+                    activation,
+                )?;
+                return Ok(Value::Undefined);
+            }
+        };
         let context3d_obj = Context3DObject::from_context(activation, context, this_stage3d);
         this_stage3d.set_context3d(Some(context3d_obj), activation.gc());
 
