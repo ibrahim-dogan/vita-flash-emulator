@@ -2538,6 +2538,21 @@ impl Player {
         }
     }
 
+    /// RuffleVita: makes the collector do a bit more in the coming frame than it
+    /// would by itself, whether it sleeps or not: called for each frame, it goes
+    /// through everything once in `frames` frames or a bit more. It counts only
+    /// its own objects, not the pixels and lists that they hold, so it doesn't
+    /// notice when those fill the memory. Returns whether it's at work.
+    pub fn collect_gradually(&mut self, frames: usize) -> bool {
+        let Ok(arena) = self.gc_arena.try_borrow() else {
+            return true;
+        };
+        let metrics = arena.metrics();
+        // Half of the objects' size until it wakes, about as much to finish.
+        metrics.add_debt(metrics.total_gc_allocation() / frames.max(1) + 1);
+        arena.collection_phase() != gc_arena::arena::CollectionPhase::Sleeping
+    }
+
     /// RuffleVita: whether all of the root movie's frames can be shown.
     pub fn is_movie_loaded(&mut self) -> bool {
         self.mutate_with_update_context(|context| {

@@ -51,6 +51,18 @@ struct RearTouch {
     travel: f32,
 }
 
+/// Over about how many frames the garbage is collected when memory fills up.
+const COLLECT_FRAMES: usize = 128;
+
+/// How far collecting the garbage bit by bit is.
+#[derive(Clone, Copy, PartialEq)]
+enum Collecting {
+    No,
+    /// The collector still sleeps.
+    Waking,
+    Working,
+}
+
 pub struct Session {
     pub key: String,
     pub name: String,
@@ -101,6 +113,10 @@ pub struct Session {
     last_autosave: Instant,
     /// The heap use (bytes) at which unused objects are freed at once.
     collect_at: usize,
+    /// The heap's size from which on the garbage is collected bit by bit, and
+    /// how far that is.
+    collect_gradually_at: usize,
+    collecting: Collecting,
     pub fps: f32,
     perf: PerfTotals,
     /// Per-frame breakdown shown under the FPS counter.
@@ -224,6 +240,8 @@ impl Session {
             game_fps: 0.0,
             target_fps: 30.0,
             collect_at: 0,
+            collect_gradually_at: 0,
+            collecting: Collecting::No,
             web,
             speeds: (0, 0.0),
             frames_run_then: 0,
@@ -610,8 +628,26 @@ impl Session {
             panic!("RUFFLEVITA_TEST_PANIC at frame {}", self.frames);
         }
         player.tick(dt);
+        if self.collecting != Collecting::No {
+            let working = player.collect_gradually(COLLECT_FRAMES);
+            self.collecting = match self.collecting {
+                Collecting::Waking if !working => Collecting::Waking,
+                Collecting::Working if !working => Collecting::No,
+                _ => Collecting::Working,
+            };
+            if self.collecting == Collecting::No {
+                if let Some((left, size)) = crate::platform::heap() {
+                    self.collect_gradually_at = left + (size.saturating_sub(left) / 6).clamp(4 << 20, 16 << 20);
+                }
+            }
+        }
         if self.frames % 8 == 0 {
             if let Some((used, size)) = crate::platform::heap() {
+                // Filling up: collect the garbage over many frames, so that the
+                // game needn't stand still for it later.
+                if self.collecting == Collecting::No && used >= self.collect_gradually_at.max(size / 100 * 75) {
+                    self.collecting = Collecting::Waking;
+                }
                 // Nearly full: free what the game no longer uses before memory
                 // runs out, and again after each further few MB. Not earlier,
                 // as the game stands still meanwhile.
@@ -619,6 +655,8 @@ impl Session {
                     let start = Instant::now();
                     player.collect_garbage();
                     let left = crate::platform::heap().map_or(used, |(left, _)| left);
+                    self.collecting = Collecting::No;
+                    self.collect_gradually_at = left + (4 << 20);
                     self.collect_at = left + (size.saturating_sub(left) / 3).clamp(2 << 20, 16 << 20);
                     tracing::info!(
                         "heap {} of {} MB: freed {} MB in {} ms",
