@@ -13,6 +13,7 @@ mod backends;
 mod bubble;
 mod catalog;
 mod config;
+mod event_queue;
 mod fetcher;
 mod input;
 mod keys;

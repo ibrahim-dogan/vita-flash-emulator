@@ -336,6 +336,9 @@ pub struct Player {
     input: InputManager,
 
     mouse_in_stage: bool,
+
+    /// RuffleVita
+    frames_run: u64,
     mouse_position: Point<Twips>,
 
     /// The current mouse cursor icon.
@@ -616,6 +619,11 @@ impl Player {
 
     pub fn mouse_in_stage(&self) -> bool {
         self.mouse_in_stage
+    }
+
+    /// RuffleVita: how many frames were run, of any movie.
+    pub fn frames_run(&self) -> u64 {
+        self.frames_run
     }
 
     pub fn set_mouse_in_stage(&mut self, is_in: bool) {
@@ -2012,6 +2020,7 @@ impl Player {
     pub fn run_frame(&mut self) {
         let _zone = crate::rv_prof::zone(crate::rv_prof::Zone::RunFrame);
         crate::rv_lenient::new_frame();
+        self.frames_run += 1;
         crate::bitmap::bitmap_data::new_frame();
         let frame_time = self.frame_time(750_000_000.0);
         let frame_time = Duration::from_nanos(frame_time as u64);
@@ -3083,6 +3092,7 @@ impl PlayerBuilder {
                 // Input
                 input: InputManager::new(self.gamepad_button_mapping),
                 mouse_in_stage: true,
+                frames_run: 0,
                 mouse_position: Point::ZERO,
                 mouse_cursor: MouseCursor::Arrow,
                 mouse_cursor_needs_check: false,

@@ -57,7 +57,7 @@ pub struct Session {
     executor: NullExecutor,
     movie_size: (f32, f32),
     last_tick: Instant,
-    pending: Vec<PlayerEvent>,
+    events: crate::event_queue::EventQueue,
 
     key_counts: HashMap<u16, u32>,
     /// Action started by each button while in-game, released on button up.
@@ -168,7 +168,7 @@ impl Session {
             executor,
             movie_size,
             last_tick: now,
-            pending: Vec::new(),
+            events: Default::default(),
             key_counts: HashMap::new(),
             active: [None; 12],
             stick_keys: [[None; 4]; 2],
@@ -239,7 +239,7 @@ impl Session {
     // --------------------------------------------------------------- input
 
     fn send(&mut self, ev: PlayerEvent) {
-        self.pending.push(ev);
+        self.events.push(ev);
     }
 
     fn press_key(&mut self, k: u16) {
@@ -468,10 +468,11 @@ impl Session {
         self.front_finger = None;
         self.rear = None;
         self.mouse_release(MOUSE_FROM_TOUCH | MOUSE_FROM_BUTTON);
-        self.flush_events();
+        self.flush_events(true);
     }
 
-    fn flush_events(&mut self) {
+    /// `all`: also those that would wait for the game's next frame.
+    fn flush_events(&mut self, all: bool) {
         // Timedemo: idle by game frames (5 s at 30 fps), not wall time, so
         // the run is the same however fast it goes.
         let recent = match self.bench {
@@ -482,7 +483,7 @@ impl Session {
         let mut player = self.player.lock().unwrap();
         // Set before handling events so the first click after idling still hits.
         player.set_mouse_in_stage(mouse_active);
-        for ev in self.pending.drain(..) {
+        for ev in self.events.take(player.frames_run(), all) {
             player.handle_event(ev);
         }
     }
@@ -508,7 +509,7 @@ impl Session {
         let _zone = ruffle_core::rv_prof::zone(ruffle_core::rv_prof::Zone::Tick);
         {
             let _zone = ruffle_core::rv_prof::zone(ruffle_core::rv_prof::Zone::Input);
-            self.flush_events();
+            self.flush_events(false);
         }
         let now = Instant::now();
         // Clamp long gaps (loading, suspend) so the game doesn't fast-forward.
