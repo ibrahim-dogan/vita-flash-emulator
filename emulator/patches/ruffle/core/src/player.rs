@@ -2523,6 +2523,20 @@ impl Player {
         rval
     }
 
+    /// RuffleVita: frees everything the game no longer uses, now. The collector
+    /// otherwise lets the heap grow by half before it starts again, and doesn't
+    /// know when memory runs out. Takes as long as many frames.
+    pub fn collect_garbage(&mut self) {
+        // (Not while a script runs: then the arena is borrowed.)
+        if let Ok(mut arena) = self.gc_arena.try_borrow_mut() {
+            // Finishing a cycle under way keeps what died since it began.
+            if arena.collection_phase() != gc_arena::arena::CollectionPhase::Sleeping {
+                arena.finish_cycle();
+            }
+            arena.finish_cycle();
+        }
+    }
+
     pub fn flush_shared_objects(&mut self) {
         self.update(|context| {
             if let Some(mut avm1_activation) =

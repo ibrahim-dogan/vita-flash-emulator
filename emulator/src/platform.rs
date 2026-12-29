@@ -329,30 +329,53 @@ pub fn local_time() -> (u32, u32) {
     }
 }
 
+#[cfg(target_os = "vita")]
+fn heap_used() -> usize {
+    #[repr(C)]
+    struct Mallinfo {
+        arena: usize,
+        ordblks: usize,
+        smblks: usize,
+        hblks: usize,
+        hblkhd: usize,
+        usmblks: usize,
+        fsmblks: usize,
+        uordblks: usize,
+        fordblks: usize,
+        keepcost: usize,
+    }
+    unsafe extern "C" {
+        fn mallinfo() -> Mallinfo;
+    }
+    unsafe { mallinfo().uordblks }
+}
+
+/// Bytes in use of the heap, and its size, where it has one.
+pub fn heap() -> Option<(usize, usize)> {
+    #[cfg(target_os = "vita")]
+    {
+        Some((heap_used(), crate::NEWLIB_HEAP_SIZE_USER as usize))
+    }
+    #[cfg(all(not(target_os = "vita"), feature = "heapcount"))]
+    {
+        heapcount::limited()
+    }
+    #[cfg(all(not(target_os = "vita"), not(feature = "heapcount")))]
+    {
+        None
+    }
+}
+
 /// Free GPU memory and used heap in MiB, for the performance overlay:
 /// "VRAM x · RAM x · PHY x free · heap x/240".
 pub fn memory_summary() -> Option<String> {
     #[cfg(target_os = "vita")]
     unsafe {
-        #[repr(C)]
-        struct Mallinfo {
-            arena: usize,
-            ordblks: usize,
-            smblks: usize,
-            hblks: usize,
-            hblkhd: usize,
-            usmblks: usize,
-            fsmblks: usize,
-            uordblks: usize,
-            fordblks: usize,
-            keepcost: usize,
-        }
         unsafe extern "C" {
             fn vglMemFree(kind: i32) -> usize;
-            fn mallinfo() -> Mallinfo;
         }
         const MIB: usize = 1024 * 1024;
-        let heap = mallinfo().uordblks / MIB;
+        let heap = heap_used() / MIB;
         let total = crate::NEWLIB_HEAP_SIZE_USER as usize / MIB;
         Some(format!(
             "VRAM {} \u{b7} RAM {} \u{b7} PHY {} free \u{b7} heap {heap}/{total} MB",
@@ -419,6 +442,12 @@ pub mod heapcount {
             }
             q
         }
+    }
+
+    /// (used, limit) in bytes, with a limit set.
+    pub fn limited() -> Option<(usize, usize)> {
+        let limit = LIMIT.load(Ordering::Relaxed);
+        (limit != usize::MAX).then(|| (NOW.load(Ordering::Relaxed), limit))
     }
 
     /// (current, peak) in MB.

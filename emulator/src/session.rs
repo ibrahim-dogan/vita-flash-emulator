@@ -99,6 +99,8 @@ pub struct Session {
     /// autosave (games that save on exit still persist if the Vita is powered
     /// off or crashes mid-game).
     last_autosave: Instant,
+    /// The heap use (bytes) at which unused objects are freed at once.
+    collect_at: usize,
     pub fps: f32,
     perf: PerfTotals,
     /// Per-frame breakdown shown under the FPS counter.
@@ -216,6 +218,7 @@ impl Session {
             fps_frames: 0,
             game_fps: 0.0,
             target_fps: 30.0,
+            collect_at: 0,
             speeds: (0, 0.0),
             frames_run_then: 0,
             frame_times: [0.0; FRAME_TIMES],
@@ -599,6 +602,26 @@ impl Session {
             panic!("RUFFLEVITA_TEST_PANIC at frame {}", self.frames);
         }
         player.tick(dt);
+        if self.frames % 8 == 0 {
+            if let Some((used, size)) = crate::platform::heap() {
+                // Nearly full: free what the game no longer uses before memory
+                // runs out, and again after each further few MB. Not earlier,
+                // as the game stands still meanwhile.
+                if used >= self.collect_at.max(size / 100 * 88) {
+                    let start = Instant::now();
+                    player.collect_garbage();
+                    let left = crate::platform::heap().map_or(used, |(left, _)| left);
+                    self.collect_at = left + (size.saturating_sub(left) / 3).clamp(2 << 20, 16 << 20);
+                    tracing::info!(
+                        "heap {} of {} MB: freed {} MB in {} ms",
+                        used >> 20,
+                        size >> 20,
+                        used.saturating_sub(left) >> 20,
+                        start.elapsed().as_millis()
+                    );
+                }
+            }
+        }
         let (frames_run, rate) = (player.frames_run(), player.frame_rate() as f32);
         // Periodic autosave: write shared objects to disk every 30 s so a
         // power-off or crash mid-game keeps progress, even for games that only
