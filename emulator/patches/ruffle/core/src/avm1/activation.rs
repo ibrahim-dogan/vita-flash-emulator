@@ -508,6 +508,20 @@ impl<'a, 'gc> Activation<'a, 'gc> {
                 Action::WaitForFrame(_) | Action::WaitForFrame2(_) => {
                     return Ok(CachedFlow::Resume(code.start + action.pos as usize));
                 }
+                // The commonest, without copying the action first.
+                Action::GetMember => self.action_get_member(),
+                Action::GetVariable => self.action_get_variable(),
+                Action::SetMember => self.action_set_member(),
+                Action::SetVariable => self.action_set_variable(),
+                Action::Pop => self.action_pop(),
+                Action::Not => self.action_not(),
+                Action::Add2 => self.action_add_2(),
+                Action::Subtract => self.action_subtract(),
+                Action::Multiply => self.action_multiply(),
+                Action::Less2 => self.action_less_2(),
+                Action::Equals2 => self.action_equals_2(),
+                Action::CallMethod => self.action_call_method(),
+                Action::CallFunction => self.action_call_function(),
                 other => self.execute_action(other.clone(), code, &mut no_reader),
             };
             match control? {

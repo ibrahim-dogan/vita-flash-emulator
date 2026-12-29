@@ -374,16 +374,21 @@ impl<'gc> Avm1<'gc> {
         self.registers = [Value::Undefined; 4];
     }
 
+    #[inline(always)]
     pub fn push(&mut self, value: Value<'gc>) {
         avm_debug!(self, "Stack push {}: {value:?}", self.stack.len());
         self.stack.push(value);
     }
 
+    #[inline(always)]
     pub fn pop(&mut self) -> Value<'gc> {
-        let value = self.stack.pop().unwrap_or_else(|| {
+        #[cold]
+        #[inline(never)]
+        fn underflow<'gc>() -> Value<'gc> {
             tracing::warn!("Avm1::pop: Stack underflow");
             Value::Undefined
-        });
+        }
+        let value = self.stack.pop().unwrap_or_else(underflow);
 
         avm_debug!(self, "Stack pop {}: {value:?}", self.stack.len());
 
