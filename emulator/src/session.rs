@@ -114,6 +114,20 @@ pub struct Session {
     missing: MissingFiles,
 }
 
+/// What a key does in a text field, besides typing.
+fn text_control(id: &str) -> Option<TextControlCode> {
+    Some(match id {
+        "Backspace" => TextControlCode::Backspace,
+        "Delete" => TextControlCode::Delete,
+        "Enter" => TextControlCode::Enter,
+        "Left" => TextControlCode::MoveLeft,
+        "Right" => TextControlCode::MoveRight,
+        "Home" => TextControlCode::MoveLeftLine,
+        "End" => TextControlCode::MoveRightLine,
+        _ => return None,
+    })
+}
+
 impl Session {
     /// The game's display tree as text (script `tree`).
     #[cfg_attr(target_os = "vita", allow(dead_code))]
@@ -278,6 +292,19 @@ impl Session {
             if let LogicalKey::Character(c) = info.logical {
                 self.send(PlayerEvent::TextInput { codepoint: c });
             }
+            // And it edits the text field it's typed into.
+            if let Some(code) = text_control(info.id) {
+                self.send(PlayerEvent::TextControl { code });
+            }
+        }
+    }
+
+    /// A key of the on-screen keyboard: down and up again.
+    fn tap_key(&mut self, k: u16) {
+        if !self.key_counts.contains_key(&k) {
+            let key = keys::get(k).descriptor();
+            self.send(PlayerEvent::KeyDown { key });
+            self.send(PlayerEvent::KeyUp { key });
         }
     }
 
@@ -378,10 +405,21 @@ impl Session {
             InputEvent::Touch(t) if self.profile.rear_touch => self.handle_rear(t.phase, t.finger, t.x, t.y),
             InputEvent::Text(s) => {
                 for codepoint in s.chars() {
+                    // Games that read the keys themselves have no text field.
+                    if let Some(k) = keys::typing(codepoint) {
+                        self.tap_key(k);
+                    }
                     self.send(PlayerEvent::TextInput { codepoint });
                 }
             }
-            InputEvent::Backspace => self.send(PlayerEvent::TextControl { code: TextControlCode::Backspace }),
+            InputEvent::Backspace => {
+                self.tap_key(keys::key("Backspace"));
+                self.send(PlayerEvent::TextControl { code: TextControlCode::Backspace });
+            }
+            InputEvent::Enter => {
+                self.tap_key(keys::key("Enter"));
+                self.send(PlayerEvent::TextControl { code: TextControlCode::Enter });
+            }
             _ => {}
         }
         Signal::None

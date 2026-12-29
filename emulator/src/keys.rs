@@ -131,6 +131,12 @@ pub fn get(index: u16) -> &'static KeyInfo {
     &KEYS[index as usize]
 }
 
+/// The key that types this character.
+pub fn typing(c: char) -> Option<u16> {
+    let c = LogicalKey::Character(c.to_ascii_lowercase());
+    KEYS.iter().position(|k| k.logical == c).map(|i| i as u16)
+}
+
 /// Shorthand for code that names keys it knows exist.
 pub fn key(id: &str) -> u16 {
     find(id).unwrap_or_else(|| panic!("unknown key id {id}"))
