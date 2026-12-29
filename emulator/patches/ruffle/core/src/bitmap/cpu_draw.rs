@@ -247,36 +247,93 @@ pub fn fill_triangles(
 ) {
     let (x0, y0, x1, y1) = region;
     let mut buffer = vec![];
-    // The first pixel whose middle isn't before `v`.
-    let first = |v: f64, from: usize, to: usize| (v - 0.5).ceil().clamp(from as f64, to as f64) as usize;
+    // The first row whose middle isn't before `v`.
+    // (Without `ceil`, which is a call on the Vita.)
+    let first = |v: f32| {
+        let v = (v.clamp(-32000.0, 32000.0) * 65536.0) as i32;
+        ((v + 0x7fff) >> 16).clamp(y0 as i32, y1 as i32) as usize
+    };
     for CpuTriangle { corners, color, gradient } in &shape.triangles {
         let gradient = gradient.map(|i| &shape.gradients[usize::from(i)]);
-        if (*color == 0 && gradient.is_none()) || corners.iter().flatten().any(|v| !v.is_finite()) {
+        // Neither infinite nor absurdly far away. As integers, because the
+        // Vita waits long for the outcome of comparing floats.
+        let far = corners.iter().flatten().any(|v| v.to_bits() & 0x7fff_ffff > 1e9f32.to_bits());
+        if (*color == 0 && gradient.is_none()) || far {
             continue;
         }
         // From top to bottom, so that both triangles at an edge get the same
         // numbers for it.
-        let mut p = corners.map(|[x, y]| [f64::from(x), f64::from(y)]);
-        p.sort_by(|a, b| a[1].total_cmp(&b[1]).then(a[0].total_cmp(&b[0])));
-        let [top, middle, bottom] = p;
-        let at = |a: [f64; 2], b: [f64; 2], y: f64| a[0] + (b[0] - a[0]) * ((y - a[1]) / (b[1] - a[1]));
-        let (start, turn, end) = (first(top[1], y0, y1), first(middle[1], y0, y1), first(bottom[1], y0, y1));
-        for row in start..end {
-            let y = row as f64 + 0.5;
-            let long = first(at(top, bottom, y), x0, x1);
-            let short = if row < turn { at(top, middle, y) } else { at(middle, bottom, y) };
-            let short = first(short, x0, x1);
-            let (from, to) = (long.min(short), long.max(short));
-            if from == to {
+        let [mut top, mut middle, mut bottom] = *corners;
+        let sort = |a: &mut [f32; 2], b: &mut [f32; 2]| {
+            if a[1].total_cmp(&b[1]).then(a[0].total_cmp(&b[0])).is_gt() {
+                std::mem::swap(a, b);
+            }
+        };
+        sort(&mut top, &mut middle);
+        sort(&mut middle, &mut bottom);
+        sort(&mut top, &mut middle);
+
+        let (start, end) = (first(top[1]), first(bottom[1]));
+        if start == end {
+            continue;
+        }
+        let turn = first(middle[1]);
+        let mut long = Edge::new(top, bottom, start);
+        for (rows, a, b) in [(start..turn, top, middle), (turn..end, middle, bottom)] {
+            if rows.is_empty() {
                 continue;
             }
-            let dest = &mut dest[row * dest_width + from..row * dest_width + to];
-            match gradient {
-                Some(gradient) => gradient_row(dest, from, row, gradient, &mut buffer, opaque),
-                None => fill_row(dest, *color, opaque),
+            let mut short = Edge::new(a, b, rows.start);
+            for row in rows {
+                let (one, other) = (long.next(x0, x1), short.next(x0, x1));
+                let (from, to) = (one.min(other), one.max(other));
+                if from == to {
+                    continue;
+                }
+                let dest = &mut dest[row * dest_width + from..row * dest_width + to];
+                match gradient {
+                    Some(gradient) => gradient_row(dest, from, row, gradient, &mut buffer, opaque),
+                    None => fill_row(dest, *color, opaque),
+                }
             }
         }
     }
+}
+
+/// An edge of a triangle, followed from row to row.
+struct Edge {
+    /// Where it crosses the middle of the row, in 1/2^32 pixels, moved so that
+    /// the whole part is the first pixel whose middle isn't before that.
+    x: i64,
+    step: i64,
+}
+
+impl Edge {
+    /// From `a` down to `b`, which have the middle of `row` between them.
+    #[inline(always)]
+    fn new(a: [f32; 2], b: [f32; 2], row: usize) -> Self {
+        let [ax, ay, bx, by] = [a[0], a[1], b[0], b[1]].map(f64::from);
+        let step = (bx - ax) / (by - ay);
+        let x = ax + step * (row as f64 + 0.5 - ay);
+        // (A step that is too big for this has no next row.)
+        Self { x: fixed(x - 0.5) + 0xffff_ffff, step: fixed(step) }
+    }
+
+    /// The first pixel in this row, from `x0` to `x1`. Goes to the next row.
+    #[inline(always)]
+    fn next(&mut self, x0: usize, x1: usize) -> usize {
+        let x = (self.x >> 32) as i32;
+        self.x = self.x.wrapping_add(self.step);
+        x.clamp(x0 as i32, x1 as i32) as usize
+    }
+}
+
+/// `v` in 1/2^32, rounded to 1/2^20. Converting to `i64` is a call on the Vita;
+/// adding this number leaves the result in the low bits instead.
+#[inline(always)]
+fn fixed(v: f64) -> i64 {
+    const MAGIC: f64 = (3u64 << 31) as f64;
+    ((v + MAGIC).to_bits() as i64).wrapping_sub(MAGIC.to_bits() as i64) << 12
 }
 
 /// `fill_triangles` with soft edges: at twice the size, then four pixels to one.
@@ -309,6 +366,10 @@ pub fn fill_triangles_smooth(
         let (upper, lower) = rows.split_at(wide);
         for ((out, a), b) in row.iter_mut().zip(upper.as_chunks::<2>().0).zip(lower.as_chunks::<2>().0) {
             const LANES: u32 = 0x00ff_00ff;
+            if a[0] | a[1] | b[0] | b[1] == 0 {
+                *out = 0;
+                continue;
+            }
             let sum = |shift: u32| [a[0], a[1], b[0], b[1]].iter().map(|p| (p >> shift) & LANES).sum::<u32>();
             let (rb, ga) = (sum(0) + 0x0002_0002, sum(8) + 0x0002_0002);
             *out = ((rb >> 2) & LANES) | (((ga >> 2) & LANES) << 8);

@@ -382,6 +382,35 @@ mod tests {
     }
 
     #[test]
+    fn displacement_edges() {
+        let line = |values: &[u8]| Picture {
+            width: values.len(),
+            height: 1,
+            pixels: values.iter().map(|v| [*v, 0, 0, 255]).collect(),
+        };
+        let reds = |mode, map: &[u8]| {
+            let filter = DisplacementMapFilter {
+                component_x: 1,
+                scale_x: 256.0,
+                color: swf::Color::from_rgba(0xff63_0000),
+                mode,
+                ..Default::default()
+            };
+            let moved = displace(&line(&[10, 20, 30]), &line(map), &filter, (0, 0), (3, 1));
+            moved.pixels.iter().map(|p| p[0]).collect::<Vec<_>>()
+        };
+        use DisplacementMapFilterMode::*;
+        // 128 stays, 129 is taken from the next pixel, 126 from two before.
+        assert_eq!(reds(Wrap, &[128, 128, 128]), [10, 20, 30]);
+        assert_eq!(reds(Wrap, &[129, 129, 129]), [20, 30, 10]);
+        assert_eq!(reds(Clamp, &[126, 126, 129]), [10, 10, 30]);
+        assert_eq!(reds(Ignore, &[126, 126, 126]), [10, 20, 10]);
+        assert_eq!(reds(Color, &[126, 129, 129]), [99, 30, 99]);
+        // Nothing moves where the map doesn't reach.
+        assert_eq!(reds(Wrap, &[129]), [20, 20, 30]);
+    }
+
+    #[test]
     fn blur_spreads_evenly() {
         let mut picture = one_dot();
         blur(&mut picture, 3, (3.0, 3.0), 1);
