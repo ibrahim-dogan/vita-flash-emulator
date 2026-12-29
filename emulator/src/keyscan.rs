@@ -24,7 +24,7 @@ use crate::keys;
 use crate::swfinfo::tags;
 
 /// Raise when the scan learns something new, so games are looked at again.
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 /// The keys a game uses, by their ids in [`keys::KEYS`].
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -121,13 +121,9 @@ impl GameKeys {
     }
 
     /// Points the controls of a game nobody has set up yet at the keys it
-    /// uses. Only buttons that would send a key the game ignores change.
+    /// uses. Only buttons that would send a key it doesn't seem to use change.
     /// Returns whether any did.
     pub fn suggest(&self, profile: &mut Profile) -> bool {
-        // With keys unknown, a button that looks useless may not be.
-        if self.open || self.sure.is_empty() {
-            return false;
-        }
         let before = profile.clone();
         let factory = Profile::default();
         let arrows = ARROWS.iter().any(|id| self.uses(id));
@@ -177,7 +173,9 @@ fn rank(id: &str) -> (u8, usize) {
     } else if let Some(i) = LAST.iter().position(|l| *l == id) {
         (2, i)
     } else {
-        (1, keys::find(id).unwrap_or(0) as usize)
+        // Letters before digits, which often pick a weapon or skip a level.
+        let digit = id.starts_with(|c: char| c.is_ascii_digit());
+        (1, keys::find(id).unwrap_or(0) as usize + if digit { 100 } else { 0 })
     }
 }
 
@@ -331,6 +329,8 @@ struct Scan {
     /// those a key was looked up with.
     values: BTreeMap<Vec<u8>, BTreeSet<i64>>,
     asked: BTreeSet<Vec<u8>>,
+    /// Which variables are set from which.
+    copies: BTreeMap<Vec<u8>, BTreeSet<Vec<u8>>>,
 }
 
 /// The strings the code around refers to by number.
@@ -354,9 +354,12 @@ enum Sym<'a> {
 
 /// What one AVM1 function (or frame script) compares.
 #[derive(Default)]
-struct Block {
+struct Block<'a> {
     reads_code: bool,
     numbers: Vec<i64>,
+    /// Variables and registers that hold `Key.getCode()`.
+    names: Vec<&'a SwfStr>,
+    registers: Vec<u8>,
 }
 
 impl Scan {
@@ -433,7 +436,7 @@ impl Scan {
         }
     }
 
-    fn actions<'a>(&mut self, code: &'a [u8], pool: &Pool<'a>, block: &mut Block, depth: u32) {
+    fn actions<'a>(&mut self, code: &'a [u8], pool: &Pool<'a>, block: &mut Block<'a>, depth: u32) {
         if depth > 16 {
             return;
         }
@@ -453,6 +456,7 @@ impl Scan {
                             Value::Float(f) if f.fract() == 0.0 => Sym::Num(f as i64),
                             Value::Double(d) if d.fract() == 0.0 => Sym::Num(d as i64),
                             Value::Str(s) => Sym::Str(s),
+                            Value::Register(r) if block.registers.contains(&r) => Sym::Code,
                             Value::ConstantPool(i) => pool.get(i as usize).map_or(Sym::Unknown, |s| Sym::Str(s)),
                             _ => Sym::Unknown,
                         });
@@ -461,6 +465,7 @@ impl Scan {
                 Op1::GetVariable => {
                     let v = match pop() {
                         Sym::Str(s) if is(s, "Key") => Sym::Key,
+                        Sym::Str(s) if block.names.contains(&s) => Sym::Code,
                         Sym::Str(s) => Sym::Var(s),
                         _ => Sym::Unknown,
                     };
@@ -479,12 +484,23 @@ impl Scan {
                 }
                 Op1::SetVariable | Op1::DefineLocal => {
                     let (value, name) = (pop(), pop());
+                    if let (Sym::Code, Sym::Str(name)) = (value, name) {
+                        block.names.push(name);
+                    }
                     self.assigned(name, value);
                 }
                 Op1::SetMember => {
                     let (value, name) = (pop(), pop());
                     pop();
                     self.assigned(name, value);
+                }
+                Op1::InitObject => {
+                    let n = if let Sym::Num(n) = pop() { n.clamp(0, 256) } else { 0 };
+                    for _ in 0..n {
+                        let (value, name) = (pop(), pop());
+                        self.assigned(name, value);
+                    }
+                    stack.push(Sym::Unknown);
                 }
                 Op1::CallMethod => {
                     let (name, object, count) = (pop(), pop(), pop());
@@ -521,7 +537,12 @@ impl Scan {
                     }
                     stack.push(Sym::Unknown);
                 }
-                Op1::StoreRegister(_) => {}
+                Op1::StoreRegister(to) => {
+                    block.registers.retain(|r| *r != to.register);
+                    if let Some(Sym::Code) = stack.last() {
+                        block.registers.push(to.register);
+                    }
+                }
                 // A function is a block of its own, but sees the same names.
                 Op1::DefineFunction(f) => {
                     self.script(f.actions, &pool, depth + 1);
@@ -548,19 +569,36 @@ impl Scan {
     }
 
     fn assigned(&mut self, name: Sym, value: Sym) {
-        if let (Sym::Str(name), Sym::Num(n)) = (name, value)
-            && from_code(n).is_some()
-        {
-            self.values.entry(lower(name)).or_default().insert(n);
+        match (name, value) {
+            (Sym::Str(name), Sym::Num(n)) if from_code(n).is_some() => {
+                self.values.entry(lower(name)).or_default().insert(n);
+            }
+            (Sym::Str(name), Sym::Var(from)) if !name.as_bytes().eq_ignore_ascii_case(from.as_bytes()) => {
+                self.copies.entry(lower(name)).or_default().insert(lower(from));
+            }
+            _ => {}
         }
     }
 
     /// `leftKey = 37; … Key.isDown(leftKey)`: every number the variable is given.
     fn resolve_variables(&mut self) {
         for name in std::mem::take(&mut self.asked) {
-            match self.values.get(&name) {
-                Some(numbers) => self.maybe.extend(numbers.iter().filter_map(|n| from_code(*n))),
-                None => self.open = true,
+            // Its own numbers, or those of the variables it is set from.
+            let mut numbers = BTreeSet::new();
+            let mut names = vec![name];
+            let mut next = 0;
+            while numbers.is_empty() && next < names.len() && names.len() < 32 {
+                if let Some(n) = self.values.get(&names[next]) {
+                    numbers.extend(n);
+                }
+                let from = self.copies.get(&names[next]).into_iter().flatten().filter(|f| !names.contains(f)).cloned().collect::<Vec<_>>();
+                names.extend(from);
+                next += 1;
+            }
+            match numbers {
+                numbers if numbers.is_empty() => self.open = true,
+                numbers if numbers.len() == 1 => self.sure(numbers.iter().find_map(|n| from_code(*n))),
+                numbers => self.maybe.extend(numbers.iter().filter_map(|n| from_code(*n))),
             }
         }
     }
@@ -763,6 +801,10 @@ mod tests {
         // Key.isDown(Key.LEFT)
         let k = scan_code(call([text("Key"), vec![0x1c], text("LEFT"), vec![0x4e]].concat()));
         assert!(k.sure.contains("Left"));
+        // code = Key.getCode(); if (code == 83)
+        let get = [int(0), text("Key"), vec![0x1c], text("getCode"), vec![0x52]].concat();
+        let k = scan_code([text("code"), get, vec![0x1d], text("code"), vec![0x1c], int(83), vec![0x49, 0x17, 0]].concat());
+        assert!(k.sure.contains("S"));
         // A variable nobody sets to a number
         assert!(scan_code(call([text("k"), vec![0x1c]].concat())).open);
     }
@@ -797,8 +839,8 @@ mod tests {
         p.set_action(Btn::Circle, Action::Key(keys::key("Q")));
         found(&["Left", "Ctrl"], &[]).suggest(&mut p);
         assert_eq!((sent(&p, Btn::Circle), sent(&p, Btn::Cross)), ("Q", "Ctrl"));
-        let unsure = GameKeys { open: true, ..found(&["W", "A", "D"], &[]) };
-        assert!(!unsure.suggest(&mut Profile::default()));
+        // What isn't certain stays off the buttons.
+        assert!(!found(&[], &["W", "A", "S"]).suggest(&mut Profile::default()));
     }
 
     /// Prints what is found in real games: `KEYSCAN_FILES=a.swf:b.swf cargo test scan_files -- --ignored --nocapture`
