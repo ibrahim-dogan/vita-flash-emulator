@@ -2537,6 +2537,14 @@ impl Player {
         }
     }
 
+    /// RuffleVita: whether all of the root movie's frames can be shown.
+    pub fn is_movie_loaded(&mut self) -> bool {
+        self.mutate_with_update_context(|context| {
+            context.stage.root_clip().and_then(|root| root.as_movie_clip())
+                .is_none_or(|root| root.loaded_bytes() as i32 == root.total_bytes())
+        })
+    }
+
     pub fn flush_shared_objects(&mut self) {
         self.update(|context| {
             if let Some(mut avm1_activation) =

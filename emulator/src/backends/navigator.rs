@@ -62,20 +62,49 @@ fn percent_decode(s: &str) -> String {
 /// File names the game asked for but that aren't on the memory card.
 pub type MissingFiles = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
 
+/// Requests to the web, which always fail here, but not at once: games expect
+/// an answer to take longer than loading the rest of their own file. Learn to
+/// Fly 2 goes to its second frame when the answer comes, and stood still for
+/// good when that frame wasn't loaded yet.
+#[derive(Clone, Default)]
+pub struct WebRequests(std::sync::Arc<std::sync::Mutex<Vec<(u32, Sender<()>)>>>);
+
+impl WebRequests {
+    /// How many ticks a request takes once the game is loaded, and at most.
+    const TICKS: u32 = 10;
+    const MOST_TICKS: u32 = 900;
+
+    /// A tick passed; lets the requests that waited long enough fail.
+    pub fn tick(&self, game_loaded: bool) {
+        self.0.lock().unwrap().retain_mut(|(ticks, _)| {
+            *ticks += 1;
+            *ticks < if game_loaded { Self::TICKS } else { Self::MOST_TICKS }
+        });
+    }
+
+    /// Ends when the request made now should fail.
+    fn wait(&self) -> Receiver<()> {
+        let (sender, receiver) = async_channel::bounded(1);
+        self.0.lock().unwrap().push((0, sender));
+        receiver
+    }
+}
+
 pub struct LocalNavigator {
     spawner: NullSpawner,
     base_url: Url,
     /// Folder of the root movie.
     base_dir: Option<PathBuf>,
     missing: MissingFiles,
+    web: WebRequests,
 }
 
 impl LocalNavigator {
     /// `movie_url` is the root movie's URL; relative loads resolve against it.
-    pub fn new(executor: &NullExecutor, movie_url: &str, missing: MissingFiles) -> Self {
+    pub fn new(executor: &NullExecutor, movie_url: &str, missing: MissingFiles, web: WebRequests) -> Self {
         let base_url = Url::parse(movie_url).unwrap_or_else(|_| Url::parse("file:///").unwrap());
         let base_dir = url_to_path(&base_url).and_then(|p| p.parent().map(Path::to_path_buf));
-        Self { spawner: executor.spawner(), base_url, base_dir, missing }
+        Self { spawner: executor.spawner(), base_url, base_dir, missing, web }
     }
 
     /// Where a URL lives locally. Web URLs (portal loaders fetching the real
@@ -238,6 +267,13 @@ fn is_ad_or_counter(url: &Url) -> bool {
     })
 }
 
+/// Whether a game made the name from a variable that wasn't set. ("nul": Drag
+/// Racer V3, which has no music file.)
+fn is_no_name(name: &std::ffi::OsStr) -> bool {
+    let name = Path::new(name).file_stem().unwrap_or_default();
+    ["nul", "null", "undefined", "NaN"].iter().any(|n| name == *n)
+}
+
 impl NavigatorBackend for LocalNavigator {
     fn navigate_to_url(
         &self,
@@ -273,7 +309,7 @@ impl NavigatorBackend for LocalNavigator {
                         Ok(Box::new(StaticResponse { url: url.to_string(), body: api_stub(&url) }) as Box<dyn SuccessResponse>)
                     }
                     Some(path) => {
-                        if let Some(name) = path.file_name().filter(|_| !is_ad_or_counter(&url)) {
+                        if let Some(name) = path.file_name().filter(|n| !is_ad_or_counter(&url) && !is_no_name(n)) {
                             self.missing.lock().unwrap().push(name.to_string_lossy().into_owned());
                         }
                         Err(ErrorResponse {
@@ -292,7 +328,15 @@ impl NavigatorBackend for LocalNavigator {
         if let Err(e) = &result {
             tracing::warn!("Fetch failed for {}: {}", e.url, e.error);
         }
-        Box::pin(async move { result })
+        let on_the_web = |url: &str| Url::parse(url).is_ok_and(|url| url.scheme() != "file");
+        let wait = result.as_ref().is_err_and(|e| on_the_web(&e.url)).then(|| self.web.wait());
+        Box::pin(async move {
+            if let Some(wait) = wait {
+                // (An error: the sender is gone, which is the signal.)
+                let _ = wait.recv().await;
+            }
+            result
+        })
     }
 
     fn resolve_url(&self, url: &str) -> Result<Url, ParseError> {

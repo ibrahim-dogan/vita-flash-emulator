@@ -15,7 +15,7 @@ use ruffle_render_glow::GlowRenderBackend;
 
 use crate::backends::audio::SdlAudioBackend;
 use crate::backends::log::TracingLogBackend;
-use crate::backends::navigator::{LocalNavigator, MissingFiles};
+use crate::backends::navigator::{LocalNavigator, MissingFiles, WebRequests};
 use crate::backends::storage::DiskStorageBackend;
 use crate::backends::ui::SdlUiBackend;
 use crate::config::{Action, FpsView, Profile, ScaleMode, StickMode};
@@ -114,6 +114,7 @@ pub struct Session {
     bench: Option<Bench>,
     pub auto_cover_taken: bool,
     missing: MissingFiles,
+    web: WebRequests,
 }
 
 /// What a key does in a text field, besides typing.
@@ -155,7 +156,8 @@ impl Session {
         let audio = SdlAudioBackend::new(audio).map_err(|e| format!("Audio: {e}"))?;
         let executor = NullExecutor::new();
         let missing = MissingFiles::default();
-        let navigator = LocalNavigator::new(&executor, movie_url, missing.clone());
+        let web = WebRequests::default();
+        let navigator = LocalNavigator::new(&executor, movie_url, missing.clone(), web.clone());
         let storage = DiskStorageBackend::new(platform::saves_dir(), &key, &name, movie_url);
 
         // RuffleVita: apply the per-game physics speed before the movie runs.
@@ -219,6 +221,7 @@ impl Session {
             game_fps: 0.0,
             target_fps: 30.0,
             collect_at: 0,
+            web,
             speeds: (0, 0.0),
             frames_run_then: 0,
             frame_times: [0.0; FRAME_TIMES],
@@ -591,6 +594,8 @@ impl Session {
         self.last_tick = now;
         {
             let _zone = ruffle_core::rv_prof::zone(ruffle_core::rv_prof::Zone::Executor);
+            let loaded = self.player.lock().unwrap().is_movie_loaded();
+            self.web.tick(loaded);
             self.executor.run();
         }
         let instr_before = if self.bench.is_some() { instructions_retired() } else { 0 };
