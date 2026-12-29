@@ -1363,6 +1363,9 @@ impl GlowRenderBackend {
             gl.disable(glow::DEPTH_TEST);
             gl.disable(glow::SCISSOR_TEST);
             gl.disable(glow::CULL_FACE);
+            // The last commands may have drawn a mask.
+            gl.disable(glow::STENCIL_TEST);
+            gl.color_mask(true, true, true, true);
             gl.active_texture(glow::TEXTURE0);
             gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
             gl.pixel_store_i32(glow::PACK_ALIGNMENT, 1);
@@ -1736,6 +1739,8 @@ impl GlowRenderBackend {
         unsafe {
             let gl = &self.gl;
             gl.disable(glow::STENCIL_TEST);
+            // The tile before may have ended with a mask, which draws nothing.
+            gl.color_mask(true, true, true, true);
             self.mask_state_dirty = true;
             let program = &self.bitmap_program;
             gl.use_program(Some(program.program));
