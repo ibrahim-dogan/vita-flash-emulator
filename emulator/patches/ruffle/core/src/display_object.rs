@@ -1143,6 +1143,52 @@ fn knocks_out(filter: &Filter) -> bool {
     }
 }
 
+/// RuffleVita: if drawing `object` with `transform`, but without its own, only
+/// draws one bitmap: that, how it is transformed, and whether it's smoothed.
+pub fn only_bitmap<'gc>(
+    object: DisplayObject<'gc>,
+    transform: &Transform,
+) -> Option<(crate::bitmap::bitmap_data::BitmapData<'gc>, Transform, bool)> {
+    let mut stack = TransformStack::new();
+    stack.push(transform);
+    let mut object = object;
+    loop {
+        let base = object.base();
+        if object.maskee().is_some()
+            || object.masker().is_some()
+            || object.clip_depth() > 0
+            || object.blend_mode() != ExtendedBlendMode::Normal
+            || !object.filters().is_empty()
+            || object.opaque_background().is_some()
+            || base.has_scroll_rect()
+            || base.scroll_rect.get().is_some()
+        {
+            return None;
+        }
+        object = match object {
+            DisplayObject::Bitmap(bitmap) => {
+                let mut transform = stack.transform();
+                bitmap.pixel_snapping().apply(&mut transform.matrix);
+                return Some((bitmap.bitmap_data(), transform, bitmap.smoothing()));
+            }
+            DisplayObject::MovieClip(clip) if clip.drawing().is_none() => {
+                let mut children = clip.iter_render_list();
+                let child = children.next()?;
+                if children.next().is_some() || !child.visible() {
+                    return None;
+                }
+                child
+            }
+            _ => return None,
+        };
+        let transform = object.base().transform(true);
+        if transform.perspective_projection.is_some() {
+            return None;
+        }
+        stack.push(&transform);
+    }
+}
+
 pub fn render_base<'gc>(
     this: DisplayObject<'gc>,
     context: &mut RenderContext<'_, 'gc>,

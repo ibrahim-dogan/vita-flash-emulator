@@ -415,6 +415,10 @@ impl<'gc> BitmapData<'gc> {
         self.0.in_burst()
     }
 
+    pub fn cut_piece(&self, mc: &Mutation<'gc>, renderer: &mut dyn RenderBackend) {
+        self.0.cut_piece(mc, renderer)
+    }
+
     pub fn can_read(&self, read_area: PixelRegion) -> bool {
         self.0.can_read(read_area)
     }
@@ -583,6 +587,10 @@ pub struct BitmapRawData<'gc> {
     #[collect(require_static)]
     burst: Burst,
 
+    /// How many pieces were drawn from the GPU's pixels since they changed.
+    #[collect(require_static)]
+    pieces: u8,
+
     /// RuffleVita: the buffer of `pixels` from before the last `fill`, kept
     /// for a bitmap that is cleared and painted again and again.
     #[collect(require_static)]
@@ -684,6 +692,7 @@ mod wrapper {
                     dirty_state: DirtyState::Clean,
                     readbacks: 0,
                     burst: Burst::default(),
+                    pieces: 0,
                     spare: Vec::new(),
                     cleared: 0,
                     #[cfg(feature = "egui")]
@@ -714,6 +723,7 @@ mod wrapper {
                 dirty_state: DirtyState::Clean,
                 readbacks: 0,
                 burst: Burst::default(),
+                pieces: 0,
                 spare: Vec::new(),
                 cleared: 0,
                 #[cfg(feature = "egui")]
@@ -952,6 +962,24 @@ mod wrapper {
             true
         }
 
+        /// Call before a small piece of this bitmap is drawn into another one.
+        /// If the GPU drew it, and games cut it into many small bitmaps then, it
+        /// is read back once instead of having the GPU draw into each of them.
+        pub fn cut_piece(&self, mc: &Mutation<'gc>, renderer: &mut dyn RenderBackend) {
+            const MANY: u8 = 4;
+
+            let mut write = self.0.borrow_mut(mc);
+            if !matches!(write.dirty_state, DirtyState::GpuModified(..)) {
+                return;
+            }
+            write.pieces = write.pieces.saturating_add(1);
+            let many = write.pieces > MANY;
+            drop(write);
+            if many {
+                self.sync(renderer);
+            }
+        }
+
         pub fn in_burst(&self) -> bool {
             self.0.borrow().burst.started(super::frame())
         }
@@ -1021,6 +1049,7 @@ impl<'gc> BitmapRawData<'gc> {
             dirty_state: DirtyState::Clean,
             readbacks: 0,
             burst: Burst::default(),
+            pieces: 0,
             spare: Vec::new(),
             cleared: 0,
             #[cfg(feature = "egui")]
@@ -1047,6 +1076,7 @@ impl<'gc> BitmapRawData<'gc> {
             dirty_state: DirtyState::Clean,
             readbacks: 0,
             burst: Burst::default(),
+            pieces: 0,
             spare: Vec::new(),
             cleared: 0,
             display_objects: vec![],
@@ -1135,6 +1165,7 @@ impl<'gc> BitmapRawData<'gc> {
         region: PixelRegion,
     ) {
         self.burst.add_draw(frame());
+        self.pieces = 0;
         self.dirty_state = DirtyState::GpuModified(sync_handle, region);
         self.inform_display_objects(gc_context);
     }

@@ -323,26 +323,54 @@ fn mul(x: u32, y: u32) -> u32 {
     (x * y + 128) * 257 >> 16
 }
 
-/// A row with `BlendMode::Screen` or else `Multiply`, as the GPU does it:
-/// `s + d * (1 - s)`, and `s * d + d * (1 - sa)`.
-pub fn blend_row(dest: &mut [u32], source: &[u32], screen: bool, opaque: bool) {
+/// The blend modes that `blend_row` has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowBlend {
+    /// `s * d + d * (1 - sa)`, as the GPU does it.
+    Multiply,
+    /// `s + d * (1 - s)`
+    Screen,
+    /// `s + d - 2 * min(s * da, d * sa)`. Games find where two pictures overlap with it.
+    Difference,
+    /// `s + d`
+    Add,
+}
+
+impl RowBlend {
+    pub fn new(mode: swf::BlendMode) -> Option<Self> {
+        match mode {
+            swf::BlendMode::Multiply => Some(Self::Multiply),
+            swf::BlendMode::Screen => Some(Self::Screen),
+            swf::BlendMode::Difference => Some(Self::Difference),
+            swf::BlendMode::Add => Some(Self::Add),
+            _ => None,
+        }
+    }
+}
+
+/// Blends a row of premultiplied pixels.
+pub fn blend_row(dest: &mut [u32], source: &[u32], blend: RowBlend, opaque: bool) {
     let force = if opaque { 0xff00_0000 } else { 0 };
     macro_rules! row {
-        ($channel:expr) => {
+        ($channel:expr, $alpha:expr) => {
             for (d, s) in dest.iter_mut().zip(source) {
                 let (old, new) = (*d, *s);
-                let keep = 255 - (new >> 24);
-                let channel = |shift: u32| $channel((new >> shift) & 255, (old >> shift) & 255, keep) << shift;
-                let alpha = (new >> 24) + mul(old >> 24, keep);
-                *d = channel(0) | channel(8) | channel(16) | alpha << 24 | force;
+                let (da, sa) = (old >> 24, new >> 24);
+                let channel = |shift: u32| $channel((new >> shift) & 255, (old >> shift) & 255, sa, da) << shift;
+                *d = channel(0) | channel(8) | channel(16) | $alpha(sa, da) << 24 | force;
             }
         };
     }
-    if screen {
-        row!(|s: u32, d: u32, _| s + mul(d, 255 - s));
-    } else {
+    let cover = |sa: u32, da: u32| sa + mul(da, 255 - sa);
+    match blend {
+        RowBlend::Screen => row!(|s: u32, d: u32, _, _| s + mul(d, 255 - s), cover),
         // (Never more than 255 for premultiplied colours.)
-        row!(|s: u32, d: u32, keep: u32| mul(d, (s + keep).min(255)));
+        RowBlend::Multiply => row!(|s: u32, d: u32, sa: u32, _| mul(d, (s + 255 - sa).min(255)), cover),
+        RowBlend::Difference => row!(
+            |s: u32, d: u32, sa: u32, da: u32| (s + d).saturating_sub(2 * mul(s, da).min(mul(d, sa))).min(255),
+            cover
+        ),
+        RowBlend::Add => row!(|s: u32, d: u32, _, _| (s + d).min(255), |sa: u32, da: u32| (sa + da).min(255)),
     }
 }
 
@@ -365,19 +393,25 @@ mod tests {
         for i in 0..300_000 {
             let (d, a) = (next(), next() >> 24);
             let s = [0, 8, 16].iter().fold(a << 24, |s, shift| s | (next() >> 24).min(a) << shift);
-            for screen in [false, true] {
+            for blend in [RowBlend::Multiply, RowBlend::Screen, RowBlend::Difference, RowBlend::Add] {
+                // Premultiplied, as all pixels are.
+                let da = d >> 24;
+                let d = [0, 8, 16].iter().fold(da << 24, |v, shift| v | ((d >> shift) & 255).min(da) << shift);
                 let mut row = [d];
-                blend_row(&mut row, &[s], screen, i % 2 == 0);
+                blend_row(&mut row, &[s], blend, i % 2 == 0);
                 for shift in [0, 8, 16, 24] {
                     let of = |v: u32| f64::from((v >> shift) & 255) / 255.0;
-                    let (sc, dc, sa) = (of(s), of(d), f64::from(a) / 255.0);
-                    let want = match (shift, screen) {
+                    let (sc, dc, sa, da) = (of(s), of(d), f64::from(a) / 255.0, f64::from(da) / 255.0);
+                    let want = match (shift, blend) {
                         (24, _) if i % 2 == 0 => 1.0,
+                        (_, RowBlend::Add) => (sc + dc).min(1.0),
                         (24, _) => sc + dc * (1.0 - sa),
-                        (_, true) => sc + dc * (1.0 - sc),
-                        _ => sc * dc + dc * (1.0 - sa),
+                        (_, RowBlend::Screen) => sc + dc * (1.0 - sc),
+                        (_, RowBlend::Multiply) => sc * dc + dc * (1.0 - sa),
+                        (_, RowBlend::Difference) => sc + dc - 2.0 * (sc * da).min(dc * sa),
                     };
-                    assert!((of(row[0]) - want).abs() * 255.0 < 0.51, "{d:x} {s:x} {screen}");
+                    let slack = if blend == RowBlend::Difference { 1.01 } else { 0.51 };
+                    assert!((of(row[0]) - want).abs() * 255.0 < slack, "{d:x} {s:x} {blend:?}");
                 }
             }
         }

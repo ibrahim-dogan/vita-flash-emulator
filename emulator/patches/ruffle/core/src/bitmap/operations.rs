@@ -6,7 +6,7 @@ use crate::bitmap::bitmap_data::{
     BitmapData, BitmapDataDrawError, BitmapRawData, ChannelOptions, Color, IBitmapDrawable,
     LehmerRng, ThresholdOperation,
 };
-use crate::bitmap::cpu_draw;
+use crate::bitmap::cpu_draw::{self, RowBlend};
 use crate::bitmap::cpu_filter;
 use crate::bitmap::turbulence::{Noise, Turbulence};
 use crate::context::{RenderContext, UpdateContext};
@@ -1725,14 +1725,14 @@ fn draw_bitmap_on_cpu<'gc>(
     true
 }
 
-/// RuffleVita: `draw` of an unscaled bitmap with `Screen` or `Multiply`.
+/// RuffleVita: `draw` of an unscaled bitmap with a blend mode.
 fn blend_bitmap_on_cpu<'gc>(
     context: &mut UpdateContext<'gc>,
     target: BitmapData<'gc>,
     source: BitmapData<'gc>,
     source_region: PixelRegion,
     dest_region: PixelRegion,
-    screen: bool,
+    blend: RowBlend,
 ) {
     let mut write = target.sync(context.renderer).borrow_mut(context.gc());
     let read = source.read_area(source_region, context.renderer);
@@ -1743,7 +1743,7 @@ fn blend_bitmap_on_cpu<'gc>(
     for y in 0..dest_region.height() as usize {
         let s = (source_region.y_min as usize + y) * from_width + source_region.x_min as usize;
         let d = (dest_region.y_min as usize + y) * to_width + dest_region.x_min as usize;
-        cpu_draw::blend_row(&mut to[d..d + width], &from[s..s + width], screen, opaque);
+        cpu_draw::blend_row(&mut to[d..d + width], &from[s..s + width], blend, opaque);
     }
     write.add_cpu_draw();
     write.set_cpu_dirty(context.gc(), dest_region);
@@ -1758,6 +1758,7 @@ fn draw_shapes_on_cpu<'gc>(
     target: BitmapData<'gc>,
     commands: &CommandList,
     region: PixelRegion,
+    blend: Option<RowBlend>,
     smooth: bool,
 ) -> bool {
     /// As in `draw_bitmap_on_cpu`; filling is faster than a transformed bitmap.
@@ -1812,8 +1813,36 @@ fn draw_shapes_on_cpu<'gc>(
 
     let mut write = target.sync(renderer).borrow_mut(mc);
     let (width, opaque) = (write.width() as usize, !write.transparency());
-    let area = area.into();
     let dest = Color::slice_as_raw_mut(write.raw_pixels_mut());
+    if let Some(blend) = blend {
+        // The drawing first, then all of it at once.
+        let [x0, y0, x1, y1] = area;
+        let (w, h) = (x1 - x0, y1 - y0);
+        for [x, y] in triangles.triangles.iter_mut().flat_map(|t| &mut t.corners) {
+            *x -= x0 as f32;
+            *y -= y0 as f32;
+        }
+        for gradient in &mut triangles.gradients {
+            for m in gradient.matrix.as_chunks_mut::<3>().0 {
+                m[2] += m[0] * x0 as f32 + m[1] * y0 as f32;
+            }
+        }
+        let mut drawing = vec![0u32; w * h];
+        if smooth {
+            cpu_draw::fill_triangles_smooth(&mut drawing, w, (0, 0, w, h), &mut triangles, false);
+        } else {
+            cpu_draw::fill_triangles(&mut drawing, w, (0, 0, w, h), &triangles, false);
+        }
+        if w > 0 {
+            for (y, row) in drawing.chunks_exact(w).enumerate() {
+                cpu_draw::blend_row(&mut dest[(y0 + y) * width + x0..][..w], row, blend, opaque);
+            }
+        }
+        write.add_cpu_draw();
+        write.set_cpu_dirty(mc, region);
+        return true;
+    }
+    let area = area.into();
     if smooth {
         cpu_draw::fill_triangles_smooth(dest, width, area, &mut triangles, opaque);
     } else {
@@ -1854,17 +1883,35 @@ pub fn draw<'gc>(
     // - We are using a bitmapdata as a source
     // - We aren't using impactful blend modes
     // - We don't have a scale component of the transform matrix
-    if let IBitmapDrawable::BitmapData(source) = &source {
+    // RuffleVita: or a `Bitmap`, or a sprite with nothing else.
+    let bitmap = match &source {
         // This seems to do nothing in Flash, regardless of the pixel contents
         // of the source BitmapData. Note - this is different from drawing a 'Bitmap'
         // with the same underlying 'BitmapData'
-        if blend_mode == BlendMode::Alpha || blend_mode == BlendMode::Erase {
+        IBitmapDrawable::BitmapData(_) if blend_mode == BlendMode::Alpha || blend_mode == BlendMode::Erase => {
             return Ok(());
         }
-
-        let blend_on_cpu = matches!(blend_mode, BlendMode::Multiply | BlendMode::Screen)
-            && transform.color_transform == ColorTransform::default();
-        if (blend_mode == BlendMode::Normal || blend_mode == BlendMode::Layer || blend_on_cpu)
+        IBitmapDrawable::BitmapData(source) => Some((*source, transform.clone(), smoothing)),
+        IBitmapDrawable::DisplayObject(object) => {
+            crate::display_object::only_bitmap(*object, &transform).filter(|(source, transform, _)| {
+                // Copying rounds positions down, which isn't right for these.
+                let m = &transform.matrix;
+                let whole = |v: Twips| v.get() % Twips::TWIPS_PER_PIXEL == 0;
+                !source.disposed() && (m.a != 1.0 || m.d != 1.0 || (whole(m.tx) && whole(m.ty)))
+            })
+        }
+    };
+    if let Some((source, transform, smoothing)) = &bitmap {
+        if dirty_region.width() * dirty_region.height() <= 40_000
+            && !source.ptr_eq(target)
+            && (!target.has_texture() || target.in_burst())
+            && target.can_read(PixelRegion::for_whole_size(target.width(), target.height()))
+        {
+            source.cut_piece(context.gc(), context.renderer);
+        }
+        let blend_on_cpu =
+            RowBlend::new(blend_mode).filter(|_| transform.color_transform == ColorTransform::default());
+        if (blend_mode == BlendMode::Normal || blend_mode == BlendMode::Layer || blend_on_cpu.is_some())
             && transform.matrix.a == 1.0
             && transform.matrix.b == 0.0
             && transform.matrix.c == 0.0
@@ -1901,9 +1948,9 @@ pub fn draw<'gc>(
             // If that area exists on the CPU, perform the equivalent operation locally to avoid potential future readbacks
             // Otherwise, continue as normal and do a full GPU draw
             // (blend_and_transform and copy_on_cpu are 100% identical to a GPU draw under the conditions checked above)
-            if blend_on_cpu {
+            if let Some(blend) = blend_on_cpu {
                 if source_is_cpu && !target.ptr_eq(*source) && target.ready_for_cpu(context.renderer) {
-                    blend_bitmap_on_cpu(context, target, *source, source_region, dest_region, blend_mode == BlendMode::Screen);
+                    blend_bitmap_on_cpu(context, target, *source, source_region, dest_region, blend);
                     return Ok(());
                 }
             } else if source_is_cpu && dest_is_cpu {
@@ -1933,7 +1980,7 @@ pub fn draw<'gc>(
 
         if blend_mode == BlendMode::Normal
             && clip_rect.is_none()
-            && draw_bitmap_on_cpu(context, target, *source, &transform, dirty_region, smoothing)
+            && draw_bitmap_on_cpu(context, target, *source, transform, dirty_region, *smoothing)
         {
             return Ok(());
         }
@@ -2002,9 +2049,10 @@ pub fn draw<'gc>(
         render_context.commands.pop_mask();
     }
 
-    if blend_mode == BlendMode::Normal
+    let row_blend = RowBlend::new(blend_mode);
+    if (blend_mode == BlendMode::Normal || row_blend.is_some())
         && render_context.cache_draws.is_empty()
-        && draw_shapes_on_cpu(render_context.gc_context, render_context.renderer, target, &render_context.commands, dirty_region, quality != StageQuality::Low)
+        && draw_shapes_on_cpu(render_context.gc_context, render_context.renderer, target, &render_context.commands, dirty_region, row_blend, quality != StageQuality::Low)
     {
         return Ok(());
     }
