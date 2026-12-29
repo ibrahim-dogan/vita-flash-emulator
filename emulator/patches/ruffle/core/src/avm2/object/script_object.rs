@@ -174,20 +174,18 @@ impl<'gc> ScriptObjectData<'gc> {
     ) -> Self {
         let default_slots = vtable.default_slots();
 
-        // We use `iter` and `collect` rather than setting elements of a Box<[]>
-        // or pushing to a Vec for better performance
-        let slots = default_slots
-            .iter()
-            .map(|value| {
-                if let Some(value) = value {
-                    Lock::new(*value)
-                } else {
-                    // FIXME this case throws a VerifyError during vtable
-                    // construction in Flash Player
-                    Lock::new(Value::Undefined)
-                }
-            })
-            .collect::<Box<_>>();
+        // RuffleVita: copied in one go; games create thousands of objects a frame.
+        let mut slots = Box::<[Lock<Value<'gc>>]>::new_uninit_slice(default_slots.len());
+        // SAFETY: a `Lock` is a `Cell` of its value, with the same layout, and
+        // both slices are as long. `Value` is `Copy`.
+        let slots = unsafe {
+            std::ptr::copy_nonoverlapping(
+                default_slots.as_ptr().cast::<Lock<Value<'gc>>>(),
+                slots.as_mut_ptr().cast::<Lock<Value<'gc>>>(),
+                default_slots.len(),
+            );
+            slots.assume_init()
+        };
 
         ScriptObjectData {
             values: RefLock::new(Default::default()),

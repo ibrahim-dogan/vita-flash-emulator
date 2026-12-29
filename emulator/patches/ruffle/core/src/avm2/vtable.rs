@@ -42,7 +42,10 @@ struct VTableData<'gc> {
     /// method_table is indexed by `disp_id`
     method_table: Box<[ClassBoundMethod<'gc>]>,
 
-    default_slots: Box<[Option<Value<'gc>>]>,
+    /// The slots of a new instance. RuffleVita: ready to be copied as they are;
+    /// `empty_slots` are the numbers that no trait has asked for (yet).
+    default_slots: Box<[Value<'gc>]>,
+    empty_slots: Box<[u32]>,
 }
 
 impl PartialEq for VTable<'_> {
@@ -201,7 +204,7 @@ impl<'gc> VTable<'gc> {
         Gc::as_ref(self.0).method_table.get(disp_id as usize)
     }
 
-    pub fn default_slots(&self) -> &[Option<Value<'gc>>] {
+    pub fn default_slots(&self) -> &[Value<'gc>] {
         &self.0.default_slots
     }
 
@@ -291,7 +294,10 @@ impl<'gc> VTable<'gc> {
             disp_metadata_table = superclass_vtable.0.disp_metadata_table.clone();
             slot_classes.extend_from_slice(&superclass_vtable.0.slot_classes);
             method_table.extend_from_slice(&superclass_vtable.0.method_table);
-            default_slots.extend_from_slice(&superclass_vtable.0.default_slots);
+            default_slots.extend(superclass_vtable.0.default_slots.iter().copied().map(Some));
+            for &slot in &superclass_vtable.0.empty_slots {
+                default_slots[slot as usize] = None;
+            }
 
             if let Some(protected_namespace) = defining_class_def.and_then(|c| c.protected_namespace()) {
                 if let Some(super_protected_namespace) = superclass_vtable.0.protected_namespace {
@@ -600,7 +606,18 @@ impl<'gc> PendingVTable<'gc> {
             disp_metadata_table: self.disp_metadata_table,
             slot_classes: self.slot_classes,
             method_table: self.method_table,
-            default_slots: self.default_slots,
+            empty_slots: (0u32..)
+                .zip(&self.default_slots)
+                .filter(|(_, value)| value.is_none())
+                .map(|(slot, _)| slot)
+                .collect(),
+            // FIXME An empty slot throws a VerifyError during vtable
+            // construction in Flash Player
+            default_slots: self
+                .default_slots
+                .iter()
+                .map(|value| value.unwrap_or(Value::Undefined))
+                .collect(),
         }
     }
 }
