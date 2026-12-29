@@ -716,13 +716,14 @@ impl<'gc> Object<'gc> {
     }
 
     /// RuffleVita: whether `has_property` may be true for one of `names`, all
-    /// of which start with an o. `depth`: 0 for the object itself, more for its
+    /// of which start with an o. `filter`: of these names. `depth`: 0 for the object itself, more for its
     /// prototypes, whose answers are kept while looking for the object under
     /// the mouse.
     pub fn may_have_one_of(
         self,
         context: &UpdateContext<'gc>,
         names: &[AvmString<'gc>],
+        filter: crate::avm1::NameFilter,
         depth: u8,
     ) -> bool {
         if depth == u8::MAX {
@@ -739,16 +740,16 @@ impl<'gc> Object<'gc> {
         let (native, own, proto) = {
             let data = self.0.borrow();
             let proto = data.properties.get_likely_first(istr!(context, "__proto__"), false);
-            (data.native, data.properties.contains_any(names), proto.map(|p| p.data()))
+            (data.native, data.properties.contains_any(names, filter), proto.map(|p| p.data()))
         };
         let answer = own
             || match native {
                 NativeObject::Super(_) => true,
                 native => native.as_display_object().is_some_and(|o| {
-                    o.as_container().is_some_and(|c| c.may_have_child_named(names))
+                    o.as_container().is_some_and(|c| c.may_have_child_named(names, filter))
                 }),
             }
-            || matches!(proto, Some(Value::Object(proto)) if proto.may_have_one_of(context, names, depth + 1));
+            || matches!(proto, Some(Value::Object(proto)) if proto.may_have_one_of(context, names, filter, depth + 1));
         if is_proto {
             crate::display_object::keep_answer(address, answer);
         }

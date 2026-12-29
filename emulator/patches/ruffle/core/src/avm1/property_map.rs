@@ -35,12 +35,54 @@ impl Hasher for NameHasher {
 }
 
 /// A map from property names to values.
-#[derive(Default, Clone, Debug)]
-pub struct PropertyMap<'gc, V>(NameMap<PropertyName<'gc>, V>);
+///
+/// RuffleVita: with a filter of the names in it. Most searches go through an
+/// object and its prototypes and find nothing in nearly all of them.
+#[derive(Clone, Debug)]
+pub struct PropertyMap<'gc, V>(NameMap<PropertyName<'gc>, V>, NameFilter);
+
+impl<V> Default for PropertyMap<'_, V> {
+    fn default() -> Self {
+        Self(NameMap::default(), NameFilter::default())
+    }
+}
+
+/// RuffleVita: one bit of 64 for each name's hash. A name whose bit isn't set
+/// isn't there. (Halves, to be aligned like the rest on 32-bit CPUs.)
+#[derive(Default, Clone, Copy, Debug)]
+pub struct NameFilter([u32; 2]);
+
+impl NameFilter {
+    #[inline]
+    pub fn add(&mut self, hash: u64) {
+        let hash = hash as u32 >> 8;
+        self.0[(hash & 1) as usize] |= 1 << ((hash >> 1) & 31);
+    }
+
+    pub fn of(names: &[AvmString<'_>]) -> Self {
+        let mut filter = Self::default();
+        for name in names {
+            filter.add(name.key_hash());
+        }
+        filter
+    }
+
+    /// Whether a name may be in both.
+    #[inline]
+    pub fn meets(&self, other: Self) -> bool {
+        (self.0[0] & other.0[0]) | (self.0[1] & other.0[1]) != 0
+    }
+
+    #[inline]
+    pub fn may_have(&self, hash: u64) -> bool {
+        let hash = hash as u32 >> 8;
+        self.0[(hash & 1) as usize] & (1 << ((hash >> 1) & 31)) != 0
+    }
+}
 
 impl<'gc, V> PropertyMap<'gc, V> {
     pub fn new() -> Self {
-        Self(NameMap::default())
+        Self::default()
     }
 
     pub fn reserve_exact(&mut self, more: usize) {
@@ -48,6 +90,9 @@ impl<'gc, V> PropertyMap<'gc, V> {
     }
 
     pub fn contains_key<T: PropertyKey>(&self, key: T, case_sensitive: bool) -> bool {
+        if !self.1.may_have(key.key_hash()) {
+            return false;
+        }
         if case_sensitive {
             self.0.contains_key(&CaseSensitive::new(&key))
         } else {
@@ -56,9 +101,9 @@ impl<'gc, V> PropertyMap<'gc, V> {
     }
 
     /// RuffleVita: whether one of `names`, in any case, is in here.
-    pub fn contains_any(&self, names: &[AvmString<'gc>]) -> bool {
+    pub fn contains_any(&self, names: &[AvmString<'gc>], filter: NameFilter) -> bool {
         // (The names' hashes are known.)
-        !self.0.is_empty() && names.iter().any(|&name| self.contains_key(name, false))
+        self.1.meets(filter) && names.iter().any(|&name| self.contains_key(name, false))
     }
 
     pub fn entry<'a>(&'a mut self, key: AvmString<'gc>, case_sensitive: bool) -> Entry<'gc, 'a, V> {
@@ -70,6 +115,7 @@ impl<'gc, V> PropertyMap<'gc, V> {
                 }),
                 None => Entry::Vacant(VacantEntry {
                     map: &mut self.0,
+                    filter: &mut self.1,
                     key,
                 }),
             }
@@ -81,6 +127,7 @@ impl<'gc, V> PropertyMap<'gc, V> {
                 }),
                 None => Entry::Vacant(VacantEntry {
                     map: &mut self.0,
+                    filter: &mut self.1,
                     key,
                 }),
             }
@@ -90,6 +137,9 @@ impl<'gc, V> PropertyMap<'gc, V> {
     /// Gets the value for the specified property.
     pub fn get<T: PropertyKey>(&self, key: T, case_sensitive: bool) -> Option<&V> {
         crate::rv_deep_zone!(Avm1PropMap);
+        if !self.1.may_have(key.key_hash()) {
+            return None;
+        }
         if case_sensitive {
             self.0.get(&CaseSensitive::new(&key))
         } else {
@@ -109,6 +159,9 @@ impl<'gc, V> PropertyMap<'gc, V> {
     }
 
     pub fn get_mut<T: PropertyKey>(&mut self, key: T, case_sensitive: bool) -> Option<&mut V> {
+        if !self.1.may_have(key.key_hash()) {
+            return None;
+        }
         if case_sensitive {
             self.0.get_mut(&CaseSensitive::new(&key))
         } else {
@@ -191,6 +244,7 @@ impl<'gc, V> OccupiedEntry<'gc, '_, V> {
 
 pub struct VacantEntry<'gc, 'a, V> {
     map: &'a mut NameMap<PropertyName<'gc>, V>,
+    filter: &'a mut NameFilter,
     key: AvmString<'gc>,
 }
 
@@ -199,6 +253,7 @@ impl<V> VacantEntry<'_, '_, V> {
         if self.key.key_hash() == resolve_hash() {
             RESOLVE_DEFINED.store(true, Ordering::Relaxed);
         }
+        self.filter.add(self.key.key_hash());
         self.map.insert(PropertyName(self.key), value);
     }
 }
@@ -255,7 +310,7 @@ impl PropertyKey for AvmString<'_> {
 
     #[inline]
     fn is_same_ignore_case(&self, name: &AvmString<'_>) -> bool {
-        std::ptr::eq(self.key_str(), name.key_str()) || name.eq_ignore_case(self.key_str())
+        self.is_same(name) || name.eq_ignore_case(self.key_str())
     }
 }
 

@@ -2498,7 +2498,10 @@ impl<'gc> MovieClip<'gc> {
         } else if let Some(object) = self.0.object1.get() {
             let names = ClipEvent::button_event_methods(&context.strings);
             // Nearly no clip has any, and this is asked for each one.
-            if !object.may_have_one_of(context, &names, 0) {
+            // (The names are always the same.)
+            static FILTER: std::sync::OnceLock<crate::avm1::NameFilter> = std::sync::OnceLock::new();
+            let filter = *FILTER.get_or_init(|| crate::avm1::NameFilter::of(&names));
+            if !object.may_have_one_of(context, &names, filter, 0) {
                 return false;
             }
             let mut activation = Avm1Activation::from_nothing(

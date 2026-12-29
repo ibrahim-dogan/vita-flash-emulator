@@ -300,7 +300,7 @@ impl<'gc> Avm1<'gc> {
         // frame, and nearly none has one.
         if name.get(0) == Some(u16::from(b'o'))
             && !is_resolve_defined()
-            && !obj.may_have_one_of(context, &[name], 0)
+            && !obj.may_have_one_of(context, &[name], crate::avm1::NameFilter::of(&[name]), 0)
         {
             return;
         }

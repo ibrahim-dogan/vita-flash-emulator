@@ -1,6 +1,6 @@
 //! Container mix-in for display objects
 
-use crate::avm1::{Activation, ActivationIdentifier, PropertyKey};
+use crate::avm1::{Activation, ActivationIdentifier, NameFilter, PropertyKey};
 use crate::avm2::{
     Activation as Avm2Activation, Avm2, EventObject as Avm2EventObject, Multiname as Avm2Multiname,
     Value as Avm2Value,
@@ -17,7 +17,7 @@ use crate::tag_utils::SwfMovie;
 use gc_arena::{Collect, Mutation};
 use ruffle_macros::{enum_trait_object, istr};
 use ruffle_render::commands::CommandHandler;
-use std::cell::{Ref, RefCell, RefMut};
+use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
@@ -194,8 +194,8 @@ pub trait TDisplayObjectContainer<'gc>:
     /// RuffleVita: whether `child_by_name` may find one of `names`, all of
     /// which start with an o.
     #[no_dynamic]
-    fn may_have_child_named(self, names: &[AvmString<'gc>]) -> bool {
-        self.raw_container().may_have_named(names)
+    fn may_have_child_named(self, names: &[AvmString<'gc>], filter: NameFilter) -> bool {
+        self.raw_container().may_have_named(names, filter)
     }
 
     /// Returns the number of children on the render list.
@@ -719,7 +719,16 @@ pub(crate) fn invalidate_name_indices() {
 /// since, so containers that change constantly keep using the linear search.
 #[derive(Default, Collect)]
 #[collect(require_static)]
-struct NameIndex(RefCell<NameIndexData>);
+struct NameIndex(RefCell<NameIndexData>, Cell<Option<NameMask>>);
+
+/// Which names a container's children may have. Most searches are for something else, like a method of the clip, and
+/// end here.
+#[derive(Clone, Copy)]
+struct NameMask {
+    filter: NameFilter,
+    /// `NAME_GENERATION` when it was made.
+    generation: u32,
+}
 
 #[derive(Default)]
 struct NameIndexData {
@@ -745,9 +754,27 @@ impl NameIndex {
     const MIN_LOOKUPS: u32 = 4;
 
     fn reset(&mut self) {
+        self.1.set(None);
         let data = self.0.get_mut();
         data.map = None;
         data.lookups = 0;
+    }
+
+    /// Which names the children may have.
+    #[inline]
+    fn filter(&self, render_list: &[DisplayObject<'_>]) -> NameFilter {
+        let generation = NAME_GENERATION.load(AtomicOrdering::Relaxed);
+        match self.1.get() {
+            Some(mask) if mask.generation == generation => mask.filter,
+            _ => {
+                let mut filter = NameFilter::default();
+                for name in render_list.iter().filter_map(|child| child.name()) {
+                    filter.add(name.key_hash());
+                }
+                self.1.set(Some(NameMask { filter, generation }));
+                filter
+            }
+        }
     }
 
     /// The first child in render order named `name` (case sensitive), or
@@ -984,7 +1011,7 @@ impl<'gc> ChildContainer<'gc> {
         self.depth_list.contains_key(&depth)
     }
 
-    fn may_have_named(&self, names: &[AvmString<'gc>]) -> bool {
+    fn may_have_named(&self, names: &[AvmString<'gc>], filter: NameFilter) -> bool {
         let one_of = |child: &DisplayObject<'gc>| {
             child.name().is_some_and(|name| {
                 matches!(name.get(0), Some(0x4f | 0x6f)) && names.iter().any(|n| n.eq_ignore_case(&name))
@@ -993,7 +1020,9 @@ impl<'gc> ChildContainer<'gc> {
         if self.has_pending_removals {
             self.depth_list.values().any(one_of)
         } else {
-            self.render_list.iter().any(one_of)
+            !self.render_list.is_empty()
+                && self.name_index.filter(&self.render_list).meets(filter)
+                && self.render_list.iter().any(one_of)
         }
     }
 
@@ -1040,6 +1069,9 @@ impl<'gc> ChildContainer<'gc> {
                 .map(|&(_depth, child)| child)
                 .copied()
         } else {
+            if self.render_list.is_empty() || !self.name_index.filter(&self.render_list).may_have(hash) {
+                return None;
+            }
             if case_sensitive {
                 if let Some(found) = self.name_index.find(&self.render_list, name, hash) {
                     return found;
