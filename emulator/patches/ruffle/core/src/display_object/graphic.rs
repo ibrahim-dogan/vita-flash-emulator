@@ -140,6 +140,8 @@ impl<'gc> Graphic<'gc> {
     }
 
     pub fn drawing_mut(&self) -> RefMut<'_, Drawing> {
+        // As for a movie clip: whoever draws in it changes it.
+        self.invalidate_cached_bitmap();
         self.0.drawing.get_or_init(Default::default).borrow_mut()
     }
 

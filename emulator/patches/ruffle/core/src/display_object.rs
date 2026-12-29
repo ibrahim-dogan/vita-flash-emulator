@@ -419,6 +419,23 @@ pub struct DisplayObjectBase<'gc> {
 
     /// Rectangle used for 9-slice scaling (`DisplayObject.scale9grid`).
     scaling_grid: Cell<Rectangle<Twips>>,
+
+    /// RuffleVita: where the content of an unchanged movie clip is.
+    #[collect(require_static)]
+    extent: Cell<Extent>,
+}
+
+/// RuffleVita: what is known about where a movie clip draws, in its own
+/// coordinates. A level of Koopa's Revenge 2 has a thousand objects, of which
+/// forty are on the screen: going through all of them took a fifth of the time.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum Extent {
+    /// It has changed since the last frame.
+    #[default]
+    Unknown,
+    /// Something in it needs more than its bounds to tell (filters, `scrollRect`...).
+    Anywhere,
+    Within(Rectangle<Twips>),
 }
 
 #[derive(Clone)]
@@ -463,6 +480,7 @@ impl Default for DisplayObjectBase<'_> {
             scroll_rect: Cell::new(None),
             next_scroll_rect: Default::default(),
             scaling_grid: Default::default(),
+            extent: Default::default(),
         }
     }
 }
@@ -947,6 +965,7 @@ impl<'gc> DisplayObjectBase<'gc> {
     /// Any subsequent calls will return false, indicating that you do not need to invalidate the ancestors.
     /// This is reset during rendering.
     fn invalidate_cached_bitmap(&self) -> bool {
+        self.extent.set(Extent::Unknown);
         if self.contains_flag(DisplayObjectFlags::CACHE_INVALIDATED) {
             return false;
         }
@@ -955,6 +974,10 @@ impl<'gc> DisplayObjectBase<'gc> {
         }
         self.set_flag(DisplayObjectFlags::CACHE_INVALIDATED, true);
         true
+    }
+
+    fn is_invalidated(&self) -> bool {
+        self.contains_flag(DisplayObjectFlags::CACHE_INVALIDATED)
     }
 
     fn clear_invalidate_flag(&self) {
@@ -1715,6 +1738,88 @@ pub trait TDisplayObject<'gc>:
     #[no_dynamic]
     fn local_bounds(self) -> Rectangle<Twips> {
         self.bounds_with_transform(&self.base().matrix())
+    }
+
+    /// RuffleVita: whether this object draws where its bounds are.
+    #[no_dynamic]
+    fn draws_in_bounds(self) -> bool {
+        let base = self.base();
+        base.masker.get().is_none()
+            && base.maskee.get().is_none()
+            && base.clip_depth.get() == 0
+            && base.scroll_rect.get().is_none()
+            && !base.has_scroll_rect()
+            && base.perspective_projection.get().is_none()
+            && base.filters().is_empty()
+    }
+
+    /// RuffleVita: the bounds of all that this object draws, `None` if they
+    /// don't tell. `matrix`: to the coordinates that the bounds should be in.
+    /// `watch`: have everything in it tell about changes from now on. (What
+    /// told once and hasn't been drawn since would be silent.)
+    #[no_dynamic]
+    fn extent_with_transform(self, matrix: &Matrix, watch: bool) -> Option<Rectangle<Twips>> {
+        let known = matches!(
+            self,
+            DisplayObject::Graphic(_)
+                | DisplayObject::MovieClip(_)
+                | DisplayObject::Bitmap(_)
+                | DisplayObject::Text(_)
+                | DisplayObject::EditText(_)
+                | DisplayObject::Avm1Button(_)
+        );
+        if !known {
+            return None;
+        }
+        let mut bounds = *matrix * self.self_bounds();
+        if let Some(container) = self.as_container() {
+            // (An invisible child tells its parent when it's shown.)
+            for child in container.iter_render_list().filter(|child| child.visible()) {
+                if !child.draws_in_bounds() {
+                    return None;
+                }
+                if watch {
+                    child.base().clear_invalidate_flag();
+                }
+                let matrix = *matrix * child.base().matrix();
+                bounds = bounds.union(&child.extent_with_transform(&matrix, watch)?);
+            }
+        }
+        Some(bounds)
+    }
+
+    /// RuffleVita: whether drawing this child of an object with the matrix
+    /// `parent` can be skipped, as nothing of it is in `view`. `unchanged`:
+    /// since the last frame. Only says so if that's quicker to find out than to
+    /// go on.
+    #[no_dynamic]
+    fn is_out_of_view(self, parent: &Matrix, view: &Rectangle<Twips>, unchanged: bool) -> bool {
+        let bounds = match self {
+            DisplayObject::Graphic(graphic) => graphic.self_bounds(),
+            DisplayObject::MovieClip(_) => {
+                let extent = &self.base().extent;
+                if extent.get() == Extent::Unknown && unchanged {
+                    let found = self.extent_with_transform(&Matrix::IDENTITY, true);
+                    extent.set(found.map_or(Extent::Anywhere, Extent::Within));
+                }
+                let Extent::Within(bounds) = extent.get() else {
+                    return false;
+                };
+                debug_assert_eq!(Some(bounds), self.extent_with_transform(&Matrix::IDENTITY, false), "{self:?}");
+                bounds
+            }
+            _ => return false,
+        };
+        if !self.draws_in_bounds() {
+            return false;
+        }
+        /// Thin lines are drawn wider than they are.
+        const MARGIN: i32 = 40;
+        let at = *parent * self.base().matrix() * bounds;
+        at.x_max.get().saturating_add(MARGIN) < view.x_min.get()
+            || at.y_max.get().saturating_add(MARGIN) < view.y_min.get()
+            || at.x_min.get().saturating_sub(MARGIN) > view.x_max.get()
+            || at.y_min.get().saturating_sub(MARGIN) > view.y_max.get()
     }
 
     /// The world bounding box of this object including children, relative to the stage.

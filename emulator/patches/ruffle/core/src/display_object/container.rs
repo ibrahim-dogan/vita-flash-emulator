@@ -571,9 +571,14 @@ pub trait TDisplayObjectContainer<'gc>:
     fn render_children(self, context: &mut RenderContext<'_, 'gc>) {
         let mut clip_depth = 0;
         let mut clip_depth_stack: Vec<(Depth, DisplayObject<'_>)> = vec![];
+        // RuffleVita: what isn't in view is left out here, before its transform,
+        // masks and so on are prepared.
+        let view = (!context.is_offscreen && !context.commands.drawing_mask())
+            .then(|| (DisplayObject::from(self).local_to_global_matrix(), context.stage.view_bounds()));
         for child in self.iter_render_list() {
             let depth = child.depth();
 
+            let unchanged = !child.base().is_invalidated();
             child.pre_render(context);
 
             // Check if we need to pop off a mask.
@@ -598,6 +603,9 @@ pub trait TDisplayObjectContainer<'gc>:
                 // Either a normal visible child, or a descendant of a mask object
                 // that we're drawing. The 'visible' flag is ignored for all descendants
                 // of a mask.
+                if view.as_ref().is_some_and(|(matrix, view)| child.is_out_of_view(matrix, view, unchanged)) {
+                    continue;
+                }
                 child.render(context);
             }
         }
