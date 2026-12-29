@@ -4172,6 +4172,29 @@ impl<'gc> Activation<'_, 'gc> {
         Some(result.map(|_| instance))
     }
 
+    /// `super(...)`: nothing to do for `Object`, and a compiled constructor
+    /// is run directly.
+    pub(crate) fn jit_construct_super(&mut self, op: &Op<'gc>) -> Result<(), Error<'gc>> {
+        let Op::ConstructSuper { num_args } = *op else { unreachable!("not ConstructSuper") };
+        let arg_count = num_args as usize;
+        let receiver = self.stack.peek(arg_count);
+        if let (Some(class), Value::Object(_)) = (self.bound_superclass_object, receiver) {
+            if arg_count == 0 && class == self.avm2().classes().object {
+                let _ = self.pop_stack();
+                return Ok(());
+            }
+            if let Some((method, compiled)) = class.init_method().and_then(|m| Some((m, crate::avm2::jit::compiled(m)?))) {
+                if compiled.fast_params == Some(arg_count) && !crate::rv_stack::exhausted() {
+                    let args = self.stack.get_args(arg_count);
+                    let _ = self.pop_stack();
+                    let scope = class.instance_scope();
+                    return self.jit_run(compiled, method, scope, class.superclass_object(), receiver, args).map(|_| ());
+                }
+            }
+        }
+        self.op_construct_super(num_args)
+    }
+
     /// `CallMethod`.
     #[inline(always)]
     pub(crate) fn jit_watch_call(&mut self, compiled: &crate::avm2::jit::Compiled, ip: u32, op: &Op<'gc>) {

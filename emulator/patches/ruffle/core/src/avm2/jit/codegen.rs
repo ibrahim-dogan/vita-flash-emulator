@@ -110,7 +110,7 @@ pub(super) enum Ool {
     /// `r` = ToInt32 of the Number at `base + off` (tag in r0), or go to `slow`.
     ToInt { label: Label, back: Label, r: Reg, base: Reg, off: u32, slow: Label },
     /// lr = truthiness of a value that's neither undefined, null nor a bool.
-    Truthy { label: Label, back: Label, slow: Label },
+    Truthy { label: Label, back: Label, base: Reg, off: u32, slow: Label },
     /// `object == null`: false (flags as for a tag above null), but XML objects go to `slow`.
     NullObject { label: Label, back: Label, base: Reg, off: u32, slow: Label },
     /// A taken branch backwards.
@@ -1998,12 +1998,23 @@ impl<'a, 'gc> Gen<'a, 'gc> {
         self.asm.b(Cond::Al, done);
 
         self.asm.bind(integers);
-        self.asm.dp_imm(Dp::Cmp, 0, 0, TAG_INTEGER);
+        let bools = self.asm.label();
+        self.asm.dp(Dp::Cmp, 0, 0, LR);
         self.asm.b(Cond::Ne, slow);
-        self.asm.dp_imm(Dp::Cmp, 0, LR, TAG_INTEGER);
+        self.asm.dp_imm(Dp::Cmp, 0, 0, TAG_BOOL);
+        self.asm.b(Cond::Eq, bools);
+        self.asm.dp_imm(Dp::Cmp, 0, 0, TAG_INTEGER);
         self.asm.b(Cond::Ne, slow);
         load(self, 0, a, 1);
         load(self, LR, b, 1);
+        self.asm.dp(Dp::Cmp, 0, 0, LR);
+        self.asm.b(Cond::Al, done);
+
+        self.asm.bind(bools);
+        let (base, off) = self.mem_of(a).expect("untyped values are in memory");
+        self.asm.ldrb(0, base, off + 4);
+        let (base, off) = self.mem_of(b).expect("untyped values are in memory");
+        self.asm.ldrb(LR, base, off + 4);
         self.asm.dp(Dp::Cmp, 0, 0, LR);
         self.asm.b(Cond::Al, done);
 
@@ -2038,7 +2049,7 @@ impl<'a, 'gc> Gen<'a, 'gc> {
                 self.asm.dp_imm_c(Cond::Ne, Dp::Mov, LR, 0, 0);
                 self.asm.bind(back);
                 self.asm.dp_imm(Dp::Cmp, 0, LR, 0);
-                self.ools.push(Ool::Truthy { label, back, slow });
+                self.ools.push(Ool::Truthy { label, back, base, off, slow });
             }
         }
     }
@@ -2136,8 +2147,11 @@ impl<'a, 'gc> Gen<'a, 'gc> {
                 self.trunc(r, 1, slow);
                 self.asm.b(Cond::Al, back);
             }
-            Ool::Truthy { label, back, slow } => {
+            Ool::Truthy { label, back, base, off, slow } => {
                 self.asm.bind(label);
+                self.asm.ldr(LR, base, off + 4);
+                self.asm.dp_imm(Dp::Cmp, 0, 0, TAG_INTEGER);
+                self.asm.b(Cond::Eq, back);
                 self.asm.dp_imm(Dp::Cmp, 0, 0, TAG_OBJECT);
                 self.asm.b(Cond::Ne, slow);
                 self.asm.dp_imm(Dp::Mov, LR, 0, 1);

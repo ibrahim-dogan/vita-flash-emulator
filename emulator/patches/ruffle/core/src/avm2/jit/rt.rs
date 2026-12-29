@@ -134,6 +134,7 @@ op_helper!(h_set_property_static, |act, _method, op| act.jit_set_property_static
 op_helper!(h_coerce, |act, _method, op| act.jit_coerce(op));
 op_helper!(h_construct_slot, |act, _method, op| act.jit_construct_slot(op));
 op_helper!(h_construct, |act, _method, op| act.jit_construct(op));
+op_helper!(h_construct_super, |act, _method, op| act.jit_construct_super(op));
 op_helper!(h_get_slot, |act, _method, op| act.jit_get_slot(op));
 op_helper!(h_set_slot, |act, _method, op| act.jit_set_slot(op));
 op_helper!(h_set_slot_no_coerce, |act, _method, op| act.jit_set_slot_no_coerce(op));
@@ -178,6 +179,7 @@ pub fn helper_for(op: &Op<'_>) -> usize {
         Op::Coerce { .. } => pick!(h_coerce),
         Op::ConstructSlot { .. } => pick!(h_construct_slot),
         Op::Construct { .. } => pick!(h_construct),
+        Op::ConstructSuper { .. } => pick!(h_construct_super),
         Op::GetSlot { .. } => pick!(h_get_slot),
         Op::SetSlot { .. } => pick!(h_set_slot),
         Op::SetSlotNoCoerce { .. } => pick!(h_set_slot_no_coerce),
