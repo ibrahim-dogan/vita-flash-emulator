@@ -6,7 +6,8 @@
 //! size and needs no lock. Other threads use `malloc`; blocks of the pool that
 //! they free are handed back through a list of their own.
 //!
-//! Pages stay with their size once they've been given out.
+//! Pages stay with their size once they've been given out, until `trim` finds
+//! the segment they're from empty.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::UnsafeCell;
@@ -20,6 +21,9 @@ const PAGE: usize = 16 * 1024;
 const MAP: usize = usize::MAX / PAGE / 32 + 1;
 /// How much is taken from `malloc` at once.
 const SEGMENT: usize = 256 * 1024;
+/// `trim` knows the first so many segments: all that fit in the Vita's heap.
+const MAX_SEGMENTS: usize = 1024;
+const SEGMENT_PAGES: usize = SEGMENT / PAGE;
 
 /// A free block starts with the address of the next one.
 struct Block {
@@ -31,6 +35,9 @@ struct Owned {
     /// Unused pages of the newest segment.
     pages: *mut u8,
     pages_end: *mut u8,
+    /// What `malloc` returned for each segment.
+    segments: [usize; MAX_SEGMENTS],
+    segment_count: usize,
 }
 
 pub struct Pool {
@@ -58,7 +65,13 @@ impl Pool {
     pub const fn new() -> Self {
         Self {
             owner: AtomicUsize::new(0),
-            owned: UnsafeCell::new(Owned { free: [null_mut(); CLASSES], pages: null_mut(), pages_end: null_mut() }),
+            owned: UnsafeCell::new(Owned {
+                free: [null_mut(); CLASSES],
+                pages: null_mut(),
+                pages_end: null_mut(),
+                segments: [0; MAX_SEGMENTS],
+                segment_count: 0,
+            }),
             returned: AtomicPtr::new(null_mut()),
             map: [const { AtomicU32::new(0) }; MAP],
         }
@@ -80,12 +93,9 @@ impl Pool {
         self.map[page / 32].load(Ordering::Relaxed) >> (page % 32) & 1 != 0
     }
 
-    /// `alloc` when the list of `class` is empty.
-    #[cold]
-    #[inline(never)]
-    unsafe fn refill(&self, class: usize) -> *mut u8 {
+    /// Puts the blocks that other threads freed into the lists.
+    unsafe fn take_returned(&self, owned: &mut Owned) {
         unsafe {
-            let owned = &mut *self.owned.get();
             let mut block = self.returned.swap(null_mut(), Ordering::Acquire);
             while !block.is_null() {
                 let next = (*block).next;
@@ -94,11 +104,118 @@ impl Pool {
                 owned.free[class] = block;
                 block = next;
             }
+        }
+    }
+
+    /// Gives the segments in which nothing is in use back to `malloc`: call it
+    /// when a game has ended. Otherwise they stay all over the heap, and the
+    /// next game's movie, one block of tens of megabytes, finds no place.
+    /// Returns how many bytes that were.
+    pub fn trim(&self) -> usize {
+        if !self.is_owner() {
+            return 0;
+        }
+        // SAFETY: this is the owner thread, and nothing below allocates from
+        // the pool. A segment is given back only if all blocks of all pages
+        // that were cut from it are in the lists, from which they're removed.
+        unsafe {
+            let owned = &mut *self.owned.get();
+            self.take_returned(owned);
+            let count = owned.segment_count;
+            owned.segments[..count].sort_unstable();
+            // Free blocks per page of each segment.
+            let layout = Layout::from_size_align_unchecked((count * SEGMENT_PAGES * 2).max(8), 8);
+            let counts = System.alloc_zeroed(layout).cast::<u16>();
+            if counts.is_null() {
+                return 0;
+            }
+            let first_page = |start: usize| (start + PAGE - 1) & !(PAGE - 1);
+            let mut empty = [0u16; MAX_SEGMENTS];
+            let segment_of = |segments: &[usize], address: usize| -> Option<usize> {
+                let i = segments.partition_point(|s| *s <= address).checked_sub(1)?;
+                (address < segments[i] + SEGMENT).then_some(i)
+            };
+            for class in 1..CLASSES {
+                let per_page = PAGE / (class * 8);
+                let mut block = owned.free[class];
+                while !block.is_null() {
+                    if let Some(i) = segment_of(&owned.segments[..count], block as usize) {
+                        let page = (block as usize - first_page(owned.segments[i])) / PAGE;
+                        let n = counts.add(i * SEGMENT_PAGES + page);
+                        *n += 1;
+                        if usize::from(*n) == per_page {
+                            empty[i] += 1;
+                        }
+                    }
+                    block = (*block).next;
+                }
+            }
+            System.dealloc(counts.cast(), layout);
+
+            // From here on: 1 for the segments to give back, 0 for the others.
+            for (i, pages) in empty[..count].iter_mut().enumerate() {
+                let first = first_page(owned.segments[i]);
+                let end = (owned.segments[i] + SEGMENT) & !(PAGE - 1);
+                let newest = owned.pages_end as usize == end;
+                let cut = if newest { owned.pages as usize } else { end };
+                let all_free = usize::from(*pages) == (cut - first) / PAGE;
+                *pages = u16::from(all_free);
+                if all_free {
+                    for page in first / PAGE..cut / PAGE {
+                        self.map[page / 32].fetch_and(!(1 << (page % 32)), Ordering::Relaxed);
+                    }
+                    if newest {
+                        owned.pages = null_mut();
+                        owned.pages_end = null_mut();
+                    }
+                }
+            }
+            for class in 1..CLASSES {
+                let mut kept = null_mut();
+                let mut block = owned.free[class];
+                while !block.is_null() {
+                    let next = (*block).next;
+                    let goes = segment_of(&owned.segments[..count], block as usize)
+                        .is_some_and(|i| empty[i] != 0);
+                    if !goes {
+                        (*block).next = kept;
+                        kept = block;
+                    }
+                    block = next;
+                }
+                owned.free[class] = kept;
+            }
+            let mut left = 0;
+            for i in 0..count {
+                let start = owned.segments[i];
+                if empty[i] != 0 {
+                    System.dealloc(start as *mut u8, Layout::from_size_align_unchecked(SEGMENT, 8));
+                } else {
+                    owned.segments[left] = start;
+                    left += 1;
+                }
+            }
+            owned.segment_count = left;
+            (count - left) * SEGMENT
+        }
+    }
+
+    /// `alloc` when the list of `class` is empty.
+    #[cold]
+    #[inline(never)]
+    unsafe fn refill(&self, class: usize) -> *mut u8 {
+        unsafe {
+            let owned = &mut *self.owned.get();
+            self.take_returned(owned);
             if owned.free[class].is_null() {
                 if owned.pages == owned.pages_end {
                     let start = System.alloc(Layout::from_size_align_unchecked(SEGMENT, 8));
                     if start.is_null() {
                         return null_mut();
+                    }
+                    if owned.segment_count < MAX_SEGMENTS {
+                        owned.segments[owned.segment_count] = start as usize;
+                        owned.segment_count += 1;
                     }
                     let end = (start as usize + SEGMENT) & !(PAGE - 1);
                     owned.pages = ((start as usize + PAGE - 1) & !(PAGE - 1)) as *mut u8;

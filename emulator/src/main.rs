@@ -230,6 +230,18 @@ fn arm_oom_reserve() {
     }
 }
 
+/// After a game: what the pool kept of its memory goes back to the heap, or a
+/// big movie opened next may find no place.
+fn give_back_memory() {
+    #[cfg(target_os = "vita")]
+    let freed = HEAP.trim();
+    #[cfg(not(target_os = "vita"))]
+    let freed = 0;
+    if let Some(memory) = platform::memory_summary() {
+        tracing::info!("gave back {} MB \u{b7} {memory}", freed >> 20);
+    }
+}
+
 fn run() -> anyhow::Result<()> {
     // Games run on this thread, and so do their thousands of small objects.
     #[cfg(target_os = "vita")]
@@ -823,6 +835,7 @@ impl App {
         let (key, name, path) = (game.key.clone(), game.title().to_owned(), game.path.clone());
         // Free the previous game's memory before loading the next one.
         self.session = None;
+        give_back_memory();
         arm_oom_reserve();
         self.modal = None;
         self.settings.last_game = Some(key.clone());
@@ -908,6 +921,7 @@ impl App {
         }
         let key = self.session.as_ref().map(|s| s.key.clone());
         self.session = None;
+        give_back_memory();
         self.modal = None;
         self.mode = Mode::Library;
         self.worker.set_throttled(false);
