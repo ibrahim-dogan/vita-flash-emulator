@@ -214,6 +214,16 @@ impl SuccessResponse for LocalResponse {
     }
 }
 
+/// Ads, visitor counters and score services. Most are gone, and games do without
+/// them, so nobody has to look for their files.
+fn is_ad_or_counter(url: &Url) -> bool {
+    const HOSTS: [&str; 6] =
+        ["mochiads.com", "mochibot.com", "google-analytics.com", "cpmstar.com", "doubleclick.net", "googlesyndication.com"];
+    url.host_str().is_some_and(|host| {
+        HOSTS.iter().any(|h| host.strip_suffix(h).is_some_and(|sub| sub.is_empty() || sub.ends_with('.')))
+    })
+}
+
 impl NavigatorBackend for LocalNavigator {
     fn navigate_to_url(
         &self,
@@ -245,7 +255,7 @@ impl NavigatorBackend for LocalNavigator {
                         Ok(Box::new(StaticResponse { url: url.to_string(), body: api_stub(&url) }) as Box<dyn SuccessResponse>)
                     }
                     Some(path) => {
-                        if let Some(name) = path.file_name() {
+                        if let Some(name) = path.file_name().filter(|_| !is_ad_or_counter(&url)) {
                             self.missing.lock().unwrap().push(name.to_string_lossy().into_owned());
                         }
                         Err(ErrorResponse {

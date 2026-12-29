@@ -299,7 +299,24 @@ impl SwfMovie {
     }
 
     pub fn set_url(&mut self, url: String) {
+        // RuffleVita: a movie with a web address is a remote one.
+        self.sandbox_type = SandboxType::infer(&url, &self.header);
         self.url = url;
+    }
+
+    /// RuffleVita: tell a local movie with Mochi's services that it may use the
+    /// network. There is none, but then it finds that out by an error, like on
+    /// the web since the servers are gone. If it may not even try, a score list
+    /// that never comes can cover the game.
+    ///
+    /// Not for all movies: Learn to Fly 2 stays black when it's told so.
+    pub fn trust_mochi(&mut self) {
+        const NAME: &[u8] = b"MochiServices";
+        if self.sandbox_type != SandboxType::Remote
+            && self.data.windows(NAME.len()).any(|w| w[0] == NAME[0] && w == NAME)
+        {
+            self.sandbox_type = SandboxType::LocalTrusted;
+        }
     }
 
     /// Get the URL that triggered the fetch of this SWF.

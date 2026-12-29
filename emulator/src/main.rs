@@ -837,6 +837,7 @@ impl App {
         if let Some(u) = options.url {
             movie.set_url(u);
         }
+        movie.trust_mochi();
         movie.append_parameters(options.flashvars);
         let profile = self.settings.load_profile(&key);
         let started = guarded(|| Session::new(self.gl.clone(), &self.audio, &self.window, movie, &url, key.clone(), name, profile))
