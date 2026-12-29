@@ -817,7 +817,9 @@ pub fn hit_test_point(
             .read_area(PixelRegion::for_pixel(x, y), renderer)
             .get_pixel32_raw(x, y)
             .alpha()
-            >= alpha_threshold
+            // RuffleVita: 0 means 1 (ruffle#23870), or the empty space around
+            // Super Smash Flash 2's platforms is solid.
+            >= alpha_threshold.max(1)
     } else {
         false
     }
