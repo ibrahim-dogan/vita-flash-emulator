@@ -279,6 +279,12 @@ fn run() -> anyhow::Result<()> {
     }
     platform::init_hardware();
     tracing::info!("RuffleVita {} starting", env!("CARGO_PKG_VERSION"));
+    // Development: how fast the memory is.
+    if std::env::var_os("RUFFLEVITA_MEASURE_MEMORY").is_some() {
+        for line in ruffle_core::bitmap::cpu_draw::measure().lines() {
+            tracing::info!("{line}");
+        }
+    }
     if let Some(migrated) = migrated {
         tracing::info!("{migrated}");
     }

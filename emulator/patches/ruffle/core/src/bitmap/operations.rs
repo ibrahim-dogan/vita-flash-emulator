@@ -1570,10 +1570,20 @@ fn copy_on_cpu<'gc>(
                     let width = dest_region.width() as usize;
                     let from = Color::slice_as_raw(pixels);
                     let to = Color::slice_as_raw_mut(dest_write.raw_pixels_mut());
+                    let occupied = source_read.occupied();
                     for y in 0..dest_region.height() as usize {
-                        let s = (source_region.y_min as usize + y) * source_width + source_region.x_min as usize;
+                        let row = source_region.y_min as usize + y;
+                        let s = row * source_width + source_region.x_min as usize;
                         let d = (dest_region.y_min as usize + y) * dest_width + dest_region.x_min as usize;
-                        cpu_draw::over_row(&mut to[d..d + width], &from[s..s + width], opaque);
+                        let Some(occupied) = &occupied else {
+                            cpu_draw::over_row(&mut to[d..d + width], &from[s..s + width], opaque);
+                            continue;
+                        };
+                        let left = source_region.x_min as usize;
+                        occupied.runs(row, left, left + width, |a, b| {
+                            let (a, b) = (a - left, b - left);
+                            cpu_draw::over_row(&mut to[d + a..d + b], &from[s + a..s + b], opaque);
+                        });
                     }
                     dest_write.set_cpu_dirty(context, dest_region);
                     return;

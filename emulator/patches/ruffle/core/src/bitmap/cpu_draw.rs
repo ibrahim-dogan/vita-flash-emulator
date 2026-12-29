@@ -49,15 +49,110 @@ pub fn over(dest: u32, source: u32) -> u32 {
 /// transparent or fully opaque, which take a look at four pixels at a time.
 /// `opaque` rows keep an alpha of 255.
 pub fn over_row(dest: &mut [u32], source: &[u32], opaque: bool) {
+    over_row_ahead::<AHEAD>(dest, source, opaque)
+}
+
+/// How far ahead pixels are fetched, in bytes. The Vita's processor doesn't
+/// guess that the next ones are needed.
+const AHEAD: usize = 192;
+
+/// Asks for the memory `ahead` bytes after `at` (of any address: it's a hint).
+#[inline(always)]
+fn fetch<T>(at: *const T, ahead: usize) {
+    #[cfg(target_arch = "arm")]
+    if ahead != 0 {
+        // SAFETY: `pld` never faults.
+        unsafe {
+            std::arch::asm!("pld [{0}]", in(reg) at.cast::<u8>().wrapping_add(ahead), options(nostack, preserves_flags, readonly));
+        }
+    }
+    #[cfg(not(target_arch = "arm"))]
+    let _ = (at, ahead);
+}
+
+/// `dest.copy_from_slice(source)` for long runs of pixels.
+pub fn copy_row(dest: &mut [u32], source: &[u32]) {
+    copy_row_ahead::<AHEAD>(dest, source)
+}
+
+fn copy_row_ahead<const AHEAD: usize>(dest: &mut [u32], source: &[u32]) {
+    #[cfg(target_arch = "arm")]
+    {
+        assert_eq!(dest.len(), source.len());
+        let blocks = dest.len() / 16;
+        if AHEAD != 0 && blocks != 0 {
+            // SAFETY: reads and writes `blocks` times 64 bytes, inside both.
+            unsafe {
+                std::arch::asm!(
+                    "2:",
+                    "pld [{s}, #{ahead}]",
+                    "pld [{s}, #{ahead} + 32]",
+                    "vld1.32 {{d0, d1, d2, d3}}, [{s}]!",
+                    "vld1.32 {{d4, d5, d6, d7}}, [{s}]!",
+                    "subs {n}, {n}, #1",
+                    "vst1.32 {{d0, d1, d2, d3}}, [{d}]!",
+                    "vst1.32 {{d4, d5, d6, d7}}, [{d}]!",
+                    "bne 2b",
+                    s = inout(reg) source.as_ptr() => _,
+                    d = inout(reg) dest.as_mut_ptr() => _,
+                    n = inout(reg) blocks => _,
+                    ahead = const AHEAD,
+                    out("d0") _, out("d1") _, out("d2") _, out("d3") _,
+                    out("d4") _, out("d5") _, out("d6") _, out("d7") _,
+                    options(nostack)
+                );
+            }
+            dest[blocks * 16..].copy_from_slice(&source[blocks * 16..]);
+            return;
+        }
+    }
+    dest.copy_from_slice(source);
+}
+
+/// Development: how long the ways to go through a screen of pixels take.
+pub fn measure() -> String {
+    use std::hint::black_box;
+    fn time(name: &str, out: &mut String, dest: &mut [u32], source: &[u32], f: impl Fn(&mut [u32], &[u32])) {
+        const TIMES: u32 = 10;
+        let start = std::time::Instant::now();
+        for _ in 0..TIMES {
+            for (d, s) in dest.chunks_exact_mut(640).zip(source.chunks_exact(640)) {
+                f(black_box(&mut *d), black_box(s));
+            }
+        }
+        out.push_str(&format!("{name}: {:.2} ms\n", start.elapsed().as_secs_f64() * 1000.0 / f64::from(TIMES)));
+    }
+    const LEN: usize = 640 * 480;
+    let mut out = String::new();
+    let (clear, solid, soft) = (vec![0u32; LEN], vec![0xff12_3456u32; LEN], vec![0x8012_3456u32; LEN]);
+    let mut dest = vec![0xff00_0000u32; LEN];
+    for round in 1..=2 {
+        out.push_str(&format!("measure, round {round}\n"));
+        time("measure memcpy", &mut out, &mut dest, &solid, |d, s| d.copy_from_slice(s));
+        time("measure copy, 128 ahead", &mut out, &mut dest, &solid, copy_row_ahead::<128>);
+        time("measure copy, 192 ahead", &mut out, &mut dest, &solid, copy_row_ahead::<192>);
+        time("measure copy, 320 ahead", &mut out, &mut dest, &solid, copy_row_ahead::<320>);
+        for (name, source) in [("clear", &clear), ("solid", &solid), ("soft", &soft)] {
+            time(&format!("measure over, {name}, 0 ahead"), &mut out, &mut dest, source, |d, s| over_row_ahead::<0>(d, s, true));
+            time(&format!("measure over, {name}, 192 ahead"), &mut out, &mut dest, source, |d, s| over_row_ahead::<192>(d, s, true));
+        }
+    }
+    out
+}
+
+#[inline(always)]
+fn over_row_ahead<const AHEAD: usize>(dest: &mut [u32], source: &[u32], opaque: bool) {
     let force = if opaque { 0xff00_0000 } else { 0 };
     let len = dest.len().min(source.len());
     let (dest, dest_rest) = dest[..len].as_chunks_mut::<8>();
     let (source, source_rest) = source[..len].as_chunks::<8>();
     for (d, s) in dest.iter_mut().zip(source) {
+        fetch(s, AHEAD);
         // (Not a loop: moving a vector's lanes to a register takes long.)
         if s[0] | s[1] | s[2] | s[3] | s[4] | s[5] | s[6] | s[7] == 0 {
             continue;
         }
+        fetch(d, AHEAD);
         if s[0] & s[1] & s[2] & s[3] & s[4] & s[5] & s[6] & s[7] >= 0xff00_0000 {
             *d = *s;
             continue;
@@ -69,8 +164,48 @@ pub fn over_row(dest: &mut [u32], source: &[u32], opaque: bool) {
     }
 }
 
+/// `over` for eight pixels.
+#[cfg(all(target_arch = "arm", target_feature = "neon"))]
+#[inline(always)]
+fn over_block(dest: &mut [u32; 8], source: &[u32; 8], force: u32) {
+    // SAFETY: reads and writes the eight pixels.
+    unsafe {
+        std::arch::asm!(
+            "vld4.8 {{d0, d1, d2, d3}}, [{s}]",
+            "vld4.8 {{d4, d5, d6, d7}}, [{d}]",
+            "vmvn d30, d3",
+            "vmov.i16 q14, #1",
+            "vdup.32 d31, {force}",
+            "vmull.u8 q8, d4, d30",
+            "vmull.u8 q9, d5, d30",
+            "vmull.u8 q10, d6, d30",
+            "vmull.u8 q11, d7, d30",
+            "vsra.u16 q8, q8, #8",
+            "vsra.u16 q9, q9, #8",
+            "vsra.u16 q10, q10, #8",
+            "vsra.u16 q11, q11, #8",
+            "vaddhn.i16 d4, q8, q14",
+            "vaddhn.i16 d5, q9, q14",
+            "vaddhn.i16 d6, q10, q14",
+            "vaddhn.i16 d7, q11, q14",
+            "vadd.i8 q2, q2, q0",
+            "vadd.i8 q3, q3, q1",
+            "vorr d7, d7, d31",
+            "vst4.8 {{d4, d5, d6, d7}}, [{d}]",
+            s = in(reg) source.as_ptr(),
+            d = in(reg) dest.as_mut_ptr(),
+            force = in(reg) if force != 0 { u32::MAX } else { 0 },
+            out("q0") _, out("q1") _, out("q2") _, out("q3") _,
+            out("q8") _, out("q9") _, out("q10") _, out("q11") _,
+            out("q14") _, out("q15") _,
+            options(nostack, preserves_flags)
+        );
+    }
+}
+
 /// `over` for eight pixels, without branches so that it's vectorized. (With
 /// arrays of bytes the compiler moves each byte through a register.)
+#[cfg(not(all(target_arch = "arm", target_feature = "neon")))]
 #[inline(always)]
 fn over_block(dest: &mut [u32; 8], source: &[u32; 8], force: u32) {
     const LANES: u32 = 0x00ff_00ff;

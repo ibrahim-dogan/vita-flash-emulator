@@ -600,6 +600,10 @@ pub struct BitmapRawData<'gc> {
     #[collect(require_static)]
     cleared: u8,
 
+    /// Where it isn't clear.
+    #[collect(require_static)]
+    occupied: super::occupied::Occupied,
+
     /// Holds an egui texture handle, used for rendering this Bitmap in the debug ui.
     /// This is automatically set to `None` when the texture is updated (either from
     /// marking the CPU side dirty, or from performing a GPU -> CPU sync).
@@ -695,6 +699,7 @@ mod wrapper {
                     pieces: 0,
                     spare: Vec::new(),
                     cleared: 0,
+                    occupied: Default::default(),
                     #[cfg(feature = "egui")]
                     egui_texture: Default::default(),
                 }
@@ -726,6 +731,7 @@ mod wrapper {
                 pieces: 0,
                 spare: Vec::new(),
                 cleared: 0,
+                occupied: Default::default(),
                 #[cfg(feature = "egui")]
                 egui_texture: Default::default(),
             }
@@ -1052,6 +1058,7 @@ impl<'gc> BitmapRawData<'gc> {
             pieces: 0,
             spare: Vec::new(),
             cleared: 0,
+            occupied: Default::default(),
             #[cfg(feature = "egui")]
             egui_texture: Default::default(),
         }
@@ -1079,6 +1086,7 @@ impl<'gc> BitmapRawData<'gc> {
             pieces: 0,
             spare: Vec::new(),
             cleared: 0,
+            occupied: Default::default(),
             display_objects: vec![],
             #[cfg(feature = "egui")]
             egui_texture: Default::default(),
@@ -1093,6 +1101,7 @@ impl<'gc> BitmapRawData<'gc> {
         self.width = 0;
         self.height = 0;
         self.pixels = OnceCell::new(); // free the CPU pixel buffer
+        self.occupied.reset();
         self.spare = Vec::new();
         self.shared = None;
         self.fill = Color::default();
@@ -1166,6 +1175,7 @@ impl<'gc> BitmapRawData<'gc> {
     ) {
         self.burst.add_draw(frame());
         self.pieces = 0;
+        self.occupied.change(region, self.width as usize, self.height as usize);
         self.dirty_state = DirtyState::GpuModified(sync_handle, region);
         self.inform_display_objects(gc_context);
     }
@@ -1177,6 +1187,7 @@ impl<'gc> BitmapRawData<'gc> {
     pub fn set_cpu_dirty(&mut self, gc_context: &Mutation<'gc>, region: PixelRegion) {
         debug_assert!(region.x_max <= self.width);
         debug_assert!(region.y_max <= self.height);
+        self.occupied.change(region, self.width as usize, self.height as usize);
 
         #[cfg(feature = "egui")]
         self.egui_texture.borrow_mut().take();
@@ -1222,10 +1233,25 @@ impl<'gc> BitmapRawData<'gc> {
         pixels.reserve_exact(self.width as usize * self.height as usize);
         for y in region.y_min as usize..region.y_max as usize {
             let start = y * source_width;
-            pixels.extend_from_slice(&source[start + region.x_min as usize..start + region.x_max as usize]);
+            let row = Color::slice_as_raw(&source[start + region.x_min as usize..start + region.x_max as usize]);
+            let len = pixels.len();
+            // SAFETY: the room was reserved, and `copy_row` only writes it.
+            unsafe {
+                let room = std::slice::from_raw_parts_mut(pixels.as_mut_ptr().add(len).cast::<u32>(), row.len());
+                super::cpu_draw::copy_row(room, row);
+                pixels.set_len(len + row.len());
+            }
         }
         self.pixels = OnceCell::from(pixels);
         self.shared = None;
+        self.occupied.reset();
+    }
+
+    /// RuffleVita: which parts aren't clear, if that is known. For laying it
+    /// over another bitmap.
+    pub fn occupied(&self) -> Option<super::occupied::Map<'_>> {
+        let pixels = Color::slice_as_raw(self.current_pixels()?);
+        self.occupied.read(pixels, self.width as usize)
     }
 
     /// The pixels if there are any (own or shared), `None` while every
@@ -1313,6 +1339,7 @@ impl<'gc> BitmapRawData<'gc> {
         }
         self.shared = None;
         self.fill = color;
+        self.occupied.reset();
     }
 
     #[inline]
