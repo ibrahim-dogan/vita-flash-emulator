@@ -74,7 +74,7 @@ impl LoadingScreen {
             ui::spinner(g, cx + 228.0, 389.0, 26.0, theme::PAPER, t);
         }
         if let Some(profile) = &self.profile {
-            screens::keys_row(g, profile, cx - 300.0, 600.0, 448.0, true);
+            screens::keys_row(g, profile, cx - 300.0, 600.0, 448.0);
         }
         g.text_mid_center(
             FontId::Bold,

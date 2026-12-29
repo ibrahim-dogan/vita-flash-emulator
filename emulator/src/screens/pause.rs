@@ -142,7 +142,7 @@ impl PauseMenu {
             g.text_mid(FontId::Bold, 16.5, r.x + 52.0, r.center_y(), ink, text);
         }
         if let Some(profile) = profile {
-            screens::keys_row(g, profile, 180.0, 600.0, PANEL.bottom() + 38.0, true);
+            screens::keys_row(g, profile, 180.0, 600.0, PANEL.bottom() + 38.0);
         }
         ui::footer(g, &[(Btn::Circle, "Resume"), (Btn::Cross, "Select")]);
     }

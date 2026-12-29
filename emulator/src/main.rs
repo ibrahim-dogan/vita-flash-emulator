@@ -716,7 +716,6 @@ impl App {
     /// The keys a game uses are known now: its settings can list them, and its
     /// buttons may have changed with them.
     fn keys_found(&mut self, key: &str, keys: GameKeys) {
-        self.lib_screen.invalidate_profile(key);
         let changed = !self.settings.has_profile(key) && keys.suggest(&mut self.settings.default_profile.clone());
         if changed && matches!(self.mode, Mode::Loading(_) | Mode::Playing) {
             self.toast = Some(self.keys_toast(key, &keys));
@@ -1169,7 +1168,6 @@ impl App {
                     SettingsResult::Close => {
                         if let Some(key) = key.as_deref().filter(|_| screen.profile != original) {
                             self.settings.save_profile(key, &screen.profile);
-                            self.lib_screen.invalidate_profile(key);
                         }
                         self.set_vsync(screen.vsync);
                         if self.settings.dark_mode != screen.dark_mode {
@@ -1183,7 +1181,6 @@ impl App {
                         // Close the settings as Done would, then show the bubble.
                         if let Some(k) = key.as_deref().filter(|_| screen.profile != original) {
                             self.settings.save_profile(k, &screen.profile);
-                            self.lib_screen.invalidate_profile(k);
                         }
                         self.set_vsync(screen.vsync);
                         if let Some(i) = key.as_deref().and_then(|k| self.lib.index_of(k)) {
@@ -1199,7 +1196,6 @@ impl App {
                     SettingsResult::MakeDefault => {
                         self.settings.default_profile = screen.profile.clone();
                         self.settings.save();
-                        self.lib_screen.invalidate_all_profiles();
                         self.toast = Some(Toast::new(Tone::Done, "New games will start with these settings"));
                         self.modal = Some(Modal::Settings { screen, key, original, from_pause });
                     }

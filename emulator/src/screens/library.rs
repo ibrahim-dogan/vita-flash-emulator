@@ -1,9 +1,7 @@
 //! The game browser: a scrolling list on the left, a large preview with
 //! details on the right.
 
-use std::collections::HashMap;
-
-use crate::config::{Profile, Settings, Sort};
+use crate::config::{Settings, Sort};
 use crate::input::{Btn, InputEvent, TouchPhase};
 use crate::library::{Game, Library};
 use crate::platform;
@@ -26,7 +24,7 @@ const LIST_CARD: Rect = Rect::new(20.0, 70.0, 462.0, 420.0);
 const LIST: Rect = Rect::new(LIST_CARD.x + 8.0, LIST_CARD.y + 8.0, LIST_CARD.w - 16.0, LIST_CARD.h - 16.0);
 const ROW_H: f32 = 54.0;
 const DETAIL: Rect = Rect::new(504.0, 70.0, 436.0, 420.0);
-const PREVIEW: Rect = Rect::new(504.0, 70.0, 436.0, 206.0);
+const PREVIEW: Rect = Rect::new(504.0, 70.0, 436.0, 248.0);
 
 struct Drag {
     start_y: f32,
@@ -44,8 +42,6 @@ pub struct LibraryScreen {
     tab_rects: Vec<Rect>,
     /// Keeps animating (and redrawing) until things settle.
     settled: bool,
-    /// The games' profiles; they live on disk, so don't re-read per frame.
-    profiles: HashMap<String, Profile>,
 }
 
 impl LibraryScreen {
@@ -58,7 +54,6 @@ impl LibraryScreen {
             footer_targets: Vec::new(),
             tab_rects: Vec::new(),
             settled: false,
-            profiles: HashMap::new(),
         }
     }
 
@@ -84,15 +79,6 @@ impl LibraryScreen {
             s = row_top + ROW_H + margin - LIST.h;
         }
         s.clamp(0.0, Self::max_scroll(lib))
-    }
-
-    /// Call after a game's profile changed on disk.
-    pub fn invalidate_profile(&mut self, key: &str) {
-        self.profiles.remove(key);
-    }
-
-    pub fn invalidate_all_profiles(&mut self) {
-        self.profiles.clear();
     }
 
     pub fn animating(&self) -> bool {
@@ -191,17 +177,11 @@ impl LibraryScreen {
 
     pub fn draw(&mut self, g: &mut Gfx, lib: &Library, settings: &Settings, thumbs: &mut ThumbCache, worker: &Worker, analyzing: bool) {
         ui::background(g);
-        let count = match lib.games.len() {
-            0 => String::new(),
-            1 => "1 game".into(),
-            n => format!("{n} games"),
-        };
-        let note = if analyzing { format!("{count} \u{00b7} scanning\u{2026}") } else { count };
-        self.tab_rects = screens::top_bar(g, Tab::Library, &note);
+        self.tab_rects = screens::top_bar(g, Tab::Library, if analyzing { "Scanning\u{2026}" } else { "" });
 
         if lib.games.is_empty() {
             empty_state(g);
-            self.footer_targets = ui::footer(g, &[(Btn::Triangle, "Options"), (Btn::R, "Explore")]);
+            self.footer_targets = ui::footer(g, &[(Btn::R, "Explore"), (Btn::Triangle, "Options")]);
             ui::footer_credit(g);
             return;
         }
@@ -225,16 +205,15 @@ impl LibraryScreen {
         // ---- details
         let game = &lib.games[self.selected];
         thumbs.want(&game.key, lib, worker);
-        let profile = self.profiles.entry(game.key.clone()).or_insert_with(|| settings.load_profile(&game.key));
-        draw_details(g, game, profile, thumbs);
+        draw_details(g, game, thumbs);
 
         let sort_label = match settings.sort {
-            Sort::Recent => "Sort: Recent",
-            Sort::Name => "Sort: A\u{2013}Z",
+            Sort::Recent => "Recent first",
+            Sort::Name => "A\u{2013}Z",
         };
         self.footer_targets = ui::footer(
             g,
-            &[(Btn::Square, sort_label), (Btn::Triangle, "Options"), (Btn::Cross, "Play")],
+            &[(Btn::R, "Explore"), (Btn::Square, sort_label), (Btn::Triangle, "Options"), (Btn::Cross, "Play")],
         );
         ui::footer_credit(g);
     }
@@ -276,76 +255,58 @@ fn draw_row(g: &mut Gfx, game: &Game, r: Rect, selected: bool, thumbs: &ThumbCac
     cover(g, game, thumb, 8.0, 2.0, thumbs, false);
     let tx = thumb.right() + 12.0;
     let max_w = r.right() - tx - 12.0;
-    let title = g.ellipsize(FontId::Bold, 16.5, game.title(), max_w);
+    let title = g.ellipsize(FontId::Bold, 17.0, game.title(), max_w);
     let ink = if selected { theme::ON_ACCENT } else { theme::INK };
-    g.text_mid(FontId::Bold, 16.5, tx, r.y + r.h * 0.36, ink, &title);
-
-    let mut sub = Vec::new();
-    if let Some(info) = &game.db.info {
-        sub.push(if info.as3 { "AS3".to_owned() } else { "AS1/2".to_owned() });
-    } else if game.db.error.is_some() {
-        sub.push("Unreadable".to_owned());
-    }
-    sub.push(ui::human_size(game.db.size));
-    if let Some(folder) = game.folder.as_ref().filter(|f| !f.eq_ignore_ascii_case(game.title())) {
-        sub.push(folder.clone());
-    }
-    let sub = g.ellipsize(FontId::Regular, 13.0, &sub.join("  \u{00b7}  "), max_w);
+    // A second line only where it tells games apart, or that one won't start.
+    let sub = if game.db.error.is_some() {
+        Some("Unreadable".to_owned())
+    } else {
+        game.folder.clone().filter(|f| !f.eq_ignore_ascii_case(game.title()))
+    };
+    let Some(sub) = sub else {
+        g.text_mid(FontId::Bold, 17.0, tx, r.center_y(), ink, &title);
+        return;
+    };
+    g.text_mid(FontId::Bold, 17.0, tx, r.y + r.h * 0.36, ink, &title);
+    let sub = g.ellipsize(FontId::Regular, 13.0, &sub, max_w);
     let sub_color = if selected { theme::ON_ACCENT.alpha(0.7) } else { theme::MUTED };
-    g.text_mid(FontId::Regular, 13.0, tx, r.y + r.h * 0.7, sub_color, &sub);
+    g.text_mid(FontId::Regular, 13.0, tx, r.y + r.h * 0.72, sub_color, &sub);
 }
 
-fn draw_details(g: &mut Gfx, game: &Game, profile: &Profile, thumbs: &ThumbCache) {
+/// The picture, the name, and what the player may want to know before playing.
+/// (The file's inner values and the game's keys are in its options.)
+fn draw_details(g: &mut Gfx, game: &Game, thumbs: &ThumbCache) {
     g.rounded(PREVIEW.offset(theme::SHADOW, theme::SHADOW), theme::RADIUS + 2.0, theme::INK);
     cover(g, game, PREVIEW, theme::RADIUS + 2.0, theme::BORDER, thumbs, true);
 
-    let mut y = PREVIEW.bottom() + 32.0;
+    let mut y = PREVIEW.bottom() + 36.0;
     let lines = g.wrap(FontId::Display, 30.0, game.title(), DETAIL.w, 2);
     for line in &lines {
         ui::shadow_text(g, FontId::Display, 30.0, DETAIL.x, y, theme::PAPER, line);
         y += 34.0;
     }
-    y -= 6.0;
-
-    let mut x = DETAIL.x;
-    if let Some(info) = &game.db.info {
-        let (label, c) = if info.as3 { ("AS3", theme::TOMATO) } else { ("AS1/2", theme::SUN) };
-        x += ui::chip(g, x, y, label, c) + 7.0;
-        x += ui::chip(g, x, y, &format!("SWF {}", info.version), theme::PAPER) + 7.0;
-        if info.width > 0 {
-            x += ui::chip(g, x, y, &format!("{}\u{00d7}{}", info.width, info.height), theme::PAPER) + 7.0;
-        }
-        x += ui::chip(g, x, y, &format!("{:.0} fps", info.fps), theme::PAPER) + 7.0;
-    } else if let Some(err) = &game.db.error {
-        x += ui::chip(g, x, y, err, theme::TOMATO) + 7.0;
-    } else {
-        x += ui::chip(g, x, y, "Reading\u{2026}", theme::PAPER) + 7.0;
-    }
-    ui::chip(g, x, y, &ui::human_size(game.db.size), theme::PAPER);
-    y += 46.0;
 
     let played = if game.db.last_played > 0 {
-        let when = ui::relative_time(game.db.last_played, platform::now_unix());
-        match game.db.play_count {
-            1 => format!("Played {when}"),
-            n => format!("Played {when} \u{00b7} {n} sessions"),
-        }
+        format!("Played {}", ui::relative_time(game.db.last_played, platform::now_unix()).to_lowercase())
     } else {
         "Not played yet".into()
     };
-    g.icon(Icon::Play, DETAIL.x - 2.0, y - 8.0, 16.0, theme::ON_BLUE_DIM);
-    g.text_mid(FontId::Bold, 14.5, DETAIL.x + 20.0, y, theme::PAPER, &played);
-    if let Some(speed) = game.db.speed {
-        y += 24.0;
-        let (color, text) = match speed {
-            s if s >= 0.93 => (theme::MINT, "Ran at full speed".to_owned()),
-            s if s >= 0.7 => (theme::SUN, format!("Ran at {:.0}% of its speed", s * 100.0)),
-            s => (theme::TOMATO, format!("Ran at {:.0}% of its speed", s * 100.0)),
-        };
+    let text = format!("{played}  \u{00b7}  {}", ui::human_size(game.db.size));
+    g.text_mid(FontId::Bold, 15.0, DETAIL.x, y, theme::ON_BLUE_DIM, &text);
+    y += 28.0;
+
+    let status = match (&game.db.error, game.db.speed) {
+        (Some(err), _) => Some((theme::TOMATO, err.to_string())),
+        (None, Some(s)) if s >= 0.93 => Some((theme::MINT, "Runs at full speed".to_owned())),
+        (None, Some(s)) if s >= 0.7 => Some((theme::SUN, format!("Runs at {:.0}% of its speed", s * 100.0))),
+        (None, Some(s)) => Some((theme::TOMATO, format!("Runs at {:.0}% of its speed", s * 100.0))),
+        (None, None) => None,
+    };
+    if let Some((color, text)) = status {
         g.circle(DETAIL.x + 6.0, y, 5.0, color);
-        g.text_mid(FontId::Bold, 14.5, DETAIL.x + 20.0, y, theme::PAPER, &text);
+        let text = g.ellipsize(FontId::Bold, 15.0, &text, DETAIL.w - 20.0);
+        g.text_mid(FontId::Bold, 15.0, DETAIL.x + 20.0, y, theme::PAPER, &text);
     }
-    screens::keys_row(g, profile, DETAIL.x, DETAIL.w, (y + 32.0).min(DETAIL.bottom() - 14.0), false);
 }
 
 fn empty_state(g: &mut Gfx) {

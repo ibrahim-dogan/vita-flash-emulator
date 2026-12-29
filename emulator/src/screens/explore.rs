@@ -461,9 +461,9 @@ impl ExploreScreen {
         ui::background(g);
         let note = match (&self.catalog, &self.state) {
             (Some(c), _) if !self.query.is_empty() => format!("{} of {} games", group(self.view.len()), group(c.entries.len())),
-            (Some(c), CatalogState::Fetching { .. }) => format!("{} games \u{00b7} refreshing\u{2026}", group(c.entries.len())),
-            (Some(c), _) => format!("{} games", group(c.entries.len())),
-            (None, _) => String::new(),
+            (Some(_), CatalogState::Fetching { .. }) => "Refreshing\u{2026}".into(),
+            // (The search field says how many there are.)
+            _ => String::new(),
         };
         self.tab_rects = screens::top_bar(g, Tab::Explore, &note);
 
@@ -504,7 +504,7 @@ impl ExploreScreen {
             }
             None => "",
         };
-        let mut hints: Vec<(Btn, &str)> = vec![(Btn::Square, "Next shelf"), (Btn::Triangle, "Search")];
+        let mut hints: Vec<(Btn, &str)> = vec![(Btn::L, "Library"), (Btn::Square, "Next shelf"), (Btn::Triangle, "Search")];
         if !self.query.is_empty() {
             hints.push((Btn::Circle, "Clear"));
         }
@@ -570,7 +570,7 @@ impl ExploreScreen {
         g.rounded_outline(SEARCH, 10.0, 2.0, theme::INK, fill);
         g.icon(Icon::Search, SEARCH.x + 12.0, SEARCH.center_y() - 10.0, 20.0, theme::ink_on(fill));
         let x = SEARCH.x + 42.0;
-        let max_w = SEARCH.w - 42.0 - 44.0;
+        let max_w = SEARCH.w - 42.0 - 16.0;
         if self.query.is_empty() && !self.searching {
             let n = self.catalog.as_ref().map_or(0, |c| c.entries.len());
             g.text_mid(FontId::Bold, 15.0, x, SEARCH.center_y(), theme::MUTED, &format!("Search {} games", group(n)));
@@ -581,8 +581,6 @@ impl ExploreScreen {
                 g.rect(Rect::new(x + w + 2.0, SEARCH.center_y() - 10.0, 2.0, 20.0), theme::INK);
             }
         }
-        let glyph = if self.query.is_empty() || self.searching { Btn::Triangle } else { Btn::Circle };
-        ui::button_glyph(g, glyph, SEARCH.right() - 22.0, SEARCH.center_y(), 22.0);
     }
 
     fn draw_row(&self, g: &mut Gfx, e: &Entry, r: Rect, selected: bool) {
@@ -601,17 +599,17 @@ impl ExploreScreen {
 
         let tx = thumb.right() + 12.0;
         let badge = if self.download.as_ref().is_some_and(|d| d.slug == e.slug) {
-            Some(("SAVING", theme::SUN))
+            Some(("Saving", theme::SUN))
         } else if self.owns(e) {
-            Some(("IN LIBRARY", theme::MINT))
+            Some(("In library", theme::MINT))
         } else {
             match catalog::tested(&e.slug) {
-                Some(Tested::Full) => Some(("FULL SPEED", theme::PAPER)),
-                Some(Tested::Slow) if self.sort == Sort::Tested => Some(("SLOW", theme::TOMATO)),
+                Some(Tested::Full) => Some(("Full speed", theme::MINT)),
+                Some(Tested::Slow) if self.sort == Sort::Tested => Some(("Slow", theme::TOMATO)),
                 _ => None,
             }
         };
-        let badge_w = badge.map_or(0.0, |(t, _)| g.measure(FontId::Bold, 11.0, t) + 16.0);
+        let badge_w = badge.map_or(0.0, |(t, _)| g.measure(FontId::Bold, 13.0, t) + 16.0);
         let max_w = r.right() - tx - 12.0 - if badge_w > 0.0 { badge_w + 8.0 } else { 0.0 };
         let title = g.ellipsize(FontId::Bold, 16.5, &e.title, max_w);
         let ink = if selected { theme::ON_ACCENT } else { theme::INK };
@@ -619,9 +617,6 @@ impl ExploreScreen {
         // The size is only known once the game has been looked at.
         let probe = self.probes.get(&e.slug);
         let mut sub: Vec<String> = Vec::new();
-        if let Some(Ok(info)) = probe.and_then(|p| p.info.as_ref()) {
-            sub.push(if info.as3 { "AS3".into() } else { "AS1/2".into() });
-        }
         if let Some(total) = probe.and_then(|p| p.total) {
             sub.push(ui::human_size(total));
         }
@@ -631,9 +626,10 @@ impl ExploreScreen {
         let sub_color = if selected { theme::ON_ACCENT.alpha(0.7) } else { theme::MUTED };
         g.text_mid(FontId::Regular, 13.0, tx, r.y + r.h * 0.7, sub_color, &sub.join("  \u{00b7}  "));
         if let Some((text, fill)) = badge {
-            let b = Rect::new(r.right() - 10.0 - badge_w, r.center_y() - 11.0, badge_w, 22.0);
-            g.rounded_outline(b, 6.0, 2.0, theme::INK, fill);
-            g.text_mid_center(FontId::Bold, 11.0, b.center_x(), b.center_y(), theme::ink_on(fill), text);
+            let x = r.right() - 14.0 - badge_w;
+            g.circle(x + 5.0, r.center_y(), 6.0, theme::INK);
+            g.circle(x + 5.0, r.center_y(), 4.0, fill);
+            g.text_mid(FontId::Bold, 13.0, x + 16.0, r.center_y(), sub_color, text);
         }
     }
 
@@ -667,25 +663,17 @@ impl ExploreScreen {
         y += 28.0;
 
         let probe = self.probes.get(&e.slug);
-        let mut x = DETAIL.x;
-        match probe.and_then(|p| p.info.as_ref()) {
-            Some(Ok(info)) => {
-                let (label, c) = if info.as3 { ("AS3", theme::TOMATO) } else { ("AS1/2", theme::SUN) };
-                x += ui::chip(g, x, y, label, c) + 7.0;
-                x += ui::chip(g, x, y, &format!("SWF {}", info.version), theme::PAPER) + 7.0;
-                if info.width > 0 {
-                    x += ui::chip(g, x, y, &format!("{}\u{00d7}{}", info.width, info.height), theme::PAPER) + 7.0;
-                }
-                x += ui::chip(g, x, y, &format!("{:.0} fps", info.fps), theme::PAPER) + 7.0;
-            }
-            Some(Err(_)) => x += ui::chip(g, x, y, "No details", theme::PAPER) + 7.0,
-            None => x += ui::chip(g, x, y, "Checking\u{2026}", theme::PAPER) + 7.0,
-        }
         let size = probe.and_then(|p| p.total);
-        if let Some(size) = size {
-            ui::chip(g, x, y, &ui::human_size(size), theme::PAPER);
+        let mut facts: Vec<String> = size.map(ui::human_size).into_iter().collect();
+        if !e.date.is_empty() {
+            facts.push(format!("Added {}", pretty_date(&e.date)));
         }
-        y += 46.0;
+        if e.downloads > 0 {
+            facts.push(format!("{} download{}", group(e.downloads as usize), if e.downloads == 1 { "" } else { "s" }));
+        }
+        y += 6.0;
+        g.text_mid(FontId::Bold, 14.0, DETAIL.x, y, theme::ON_BLUE_DIM, &facts.join("  \u{00b7}  "));
+        y += 24.0;
 
         // Action area.
         let area = Rect::new(DETAIL.x, y, DETAIL.w, 40.0);
@@ -722,17 +710,8 @@ impl ExploreScreen {
             "Download"
         };
         y += 56.0;
-        let mut added = if e.date.is_empty() { String::new() } else { format!("Added {}", pretty_date(&e.date)) };
-        if e.downloads > 0 {
-            if !added.is_empty() {
-                added.push_str("  \u{00b7}  ");
-            }
-            added.push_str(&format!("{} download{}", group(e.downloads as usize), if e.downloads == 1 { "" } else { "s" }));
-        }
-        g.icon(Icon::Clock, DETAIL.x - 2.0, y - 8.0, 16.0, theme::ON_BLUE_DIM);
-        g.text_mid(FontId::Bold, 14.0, DETAIL.x + 20.0, y, theme::ON_BLUE_DIM, &added);
         if let Some(t) = catalog::tested(&e.slug) {
-            y += 26.0;
+            y += 4.0;
             let (color, text) = match t {
                 Tested::Full => (theme::MINT, "Tested: runs at full speed on the Vita"),
                 Tested::Nearly => (theme::SUN, "Tested: runs close to full speed on the Vita"),

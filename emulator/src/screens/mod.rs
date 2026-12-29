@@ -20,9 +20,9 @@ use crate::thumbs::ThumbKind;
 use crate::ui::{self, FontId, Gfx, Icon, Rect, Texture, theme};
 use crate::worker::{Job, Worker};
 
-/// What moves the player and what the face buttons send, in one line of at
-/// most `width`.
-pub fn keys_row(g: &mut Gfx, profile: &Profile, x: f32, width: f32, cy: f32, centered: bool) {
+/// What moves the player and what the face buttons send, in one line in
+/// the middle of `width`.
+pub fn keys_row(g: &mut Gfx, profile: &Profile, x: f32, width: f32, cy: f32) {
     const GLYPH: f32 = 29.0;
     const GAP: f32 = 14.0;
     let moves = match (profile.action(Btn::Up), profile.left_stick) {
@@ -48,7 +48,7 @@ pub fn keys_row(g: &mut Gfx, profile: &Profile, x: f32, width: f32, cy: f32, cen
     });
     let fit = fit.count();
     let used = widths[..fit].iter().sum::<f32>() - GAP;
-    let mut x = if centered { (x + (width - used) * 0.5).round() } else { x };
+    let mut x = (x + (width - used) * 0.5).round();
     for ((button, cap), w) in row.iter().zip(&widths).take(fit) {
         match button {
             Some(b) => {
@@ -71,7 +71,7 @@ pub enum Tab {
     Explore,
 }
 
-/// Wordmark, Library/Explore tabs, a note (e.g. "12 games") and the clock.
+/// Wordmark, Library/Explore tabs, a note (e.g. "Scanning") and the clock.
 /// Returns the tab rectangles, for touch.
 pub fn top_bar(g: &mut Gfx, active: Tab, note: &str) -> Vec<Rect> {
     let cy = 35.0;
@@ -79,7 +79,7 @@ pub fn top_bar(g: &mut Gfx, active: Tab, note: &str) -> Vec<Rect> {
     let names = ["Library", "Explore"];
     let rects = ui::tabs(g, 20.0 + w + 26.0, cy, &names, active as usize);
     if let Some(last) = rects.last() {
-        let x = last.right() + 22.0 + ui::button_glyph_width(g, crate::input::Btn::R, 22.0) + 16.0;
+        let x = last.right() + 24.0;
         let max_w = SCREEN_W as f32 - 180.0 - x;
         let note = g.ellipsize(FontId::Bold, 14.0, note, max_w);
         g.text_mid(FontId::Bold, 14.0, x, cy, theme::ON_BLUE_DIM, &note);

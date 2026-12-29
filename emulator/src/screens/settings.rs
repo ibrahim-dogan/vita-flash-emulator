@@ -70,7 +70,7 @@ enum Row {
 const PANEL: Rect = Rect::new(96.0, 28.0, 768.0, 462.0);
 const LIST_TOP: f32 = PANEL.y + 112.0;
 const LIST_H: f32 = PANEL.h - 124.0;
-const ROW_H: f32 = 42.0;
+const ROW_H: f32 = 48.0;
 
 /// The controls as they lie on the console: the left hand's, the right hand's.
 const LEFT_HAND: [Row; 7] = [
@@ -509,7 +509,7 @@ impl SettingsScreen {
         match &self.picker {
             Some(p) => p.draw(g),
             None if self.tabs.len() > 1 => {
-                ui::footer(g, &[(Btn::R, "Tab"), (Btn::Circle, "Done"), (Btn::Cross, action)]);
+                ui::footer(g, &[(Btn::R, "Next tab"), (Btn::Circle, "Done"), (Btn::Cross, action)]);
             }
             None => {
                 ui::footer(g, &[(Btn::Circle, "Done"), (Btn::Cross, action)]);
@@ -585,48 +585,37 @@ impl SettingsScreen {
         };
         vita::draw(g, x, y, w, marked);
 
-        // The keys the game uses, those without a button in red.
-        if self.keys.is_empty() {
-            return;
-        }
+        // Keys of the game that no button sends. (All are in "Game keys".)
         // Most games that take the arrows and WASD take either.
         let has = |names: [&str; 4]| names.iter().all(|n| !senders(&self.profile, keys::key(n)).is_empty());
         let moves = has(["Up", "Down", "Left", "Right"]) || has(["W", "A", "S", "D"]);
-        let no_button = |k: u16| {
-            let is_move = ["Up", "Down", "Left", "Right", "W", "A", "S", "D"].contains(&keys::get(k).id);
-            senders(&self.profile, k).is_empty() && !(moves && is_move)
-        };
-        let missing = self.keys.iter().filter(|k| no_button(**k)).count();
-        let mut cy = y + w / vita::ASPECT + 34.0;
-        let title = match missing {
-            0 => "Every key of this game has a button",
-            1 => "One key of this game has no button",
-            _ => "Some keys of this game have no button",
-        };
-        g.text_mid_center(FontId::Bold, 13.5, PANEL.center_x(), cy, theme::MUTED, title);
+        let missing = self.keys.iter().filter(|k| {
+            let is_move = ["Up", "Down", "Left", "Right", "W", "A", "S", "D"].contains(&keys::get(**k).id);
+            senders(&self.profile, **k).is_empty() && !(moves && is_move)
+        });
+        let mut caps: Vec<(String, f32)> = Vec::new();
+        for k in missing {
+            let cap = keys::cap_name(*k);
+            let w = ui::keycap_width(g, &cap);
+            caps.push((cap, w));
+        }
+        if caps.is_empty() {
+            return;
+        }
+        let mut cy = y + w / vita::ASPECT + 40.0;
+        g.text_mid_center(FontId::Regular, 14.0, PANEL.center_x(), cy, theme::MUTED, "No button for");
         cy += 28.0;
-        // Those first, in centred lines.
-        let mut order: Vec<u16> = self.keys.clone();
-        order.sort_by_key(|k| !no_button(*k));
-        let caps: Vec<(String, bool, f32)> = order
-            .iter()
-            .map(|k| {
-                let cap = keys::cap_name(*k);
-                let w = ui::keycap_width(g, &cap);
-                (cap, no_button(*k), w)
-            })
-            .collect();
         let (mut i, max_w) = (0, w + 8.0);
-        for _ in 0..3 {
+        for _ in 0..2 {
             let mut line_w = 0.0;
             let start = i;
-            while i < caps.len() && line_w + caps[i].2 <= max_w {
-                line_w += caps[i].2 + 6.0;
+            while i < caps.len() && line_w + caps[i].1 <= max_w {
+                line_w += caps[i].1 + 6.0;
                 i += 1;
             }
             let mut x = PANEL.center_x() - (line_w - 6.0) * 0.5;
-            for (cap, missing, _) in &caps[start..i] {
-                x += ui::keycap(g, x, cy, cap, if *missing { theme::TOMATO } else { theme::PAPER_DIM }) + 6.0;
+            for (cap, _) in &caps[start..i] {
+                x += ui::keycap(g, x, cy, cap, theme::PAPER_DIM) + 6.0;
             }
             cy += 31.0;
         }

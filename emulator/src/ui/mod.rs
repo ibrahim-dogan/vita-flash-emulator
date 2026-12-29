@@ -135,15 +135,6 @@ pub fn wordmark(g: &mut Gfx, x: f32, cy: f32, size: f32) -> f32 {
     tx + w - x
 }
 
-/// A small outlined label, e.g. "AS3" or "3.8 MB". Returns its width.
-pub fn chip(g: &mut Gfx, x: f32, y: f32, text: &str, fill: Color) -> f32 {
-    let w = g.measure(FontId::Bold, 13.0, text) + 18.0;
-    let r = Rect::new(x, y, w.round(), 26.0);
-    g.rounded_outline(r, 7.0, 2.0, theme::INK, fill);
-    g.text_mid_center(FontId::Bold, 13.0, r.center_x(), r.center_y(), theme::ink_on(fill), text);
-    r.w
-}
-
 /// A progress bar in a paper track; `p` is 0..=1.
 pub fn progress_bar(g: &mut Gfx, r: Rect, p: f32, left: &str, right: &str) {
     card_with(g, r, 10.0, theme::PAPER, theme::BORDER, 4.0);
@@ -174,13 +165,10 @@ pub fn progress_bar(g: &mut Gfx, r: Rect, p: f32, left: &str, right: &str) {
     }
 }
 
-/// "Library / Explore" style tabs with L and R glyphs on either side.
-/// Returns the tab rectangles, for touch.
+/// "Library / Explore" style tabs. Returns the tab rectangles, for touch.
+/// (L and R switch them: the footer says so. Buttons are shown there only.)
 pub fn tabs(g: &mut Gfx, x: f32, cy: f32, names: &[&str], active: usize) -> Vec<Rect> {
     let mut x = x;
-    let lw = button_glyph_width(g, Btn::L, 22.0);
-    button_glyph(g, Btn::L, x + lw * 0.5, cy, 22.0);
-    x += lw + 10.0;
     let mut rects = Vec::new();
     for (i, name) in names.iter().enumerate() {
         let w = g.measure(FontId::Display, 19.0, name) + 30.0;
@@ -191,8 +179,6 @@ pub fn tabs(g: &mut Gfx, x: f32, cy: f32, names: &[&str], active: usize) -> Vec<
         rects.push(r);
         x += r.w + 10.0;
     }
-    let rw = button_glyph_width(g, Btn::R, 22.0);
-    button_glyph(g, Btn::R, x + rw * 0.5, cy, 22.0);
     rects
 }
 
