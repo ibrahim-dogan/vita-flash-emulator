@@ -2,7 +2,7 @@ use crate::avm1::function::ExecutionReason;
 use crate::avm1::globals::as_broadcaster::BroadcasterFunctions;
 use crate::avm1::globals::{as_broadcaster, create_globals};
 use crate::avm1::object::stage_object;
-use crate::avm1::property_map::PropertyMap;
+use crate::avm1::property_map::{is_resolve_defined, PropertyMap};
 use crate::avm1::scope::Scope;
 use crate::avm1::{scope, Activation, ActivationIdentifier, Error, Object, Value};
 use crate::context::UpdateContext;
@@ -293,6 +293,15 @@ impl<'gc> Avm1<'gc> {
     ) {
         if context.avm1.halted {
             // We've been told to ignore all future execution.
+            return;
+        }
+
+        // RuffleVita: every clip is asked for its `onEnterFrame` in every
+        // frame, and nearly none has one.
+        if name.get(0) == Some(u16::from(b'o'))
+            && !is_resolve_defined()
+            && !obj.may_have_one_of(context, &[name], 0)
+        {
             return;
         }
 

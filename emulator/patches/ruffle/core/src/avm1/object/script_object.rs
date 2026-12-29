@@ -710,15 +710,21 @@ impl<'gc> Object<'gc> {
         dobj.is_some_and(|o| stage_object::has_display_object_property(o, activation, name))
     }
 
-    /// RuffleVita: whether `has_property` may be true for one of `names`, none
-    /// of which starts with `_`. `is_proto`: this is some object's prototype,
-    /// so the answer is kept while looking for the object under the mouse.
+    /// RuffleVita: whether `has_property` may be true for one of `names`, all
+    /// of which start with an o. `depth`: 0 for the object itself, more for its
+    /// prototypes, whose answers are kept while looking for the object under
+    /// the mouse.
     pub fn may_have_one_of(
         self,
         context: &UpdateContext<'gc>,
         names: &[AvmString<'gc>],
-        is_proto: bool,
+        depth: u8,
     ) -> bool {
+        if depth == u8::MAX {
+            // Prototypes in a circle: let the usual lookup report it.
+            return true;
+        }
+        let is_proto = depth > 0;
         let address = self.as_ptr() as usize;
         if is_proto {
             if let Some(known) = crate::display_object::kept_answer(address) {
@@ -737,7 +743,7 @@ impl<'gc> Object<'gc> {
                     o.as_container().is_some_and(|c| c.may_have_child_named(names))
                 }),
             }
-            || matches!(proto, Some(Value::Object(proto)) if proto.may_have_one_of(context, names, true));
+            || matches!(proto, Some(Value::Object(proto)) if proto.may_have_one_of(context, names, depth + 1));
         if is_proto {
             crate::display_object::keep_answer(address, answer);
         }

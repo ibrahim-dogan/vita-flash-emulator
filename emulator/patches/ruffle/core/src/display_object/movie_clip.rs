@@ -2498,7 +2498,7 @@ impl<'gc> MovieClip<'gc> {
         } else if let Some(object) = self.0.object1.get() {
             let names = ClipEvent::button_event_methods(&context.strings);
             // Nearly no clip has any, and this is asked for each one.
-            if !object.may_have_one_of(context, &names, false) {
+            if !object.may_have_one_of(context, &names, 0) {
                 return false;
             }
             let mut activation = Avm1Activation::from_nothing(
