@@ -273,7 +273,29 @@ pub fn exec<'gc>(
                 )?));
             }
 
-            let arguments = activation.resolve_parameters(method, arguments, signature)?;
+            // RuffleVita: the usual few arguments need no list on the heap.
+            let mut few = [Value::Undefined; 4];
+            let many;
+            let arguments = if signature.len() <= few.len()
+                && arguments.len() <= signature.len()
+                && signature[arguments.len()..].iter().all(|p| p.default_value.is_some())
+            {
+                for (i, param) in signature.iter().enumerate() {
+                    let arg = if i < arguments.len() {
+                        arguments.get_at(i)
+                    } else {
+                        param.default_value.expect("checked")
+                    };
+                    few[i] = match param.param_type {
+                        None => arg,
+                        Some(class) => arg.coerce_to_type(&mut activation, class)?,
+                    };
+                }
+                &few[..signature.len()]
+            } else {
+                many = activation.resolve_parameters(method, arguments, signature)?;
+                &many
+            };
 
             #[cfg(feature = "tracy_avm")]
             let _span = {
@@ -288,7 +310,7 @@ pub fn exec<'gc>(
 
             activation.context.avm2.push_call(mc, method);
 
-            native_method(&mut activation, receiver, &arguments)
+            native_method(&mut activation, receiver, arguments)
         }
         MethodKind::Bytecode { .. } => {
             crate::rv_deep_zone!(Avm2CallSetup);
