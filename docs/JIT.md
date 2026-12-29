@@ -1,8 +1,11 @@
 # AS3 JIT (experimental)
 
 `core/src/avm2/jit.rs` and `jit/` compile AS3 methods to ARM code while a game
-runs. It is off by default: *Game settings > AS3 compiler (experimental)*, read
-when the game starts. It only exists on 32-bit ARM; desktop builds interpret.
+runs. It is on by default (*Game settings > Faster code*, read when a game
+starts). If the app crashes while a game's code is compiled, `src/compiler.rs`
+finds the crash dump at the next start and leaves the compiler off for that game.
+`RUFFLEVITA_JIT=0/1` overrides the setting. It only exists on 32-bit ARM; desktop
+builds interpret.
 
 - A method compiles on its second call. Compiled code works on the
   interpreter's own stack frame, so it can hand a method back at any op.

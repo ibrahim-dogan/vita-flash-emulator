@@ -226,6 +226,26 @@ impl PhysicsMode {
     }
 }
 
+/// Whether AS3 code is compiled on the console (see `compiler`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Compiler {
+    /// Unless the game crashed with it.
+    Auto,
+    On,
+    Off,
+}
+
+impl Compiler {
+    pub const ALL: [Compiler; 3] = [Compiler::Auto, Compiler::On, Compiler::Off];
+    pub fn label(self) -> &'static str {
+        match self {
+            Compiler::Auto => "Automatic",
+            Compiler::On => "On",
+            Compiler::Off => "Off",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Profile {
@@ -235,8 +255,8 @@ pub struct Profile {
     pub scale: ScaleMode,
     pub quality: Quality,
     pub physics: PhysicsMode,
-    /// Compile AS3 code on the console (`avm2::jit`). Read when a game starts.
-    pub jit: bool,
+    /// Read when a game starts.
+    pub compiler: Compiler,
     pub show_fps: FpsView,
     pub fps_corner: Corner,
     /// Virtual cursor speed, 1..=10.
@@ -268,7 +288,7 @@ impl Default for Profile {
             scale: ScaleMode::Fit,
             quality: Quality::High,
             physics: PhysicsMode::Normal,
-            jit: false,
+            compiler: Compiler::Auto,
             show_fps: FpsView::Off,
             fps_corner: Corner::TopLeft,
             cursor_speed: 5,

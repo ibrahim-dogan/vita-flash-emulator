@@ -2,7 +2,7 @@
 //! launcher's own (General). Used from the library, Explore (General only)
 //! and the in-game pause menu (where changes apply live).
 
-use crate::config::{Action, Corner, FpsView, PhysicsMode, Profile, Quality, ScaleMode, StickMode};
+use crate::config::{Action, Compiler, Corner, FpsView, PhysicsMode, Profile, Quality, ScaleMode, StickMode};
 use crate::input::{Btn, InputEvent, Panel, TouchPhase};
 use crate::keys;
 use crate::keyscan::{Sender, senders};
@@ -55,7 +55,7 @@ enum Row {
     Scale,
     Quality,
     Physics,
-    Jit,
+    Compiler,
     ShowFps,
     FpsCorner,
     CursorSpeed,
@@ -183,7 +183,7 @@ impl SettingsScreen {
                 Row::Scale,
                 Row::Quality,
                 Row::Physics,
-                Row::Jit,
+                Row::Compiler,
                 Row::ShowFps,
                 Row::FpsCorner,
                 Row::CursorSpeed,
@@ -227,7 +227,7 @@ impl SettingsScreen {
             Row::Scale => p.scale = step(&ScaleMode::ALL, p.scale, dir),
             Row::Quality => p.quality = step(&Quality::ALL, p.quality, dir),
             Row::Physics => p.physics = step(&PhysicsMode::ALL, p.physics, dir),
-            Row::Jit => p.jit = !p.jit,
+            Row::Compiler => p.compiler = step(&Compiler::ALL, p.compiler, dir),
             Row::ShowFps => p.show_fps = step(&FpsView::ALL, p.show_fps, dir),
             Row::FpsCorner => p.fps_corner = step(&Corner::ALL, p.fps_corner, dir),
             Row::RearTouch => p.rear_touch = !p.rear_touch,
@@ -428,7 +428,7 @@ impl SettingsScreen {
             Row::Scale => (p.scale.label().into(), true),
             Row::Quality => (p.quality.label().into(), true),
             Row::Physics => (p.physics.label().into(), true),
-            Row::Jit => (on_off(p.jit), true),
+            Row::Compiler => (p.compiler.label().into(), true),
             Row::ShowFps => (p.show_fps.label().into(), true),
             Row::FpsCorner => (p.fps_corner.label().into(), true),
             Row::RearTouch => (on_off(p.rear_touch), true),
@@ -450,7 +450,7 @@ impl SettingsScreen {
             Row::Scale => ("Screen fit", Some("How the game fills the 960\u{00d7}544 screen")),
             Row::Quality => ("Render quality", Some("Low turns off bitmap smoothing")),
             Row::Physics => ("Physics speed", Some("Fast speeds up physics-heavy games; a little looser")),
-            Row::Jit => ("AS3 compiler (experimental)", Some("Runs AS3 code faster; applies from the next start")),
+            Row::Compiler => ("Faster code", Some("Compiles AS3 games; Automatic stops if one crashes. From the next start")),
             Row::ShowFps => ("Speed display", Some("How fast the game runs, of the speed it was made for")),
             Row::FpsCorner => ("Speed display corner", Some("Move it off the score")),
             Row::CursorSpeed => ("Stick cursor speed", None),

@@ -12,6 +12,7 @@ mod assets;
 mod backends;
 mod bubble;
 mod catalog;
+mod compiler;
 mod config;
 mod event_queue;
 mod fetcher;
@@ -503,6 +504,13 @@ impl App {
             app.lib_screen.select(i, &app.lib);
         }
         app.queue_analysis();
+        if let Some(key) = compiler::crashed_last_time() {
+            let title = app.lib.games.iter().find(|g| g.key == key).map_or(key.as_str(), |g| g.title());
+            app.toast = Some(
+                Toast::new(Tone::Problem, format!("{title} crashed last time"))
+                    .body("It will now run without faster code: slower, but safer"),
+            );
+        }
         app
     }
 
@@ -919,6 +927,9 @@ impl App {
     fn game_crashed(&mut self) {
         let name = self.session.as_ref().map(|s| s.name.clone()).unwrap_or_default();
         tracing::error!("{name} crashed; back to the library");
+        if let Some(session) = &self.session {
+            compiler::panicked(&session.key);
+        }
         // Its state may be half-updated; if dropping it panics too, leak the rest.
         if let Some(session) = self.session.take() {
             if guarded(|| drop(session)).is_none() {

@@ -158,7 +158,11 @@ impl Session {
 
         // RuffleVita: apply the per-game physics speed before the movie runs.
         ruffle_core::set_phys_iter_cap(profile.physics.iteration_cap());
-        ruffle_core::set_jit_enabled(profile.jit);
+        let compiled = crate::compiler::wanted(profile.compiler, &key);
+        ruffle_core::set_jit_enabled(compiled);
+        if compiled && movie.is_action_script_3() {
+            crate::compiler::started(&key);
+        }
 
         let (scale, force) = scale_mode(profile.scale);
         let builder = PlayerBuilder::new();
@@ -817,6 +821,8 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        // (After a panic `game_crashed` looks at the note first.)
+        crate::compiler::ended();
         if let Ok(mut player) = self.player.lock() {
             player.flush_shared_objects();
         }
