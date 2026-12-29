@@ -170,12 +170,15 @@ impl Session {
 
         let (scale, force) = scale_mode(profile.scale);
         let builder = PlayerBuilder::new();
+        // Development: where the time goes. Without a timedemo it's logged with the
+        // speed, every ten seconds.
+        if std::env::var_os("RUFFLEVITA_PROF").is_some() {
+            ruffle_core::rv_prof::start_sampler(crate::platform::profiler_thread_setup);
+            ruffle_core::rv_prof::set_active(std::env::var_os("RUFFLEVITA_BENCH").is_none());
+        }
         // Timedemo: load everything up front so the frame count is repeatable.
         let builder = if std::env::var_os("RUFFLEVITA_BENCH").is_some() {
             ruffle_core::rv_clock::enable();
-            if std::env::var_os("RUFFLEVITA_PROF").is_some() {
-                ruffle_core::rv_prof::start_sampler(crate::platform::profiler_thread_setup);
-            }
             builder.with_load_behavior(ruffle_core::LoadBehavior::Blocking)
         } else {
             builder
@@ -723,6 +726,11 @@ impl Session {
             let mem = crate::platform::memory_summary().unwrap_or_default();
             let jit = ruffle_core::jit_summary().unwrap_or_else(|| "JIT off".into());
             tracing::info!("{}: {:.1} FPS \u{b7} {} \u{b7} {jit} \u{b7} {mem}", self.key, self.fps, self.perf_line);
+            if self.bench.is_none() && ruffle_core::rv_prof::is_enabled() {
+                for line in ruffle_core::rv_prof::report(14).lines() {
+                    tracing::info!("{line}");
+                }
+            }
             #[cfg(feature = "opstats")]
             tracing::info!("{}", ruffle_core::opstats::report(30));
         }
