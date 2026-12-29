@@ -290,7 +290,14 @@ impl<'a, 'gc> Activation<'a, 'gc> {
     ) -> Self {
         avm_debug!(context.avm1, "START {id}");
 
-        let swf_version = base_clip.swf_version();
+        let swf_version = match base_clip.swf_version() {
+            // RuffleVita: a clip whose movie couldn't be loaded has no version.
+            // Taken as an old one, handlers like `onLoadError` would run
+            // without the scope they were defined in, and with the `_global`
+            // of old movies.
+            0 => context.root_swf.version(),
+            version => version,
+        };
         let scope = context.avm1.global_scope(swf_version);
         Self {
             id,
