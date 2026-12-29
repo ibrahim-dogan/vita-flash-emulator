@@ -327,10 +327,10 @@ fn translate_region(
     (trans_x, trans_y): (i32, i32),
 ) -> (i32, i32, i32, i32) {
     (
-        r_x_min + trans_x,
-        r_y_min + trans_y,
-        r_x_max + trans_x,
-        r_y_max + trans_y,
+        r_x_min.saturating_add(trans_x),
+        r_y_min.saturating_add(trans_y),
+        r_x_max.saturating_add(trans_x),
+        r_y_max.saturating_add(trans_y),
     )
 }
 
@@ -493,8 +493,8 @@ impl PixelRegion {
             other.y_max as i32,
         );
 
-        let r1_trans = translate_region(r1, (-self_point.0, -self_point.1));
-        let r2_trans = translate_region(r2, (-other_point.0, -other_point.1));
+        let r1_trans = translate_region(r1, (self_point.0.saturating_neg(), self_point.1.saturating_neg()));
+        let r2_trans = translate_region(r2, (other_point.0.saturating_neg(), other_point.1.saturating_neg()));
 
         // Intersection.
 
@@ -630,5 +630,14 @@ mod test {
             PixelRegion::for_region_i32(0, 0, 0, 0),
             PixelRegion::for_region_i32(0, 0, 0, 0),
         );
+    }
+
+    #[test]
+    fn test_clamp_with_far_away_point() {
+        let mut dest = PixelRegion::for_whole_size(100, 100);
+        let mut source = PixelRegion::for_whole_size(20, 20);
+        dest.clamp_with_intersection((i32::MIN, 0), (0, i32::MIN), (20, 20), &mut source);
+        assert_eq!((dest.width(), dest.height()), (0, 0));
+        assert_eq!((source.width(), source.height()), (0, 0));
     }
 }
