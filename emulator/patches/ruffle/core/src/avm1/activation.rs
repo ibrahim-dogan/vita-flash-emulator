@@ -425,9 +425,12 @@ impl<'a, 'gc> Activation<'a, 'gc> {
             let swf_version = self.swf_version();
             self.context.avm1.action_cache_mut().get(&code, swf_version)
         };
-        let resume_at = match self.run_cached_actions(&code, &decoded)? {
-            CachedFlow::Return(return_type) => return Ok(return_type),
-            CachedFlow::Resume(at) => at,
+        let resume_at = match decoded {
+            Some(decoded) => match self.run_cached_actions(&code, &decoded)? {
+                CachedFlow::Return(return_type) => return Ok(return_type),
+                CachedFlow::Resume(at) => at,
+            },
+            None => code.start,
         };
         let data = code.movie.data();
         let mut read = Reader::new(&data[resume_at.min(data.len())..], self.swf_version());

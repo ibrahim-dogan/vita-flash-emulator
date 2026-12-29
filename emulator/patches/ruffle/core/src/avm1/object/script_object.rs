@@ -596,6 +596,11 @@ impl<'gc> Object<'gc> {
             .is_some()
     }
 
+    /// RuffleVita: makes room for `more` properties, and no more than that.
+    pub fn reserve_properties(self, gc_context: &Mutation<'gc>, more: usize) {
+        self.0.borrow_mut(gc_context).properties.reserve_exact(more);
+    }
+
     /// Define a value on an object.
     ///
     /// Unlike setting a value, this function is intended to replace any
@@ -1037,7 +1042,7 @@ impl<'gc> Object<'gc> {
             return false;
         }
 
-        let index_str = AvmString::new_utf8(activation.gc(), index.to_string());
+        let index_str = element_name(activation, index);
         self.has_own_property(activation, index_str)
     }
 
@@ -1048,7 +1053,7 @@ impl<'gc> Object<'gc> {
             return Value::Undefined;
         }
 
-        let index_str = AvmString::new_utf8(activation.gc(), index.to_string());
+        let index_str = element_name(activation, index);
         self.get_data(index_str, activation)
     }
 
@@ -1071,7 +1076,7 @@ impl<'gc> Object<'gc> {
             _ => (),
         }
 
-        let index_str = AvmString::new_utf8(activation.gc(), index.to_string());
+        let index_str = element_name(activation, index);
         self.set_data(index_str, value, activation)
     }
 
@@ -1082,8 +1087,16 @@ impl<'gc> Object<'gc> {
             return false;
         }
 
-        let index_str = AvmString::new_utf8(activation.gc(), index.to_string());
+        let index_str = element_name(activation, index);
         self.delete(activation, index_str)
+    }
+}
+
+/// RuffleVita: the name of an array's element; the first ones share theirs.
+fn element_name<'gc>(activation: &mut Activation<'_, 'gc>, index: i32) -> AvmString<'gc> {
+    match index {
+        0..=9 => activation.strings().ascii_char(b'0' + index as u8),
+        _ => AvmString::new_utf8(activation.gc(), index.to_string()),
     }
 }
 

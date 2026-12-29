@@ -43,6 +43,10 @@ impl<'gc, V> PropertyMap<'gc, V> {
         Self(NameMap::default())
     }
 
+    pub fn reserve_exact(&mut self, more: usize) {
+        self.0.reserve_exact(more);
+    }
+
     pub fn contains_key<T: PropertyKey>(&self, key: T, case_sensitive: bool) -> bool {
         if case_sensitive {
             self.0.contains_key(&CaseSensitive::new(&key))

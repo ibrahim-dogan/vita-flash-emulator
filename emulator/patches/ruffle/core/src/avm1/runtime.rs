@@ -750,7 +750,14 @@ pub struct ActionCache {
     entries: fnv::FnvHashMap<(usize, usize, usize, u8), Rc<DecodedActions>>,
     /// Actions held by all entries, to keep memory in check.
     total: usize,
+    /// Long code that ran once (see `LONG_CODE`).
+    ran_once: fnv::FnvHashSet<(usize, usize, usize, u8)>,
 }
+
+/// Code of so many bytes isn't decoded into the cache for its first run. It's
+/// mostly a game's data being set up, which runs only then, and decoded
+/// it takes over ten times the space (37 MB in Boxhead 2Play).
+const LONG_CODE: usize = 64 * 1024;
 
 /// Decoded actions kept at most; the cache starts over when it's full.
 const ACTION_CACHE_LIMIT: usize = 400_000;
@@ -787,10 +794,14 @@ impl DecodedActions {
 }
 
 impl ActionCache {
-    pub fn get(&mut self, code: &SwfSlice, swf_version: u8) -> Rc<DecodedActions> {
+    /// `None` if the byte reader is to run it.
+    pub fn get(&mut self, code: &SwfSlice, swf_version: u8) -> Option<Rc<DecodedActions>> {
         let key = (code.movie.data().as_ptr() as usize, code.start, code.end, swf_version);
         if let Some(entry) = self.entries.get(&key) {
-            return entry.clone();
+            return Some(entry.clone());
+        }
+        if code.end.saturating_sub(code.start) >= LONG_CODE && self.ran_once.insert(key) {
+            return None;
         }
         let decoded = Rc::new(decode_actions(code, swf_version));
         self.total += decoded.actions.len();
@@ -799,7 +810,7 @@ impl ActionCache {
             self.total = decoded.actions.len();
         }
         self.entries.insert(key, decoded.clone());
-        decoded
+        Some(decoded)
     }
 }
 

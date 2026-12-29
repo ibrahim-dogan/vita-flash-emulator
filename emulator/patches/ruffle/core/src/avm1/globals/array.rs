@@ -84,6 +84,9 @@ pub struct ArrayBuilder<'gc> {
     mc: &'gc Mutation<'gc>,
     length_prop: AvmString<'gc>,
     proto_prop: AvmString<'gc>,
+    /// RuffleVita: the names of the first elements. Games build arrays by the
+    /// ten thousand, and each element's name used to be a string of its own.
+    digits: [AvmString<'gc>; 10],
     proto: Object<'gc>,
 }
 
@@ -102,14 +105,21 @@ impl<'gc> ArrayBuilder<'gc> {
             mc: context.gc(),
             length_prop: istr!(context, "length"),
             proto_prop: istr!(context, "__proto__"),
+            digits: std::array::from_fn(|i| context.ascii_char(b'0' + i as u8)),
             proto,
         }
     }
 
     fn init_with(self, this: Object<'gc>, elements: impl IntoIterator<Item = Value<'gc>>) {
         let mut length: i32 = 0;
-        for value in elements.into_iter() {
-            let length_str = AvmString::new_utf8(self.mc, length.to_string());
+        let elements = elements.into_iter();
+        // (And the length.)
+        this.reserve_properties(self.mc, elements.size_hint().0 + 1);
+        for value in elements {
+            let length_str = match self.digits.get(length as usize) {
+                Some(digit) => *digit,
+                None => AvmString::new_utf8(self.mc, length.to_string()),
+            };
             this.define_value(self.mc, length_str, value, Attribute::empty());
             length += 1;
         }
