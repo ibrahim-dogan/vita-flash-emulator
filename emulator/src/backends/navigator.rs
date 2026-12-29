@@ -96,6 +96,14 @@ impl LocalNavigator {
     }
 }
 
+/// Whether an address names no file: in a browser, `?id=1` is the page the
+/// game is on. Here it would be the game itself, and Cartoon Network's games,
+/// whose visitor counter asks for just that, opened again on top of themselves.
+fn means_the_page(url: &str) -> bool {
+    let url = url.trim();
+    url.is_empty() || url.starts_with(['?', '#'])
+}
+
 /// Portal APIs (Kongregate, MindJolt) that many games load at startup and
 /// then call without checking that they arrived. A small stand-in built from
 /// `assets/stubs` (see the comment there) keeps them going.
@@ -237,6 +245,10 @@ impl NavigatorBackend for LocalNavigator {
     fn fetch(&self, request: Request) -> OwnedFuture<Box<dyn SuccessResponse>, ErrorResponse> {
         let url_str = request.url().to_owned();
         let result = match self.resolve_url(&url_str) {
+            Ok(url) if means_the_page(&url_str) => Err(ErrorResponse {
+                url: url.to_string(),
+                error: Error::FetchError("That is the web page around the game".into()),
+            }),
             Ok(url) => {
                 let mut fs_url = url.clone();
                 fs_url.set_query(None);
@@ -403,6 +415,12 @@ fn run_socket(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_page_is_not_the_game() {
+        assert!(["", " ", "?id=1230768000000", "#top"].iter().all(|u| super::means_the_page(u)));
+        assert!(["a.swf?id=1", "http://h.dev/?id=1", "./"].iter().all(|u| !super::means_the_page(u)));
+    }
 
     #[test]
     fn portal_apis_are_stubbed() {
