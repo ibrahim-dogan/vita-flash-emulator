@@ -585,6 +585,9 @@ impl App {
                     if let Some(s) = &mut self.session {
                         s.render();
                         s.draw_overlay(&mut self.gfx);
+                        if let Some(t) = &self.toast {
+                            t.draw(&mut self.gfx);
+                        }
                         self.gfx.flush();
                     }
                     if p.is_empty() {
@@ -966,6 +969,8 @@ impl App {
             s.release_all();
             s.set_running(false);
         }
+        // It would cover the menu.
+        self.toast = None;
         self.modal = Some(Modal::Pause(PauseMenu::new(self.standalone)));
         self.input.clear_events();
     }
