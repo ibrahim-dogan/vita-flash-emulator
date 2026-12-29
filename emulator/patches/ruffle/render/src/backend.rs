@@ -61,6 +61,20 @@ pub trait RenderBackend: Any {
         None
     }
 
+    /// RuffleVita: `render_offscreen` for commands that only draw in `bounds`,
+    /// with a handle for the pixels of `sync_bounds`, which contains `bounds`
+    /// and what was drawn before.
+    fn rv_render_offscreen(
+        &mut self,
+        handle: BitmapHandle,
+        commands: CommandList,
+        quality: StageQuality,
+        _bounds: PixelRegion,
+        sync_bounds: PixelRegion,
+    ) -> Option<Box<dyn SyncHandle>> {
+        self.render_offscreen(handle, commands, quality, sync_bounds)
+    }
+
     fn is_filter_supported(&self, _filter: &Filter) -> bool {
         false
     }
@@ -79,6 +93,18 @@ pub trait RenderBackend: Any {
     /// or for `BitmapData.draw`, which can't wait for the next one.
     fn rv_take_filter_turn(&mut self, _in_draw: bool) -> bool {
         true
+    }
+
+    /// RuffleVita: adds the triangles of `shape` to `out`, in pixels and with
+    /// premultiplied RGBA colours, in drawing order. `false` if it has anything
+    /// but solid colours, or more triangles than are worth drawing on the CPU.
+    fn rv_solid_triangles(
+        &self,
+        _shape: &ShapeHandle,
+        _transform: &crate::transform::Transform,
+        _out: &mut Vec<([[f32; 2]; 3], u32)>,
+    ) -> bool {
+        false
     }
 
     /// RuffleVita: draws and filters `entries` now, for `BitmapData.draw`.

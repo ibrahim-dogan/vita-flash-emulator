@@ -14,7 +14,7 @@ use crate::display_object::{RenderOptions, TDisplayObject};
 use gc_arena::Mutation;
 use ruffle_render::backend::RenderBackend;
 use ruffle_render::bitmap::{PixelRegion, PixelSnapping};
-use ruffle_render::commands::{CommandHandler, CommandList, RenderBlendMode};
+use ruffle_render::commands::{Command, CommandHandler, CommandList, RenderBlendMode};
 use ruffle_render::filters::Filter;
 use ruffle_render::matrix::Matrix;
 use ruffle_render::quality::StageQuality;
@@ -1635,12 +1635,11 @@ fn draw_bitmap_on_cpu<'gc>(
     /// About what the CPU draws in the time a buffer takes to the GPU and back.
     const MAX_PIXELS: u32 = 40_000;
 
-    if !target.often_read_back()
-        || region.width() * region.height() > MAX_PIXELS
+    if region.width() * region.height() > MAX_PIXELS
         || target.ptr_eq(source)
         || source.disposed()
-        || !target.can_read(PixelRegion::for_whole_size(target.width(), target.height()))
         || !source.can_read(PixelRegion::for_whole_size(source.width(), source.height()))
+        || !target.ready_for_cpu(context.renderer)
     {
         return false;
     }
@@ -1672,7 +1671,60 @@ fn draw_bitmap_on_cpu<'gc>(
     if !cpu_draw::draw(dest, width, area, &picture, affine, smoothing, opaque) {
         return false;
     }
+    write.add_cpu_draw();
     write.set_cpu_dirty(context.gc(), region);
+    true
+}
+
+/// RuffleVita: runs `commands` on the CPU if they are only shapes with solid
+/// colours. A game that changes the bitmap on the CPU as well, or prepares its
+/// sprites like this, has it sent to the GPU and read back otherwise. `false` (with nothing done) for others.
+fn draw_shapes_on_cpu<'gc>(
+    mc: &Mutation<'gc>,
+    renderer: &mut dyn RenderBackend,
+    target: BitmapData<'gc>,
+    commands: &CommandList,
+    region: PixelRegion,
+    smooth: bool,
+) -> bool {
+    /// As in `draw_bitmap_on_cpu`; filling is faster than a transformed bitmap.
+    const MAX_PIXELS: u32 = 120_000;
+    const MAX_SMOOTH_PIXELS: u32 = 40_000;
+
+    if region.width() * region.height() > MAX_PIXELS {
+        return false;
+    }
+    let mut triangles = vec![];
+    for command in &commands.commands {
+        let Command::RenderShape { shape, transform } = command else { return false };
+        if !renderer.rv_solid_triangles(shape, transform, &mut triangles) {
+            return false;
+        }
+    }
+    if !target.ready_for_cpu(renderer) {
+        return false;
+    }
+    // A bitmap that is painted once is worth soft edges.
+    let smooth = smooth
+        && (!target.has_texture() || target.in_burst())
+        && region.width() * region.height() <= MAX_SMOOTH_PIXELS;
+
+    let mut write = target.sync(renderer).borrow_mut(mc);
+    let (width, opaque) = (write.width() as usize, !write.transparency());
+    let area = (
+        region.x_min as usize,
+        region.y_min as usize,
+        region.x_max as usize,
+        region.y_max as usize,
+    );
+    let dest = Color::slice_as_raw_mut(write.raw_pixels_mut());
+    if smooth {
+        cpu_draw::fill_triangles_smooth(dest, width, area, &mut triangles, opaque);
+    } else {
+        cpu_draw::fill_triangles(dest, width, area, &triangles, opaque);
+    }
+    write.add_cpu_draw();
+    write.set_cpu_dirty(mc, region);
     true
 }
 
@@ -1848,6 +1900,14 @@ pub fn draw<'gc>(
         render_context.commands.pop_mask();
     }
 
+    if blend_mode == BlendMode::Normal
+        && clip_mat.is_none()
+        && render_context.cache_draws.is_empty()
+        && draw_shapes_on_cpu(render_context.gc_context, render_context.renderer, target, &render_context.commands, dirty_region, quality != StageQuality::Low)
+    {
+        return Ok(());
+    }
+
     let handle = target.bitmap_handle(render_context.gc(), render_context.renderer);
 
     let commands = if blend_mode == BlendMode::Normal {
@@ -1864,6 +1924,7 @@ pub fn draw<'gc>(
     let (target, include_dirty_area) = target.overwrite_cpu_pixels_from_gpu(context.gc());
     let mut write = target.borrow_mut(context.gc());
     // If we have another dirty area to preserve, expand this to include it
+    let drawn_region = dirty_region;
     if let Some(old) = include_dirty_area {
         dirty_region.union(old);
     }
@@ -1874,7 +1935,7 @@ pub fn draw<'gc>(
     }
     let image = context
         .renderer
-        .render_offscreen(handle, commands, quality, dirty_region);
+        .rv_render_offscreen(handle, commands, quality, drawn_region, dirty_region);
 
     match image {
         Some(sync_handle) => {

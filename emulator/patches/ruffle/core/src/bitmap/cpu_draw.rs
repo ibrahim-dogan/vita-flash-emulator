@@ -177,9 +177,162 @@ pub fn draw(
     true
 }
 
+/// `over` with one colour for a row of pixels.
+fn fill_row(dest: &mut [u32], color: u32, opaque: bool) {
+    let force = if opaque { 0xff00_0000 } else { 0 };
+    if color >= 0xff00_0000 {
+        dest.fill(color);
+        return;
+    }
+    let source = [color; 8];
+    let (blocks, rest) = dest.as_chunks_mut::<8>();
+    for block in blocks {
+        over_block(block, &source, force);
+    }
+    for pixel in rest {
+        *pixel = over(*pixel, color) | force;
+    }
+}
+
+/// Fills triangles, each with its (premultiplied) colour, inside `region` of
+/// `dest`. Like the GPU, a pixel is drawn if its middle is in the triangle, and
+/// one on the edge between two triangles only once.
+pub fn fill_triangles(
+    dest: &mut [u32],
+    dest_width: usize,
+    region: (usize, usize, usize, usize),
+    triangles: &[([[f32; 2]; 3], u32)],
+    opaque: bool,
+) {
+    let (x0, y0, x1, y1) = region;
+    // The first pixel whose middle isn't before `v`.
+    let first = |v: f64, from: usize, to: usize| (v - 0.5).ceil().clamp(from as f64, to as f64) as usize;
+    for (corners, color) in triangles {
+        if *color == 0 || corners.iter().flatten().any(|v| !v.is_finite()) {
+            continue;
+        }
+        // From top to bottom, so that both triangles at an edge get the same
+        // numbers for it.
+        let mut p = corners.map(|[x, y]| [f64::from(x), f64::from(y)]);
+        p.sort_by(|a, b| a[1].total_cmp(&b[1]).then(a[0].total_cmp(&b[0])));
+        let [top, middle, bottom] = p;
+        let at = |a: [f64; 2], b: [f64; 2], y: f64| a[0] + (b[0] - a[0]) * ((y - a[1]) / (b[1] - a[1]));
+        let (start, turn, end) = (first(top[1], y0, y1), first(middle[1], y0, y1), first(bottom[1], y0, y1));
+        for row in start..end {
+            let y = row as f64 + 0.5;
+            let long = first(at(top, bottom, y), x0, x1);
+            let short = if row < turn { at(top, middle, y) } else { at(middle, bottom, y) };
+            let short = first(short, x0, x1);
+            let (from, to) = (long.min(short), long.max(short));
+            fill_row(&mut dest[row * dest_width + from..row * dest_width + to], *color, opaque);
+        }
+    }
+}
+
+/// `fill_triangles` with soft edges: at twice the size, then four pixels to one.
+pub fn fill_triangles_smooth(
+    dest: &mut [u32],
+    dest_width: usize,
+    region: (usize, usize, usize, usize),
+    triangles: &mut [([[f32; 2]; 3], u32)],
+    opaque: bool,
+) {
+    let (x0, y0, x1, y1) = region;
+    let (width, height) = (x1.saturating_sub(x0), y1.saturating_sub(y0));
+    if width == 0 || height == 0 {
+        return;
+    }
+    for [x, y] in triangles.iter_mut().flat_map(|(corners, _)| corners) {
+        *x = (*x - x0 as f32) * 2.0;
+        *y = (*y - y0 as f32) * 2.0;
+    }
+    let wide = width * 2;
+    let mut large = vec![0u32; wide * height * 2];
+    fill_triangles(&mut large, wide, (0, 0, wide, height * 2), triangles, false);
+    let mut row = vec![0u32; width];
+    for (y, rows) in large.chunks_exact(wide * 2).enumerate() {
+        let (upper, lower) = rows.split_at(wide);
+        for ((out, a), b) in row.iter_mut().zip(upper.as_chunks::<2>().0).zip(lower.as_chunks::<2>().0) {
+            const LANES: u32 = 0x00ff_00ff;
+            let sum = |shift: u32| [a[0], a[1], b[0], b[1]].iter().map(|p| (p >> shift) & LANES).sum::<u32>();
+            let (rb, ga) = (sum(0) + 0x0002_0002, sum(8) + 0x0002_0002);
+            *out = ((rb >> 2) & LANES) | (((ga >> 2) & LANES) << 8);
+        }
+        over_row(&mut dest[(y0 + y) * dest_width + x0..][..width], &row, opaque);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn triangles_share_edges() {
+        // A fan and a grid of triangles, half transparent: a gap or a pixel
+        // that's drawn twice would have another colour.
+        let color = 0x8000_4020;
+        let circle = |i: usize| {
+            let t = i as f32 / 50.0 * std::f32::consts::TAU;
+            [40.3 + 30.7 * t.cos(), 41.1 + 30.7 * t.sin()]
+        };
+        let fan: Vec<_> = (0..50).map(|i| ([[40.0, 40.0], circle(i), circle((i + 1) % 50)], color)).collect();
+        let mut dest = vec![0u32; 80 * 80];
+        fill_triangles(&mut dest, 80, (0, 0, 80, 80), &fan, false);
+        assert!(dest.iter().all(|&p| p == 0 || p == color));
+        let drawn = dest.iter().filter(|&&p| p != 0).count() as f32;
+        assert!((drawn - 30.7 * 30.7 * std::f32::consts::PI).abs() < 40.0, "{drawn}");
+        for y in 0..80 {
+            let row = &dest[y * 80..][..80];
+            let runs = row.windows(2).filter(|w| w[0] != w[1]).count();
+            assert!(runs == 0 || runs == 2, "a gap in row {y}");
+        }
+
+        let point = |x: usize, y: usize| [x as f32 * 7.3 + ((x * 31 + y * 17) % 5) as f32 * 0.7, y as f32 * 6.1 + ((x * 13 + y * 29) % 7) as f32 * 0.4];
+        let mut grid = vec![];
+        for y in 0..10 {
+            for x in 0..10 {
+                grid.push(([point(x, y), point(x + 1, y), point(x, y + 1)], color));
+                grid.push(([point(x + 1, y + 1), point(x + 1, y), point(x, y + 1)], color));
+            }
+        }
+        let mut dest = vec![0u32; 80 * 80];
+        fill_triangles(&mut dest, 80, (5, 5, 60, 50), &grid, false);
+        for y in 0..80 {
+            for x in 0..80 {
+                let inside = (5..60).contains(&x) && (5..50).contains(&y);
+                assert_eq!(dest[y * 80 + x], if inside { color } else { 0 }, "{x} {y}");
+            }
+        }
+    }
+
+    #[test]
+    fn smooth_edges() {
+        // A square with its right edge in the middle of a pixel.
+        let color = 0xff10_20f0;
+        let square = [([[3.0, 2.0], [7.5, 2.0], [3.0, 6.0]], color), ([[7.5, 2.0], [7.5, 6.0], [3.0, 6.0]], color)];
+        let mut dest = vec![0u32; 100];
+        fill_triangles_smooth(&mut dest, 10, (1, 1, 9, 9), &mut square.clone(), false);
+        for y in 0..10 {
+            for x in 0..10 {
+                let want = match (x, y) {
+                    (3..7, 2..6) => color,
+                    (7, 2..6) => 0x8008_1078,
+                    _ => 0,
+                };
+                assert_eq!(dest[y * 10 + x], want, "{x} {y}");
+            }
+        }
+    }
+
+    #[test]
+    fn odd_triangles_stay_in_bounds() {
+        let odd = [f32::NAN, f32::INFINITY, -1e30, 1e30, -3.0, 0.0, 4.5, 9.0, 20.0];
+        for i in 0..odd.len().pow(3) {
+            let v = |n: usize| odd[(i * 7 + n * 5 + i / 9 * n) % odd.len()];
+            let mut dest = vec![0u32; 100];
+            fill_triangles(&mut dest, 10, (1, 2, 9, 8), &[([[v(0), v(1)], [v(2), v(3)], [v(4), v(5)]], !0)], true);
+        }
+    }
 
     #[test]
     fn over_is_the_formula() {

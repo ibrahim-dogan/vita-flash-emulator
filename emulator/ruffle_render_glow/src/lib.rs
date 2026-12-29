@@ -1550,7 +1550,13 @@ impl GlowRenderBackend {
         if !self.bind_scratch_framebuffer() {
             return false;
         }
-        let mut region = bounds;
+        // Thin lines are drawn wider than the object's bounds say.
+        let mut region = PixelRegion {
+            x_min: bounds.x_min.saturating_sub(2),
+            y_min: bounds.y_min.saturating_sub(2),
+            x_max: bounds.x_max + 2,
+            y_max: bounds.y_max + 2,
+        };
         region.clamp(entry.width, entry.height);
         let region = scaled_region(region, (entry.width, entry.height), entry.tex_size);
         let scale = entry.scale();
@@ -2225,8 +2231,19 @@ impl RenderBackend for GlowRenderBackend {
         &mut self,
         handle: BitmapHandle,
         commands: CommandList,
+        quality: StageQuality,
+        bounds: PixelRegion,
+    ) -> Option<Box<dyn SyncHandle>> {
+        self.rv_render_offscreen(handle, commands, quality, bounds, bounds)
+    }
+
+    fn rv_render_offscreen(
+        &mut self,
+        handle: BitmapHandle,
+        commands: CommandList,
         _quality: StageQuality,
         bounds: PixelRegion,
+        sync_bounds: PixelRegion,
     ) -> Option<Box<dyn SyncHandle>> {
         self.flush_batch();
         relieve_gpu();
@@ -2264,7 +2281,47 @@ impl RenderBackend for GlowRenderBackend {
             self.gl.bind_framebuffer(glow::FRAMEBUFFER, None);
             self.gl.viewport(0, 0, self.renderbuffer_width, self.renderbuffer_height);
         }
-        drawn.then(|| Box::new(QueueSyncHandle { texture: handle, bounds }) as Box<dyn SyncHandle>)
+        drawn.then(|| Box::new(QueueSyncHandle { texture: handle, bounds: sync_bounds }) as Box<dyn SyncHandle>)
+    }
+
+    fn rv_solid_triangles(
+        &self,
+        shape: &ShapeHandle,
+        transform: &Transform,
+        out: &mut Vec<([[f32; 2]; 3], u32)>,
+    ) -> bool {
+        /// Enough for a few round shapes; the GPU is better at drawings.
+        const MAX_TRIANGLES: usize = 2000;
+
+        let mesh = as_mesh(shape);
+        let count: usize = mesh
+            .draws
+            .iter()
+            .map(|draw| match draw {
+                MeshDraw::Cpu(draw) => draw.indices.len() / 3,
+                _ => MAX_TRIANGLES + 1,
+            })
+            .sum();
+        if out.len() + count > MAX_TRIANGLES {
+            return false;
+        }
+        let ct = &transform.color_transform;
+        let mut color = ColorTransformer::new(ct.mult_rgba_normalized(), ct.add_rgba_normalized());
+        let m = &transform.matrix;
+        let (tx, ty) = (m.tx.to_pixels() as f32, m.ty.to_pixels() as f32);
+        for draw in &mesh.draws {
+            let MeshDraw::Cpu(draw) = draw else { return false };
+            for corners in draw.indices.as_chunks::<3>().0 {
+                let place = |i: u16| {
+                    let [x, y] = draw.positions[usize::from(i)];
+                    [m.a * x + m.c * y + tx, m.b * x + m.d * y + ty]
+                };
+                let raw = usize::from(corners[0]);
+                let color = if color.identity { draw.premultiplied[raw] } else { color.apply(draw.colors[raw]) };
+                out.push((corners.map(place), color));
+            }
+        }
+        true
     }
 
     fn rv_filter_limit(&self) -> Option<(u32, u32)> {

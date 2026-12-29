@@ -400,6 +400,21 @@ impl<'gc> BitmapData<'gc> {
         self.0.often_read_back()
     }
 
+    /// RuffleVita: whether the GPU has a texture for this bitmap.
+    pub fn has_texture(&self) -> bool {
+        self.0.has_texture()
+    }
+
+    /// RuffleVita: whether small drawings into this bitmap should be done by the
+    /// CPU, which then has all its pixels.
+    pub fn ready_for_cpu(&self, renderer: &mut dyn RenderBackend) -> bool {
+        self.0.ready_for_cpu(renderer)
+    }
+
+    pub fn in_burst(&self) -> bool {
+        self.0.in_burst()
+    }
+
     pub fn can_read(&self, read_area: PixelRegion) -> bool {
         self.0.can_read(read_area)
     }
@@ -417,6 +432,98 @@ impl<'gc> BitmapData<'gc> {
         self.0.ptr_eq(other.0)
     }
 
+}
+
+/// The number of the frame, for `Burst`.
+static FRAME: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+
+pub fn new_frame() {
+    FRAME.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn frame() -> u32 {
+    FRAME.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// RuffleVita: many `draw`s into one bitmap within a frame. Each of them makes
+/// the CPU wait for the GPU, so it's faster to read the bitmap back once and
+/// do the rest on the CPU. Endless War 5 paints 38,000 blades of grass and the
+/// like when a level starts.
+#[derive(Clone, Copy, Default)]
+struct Burst {
+    /// The frame of the last draw, and how many there were in it since the
+    /// pixels were last read back for this.
+    frame: u32,
+    draws: u32,
+    /// The frame in which the CPU took over.
+    cpu_frame: u32,
+}
+
+#[cfg(test)]
+mod burst_tests {
+    use super::Burst;
+
+    #[test]
+    fn the_cpu_keeps_a_bitmap_while_it_is_busy() {
+        let mut b = Burst::default();
+        for _ in 0..Burst::LONG {
+            assert!(!b.is_long(10));
+            b.add_draw(10);
+        }
+        assert!(b.is_long(10) && !b.is_long(11) && !b.started(10));
+        b.start(10);
+        for frame in 11..20 {
+            for _ in 0..40 {
+                assert!(b.started(frame));
+                b.add_cpu_draw(frame);
+            }
+        }
+        // Only a few draws in this one.
+        b.add_cpu_draw(20);
+        assert!(b.started(20) && !b.started(21));
+        // Some draws that only the GPU can do.
+        b.start(30);
+        for _ in 0..Burst::LONG_AGAIN {
+            assert!(!b.is_long(31));
+            b.add_draw(31);
+        }
+        assert!(b.is_long(31));
+    }
+}
+
+impl Burst {
+    const LONG: u32 = 16;
+    /// The same when the last frame had one.
+    const LONG_AGAIN: u32 = 4;
+
+    fn add_draw(&mut self, frame: u32) {
+        if self.frame != frame {
+            (self.frame, self.draws) = (frame, 0);
+        }
+        self.draws += 1;
+    }
+
+    fn is_long(&self, frame: u32) -> bool {
+        let long = if self.started(frame) { Self::LONG_AGAIN } else { Self::LONG };
+        self.frame == frame && self.draws >= long
+    }
+
+    fn start(&mut self, frame: u32) {
+        self.draws = 0;
+        self.cpu_frame = frame;
+    }
+
+    /// Also in the next frame: a game may paint a part in each.
+    fn started(&self, frame: u32) -> bool {
+        frame.wrapping_sub(self.cpu_frame) <= 1
+    }
+
+    fn add_cpu_draw(&mut self, frame: u32) {
+        self.add_draw(frame);
+        if self.is_long(frame) && self.started(frame) {
+            self.cpu_frame = frame;
+        }
+    }
 }
 
 #[derive(Collect)]
@@ -473,6 +580,9 @@ pub struct BitmapRawData<'gc> {
     #[collect(require_static)]
     readbacks: u8,
 
+    #[collect(require_static)]
+    burst: Burst,
+
     /// RuffleVita: the buffer of `pixels` from before the last `fill`, kept
     /// for a bitmap that is cleared and painted again and again.
     #[collect(require_static)]
@@ -513,7 +623,7 @@ mod wrapper {
     use ruffle_render::commands::CommandHandler;
     use std::cell::Ref;
 
-    use super::{copy_pixels_to_bitmapdata, BitmapRawData, Color, DirtyState};
+    use super::{copy_pixels_to_bitmapdata, BitmapRawData, Burst, Color, DirtyState};
     use std::cell::OnceCell;
 
     /// A wrapper type that ensures that we always wait for a pending
@@ -573,6 +683,7 @@ mod wrapper {
                     display_objects: vec![],
                     dirty_state: DirtyState::Clean,
                     readbacks: 0,
+                    burst: Burst::default(),
                     spare: Vec::new(),
                     cleared: 0,
                     #[cfg(feature = "egui")]
@@ -602,6 +713,7 @@ mod wrapper {
                 // We have no GPU texture, so there's no need to mark as dirty
                 dirty_state: DirtyState::Clean,
                 readbacks: 0,
+                burst: Burst::default(),
                 spare: Vec::new(),
                 cleared: 0,
                 #[cfg(feature = "egui")]
@@ -821,6 +933,29 @@ mod wrapper {
             self.0.borrow().readbacks >= 2
         }
 
+        pub fn has_texture(&self) -> bool {
+            self.0.borrow().bitmap_handle.is_some()
+        }
+
+        pub fn ready_for_cpu(&self, renderer: &mut dyn RenderBackend) -> bool {
+            let whole = PixelRegion::for_whole_size(self.width(), self.height());
+            if self.can_read(whole) {
+                // Without a texture, the pixels are uploaded once either way.
+                return !self.has_texture() || self.often_read_back() || self.in_burst();
+            }
+            if !self.0.borrow().burst.is_long(super::frame()) {
+                return false;
+            }
+            self.sync(renderer);
+            // SAFETY: as in `sync`: this field holds no gc pointers.
+            unsafe { Write::assume(Gc::as_ref(self.0)) }.unlock().borrow_mut().burst.start(super::frame());
+            true
+        }
+
+        pub fn in_burst(&self) -> bool {
+            self.0.borrow().burst.started(super::frame())
+        }
+
         pub fn can_read(&self, read_area: PixelRegion) -> bool {
             if let DirtyState::GpuModified(_, area) = self.0.borrow().dirty_state {
                 !area.intersects(read_area)
@@ -885,6 +1020,7 @@ impl<'gc> BitmapRawData<'gc> {
             display_objects: vec![],
             dirty_state: DirtyState::Clean,
             readbacks: 0,
+            burst: Burst::default(),
             spare: Vec::new(),
             cleared: 0,
             #[cfg(feature = "egui")]
@@ -910,6 +1046,7 @@ impl<'gc> BitmapRawData<'gc> {
             disposed: false,
             dirty_state: DirtyState::Clean,
             readbacks: 0,
+            burst: Burst::default(),
             spare: Vec::new(),
             cleared: 0,
             display_objects: vec![],
@@ -997,8 +1134,13 @@ impl<'gc> BitmapRawData<'gc> {
         sync_handle: Box<dyn SyncHandle>,
         region: PixelRegion,
     ) {
+        self.burst.add_draw(frame());
         self.dirty_state = DirtyState::GpuModified(sync_handle, region);
         self.inform_display_objects(gc_context);
+    }
+
+    pub fn add_cpu_draw(&mut self) {
+        self.burst.add_cpu_draw(frame());
     }
 
     pub fn set_cpu_dirty(&mut self, gc_context: &Mutation<'gc>, region: PixelRegion) {
