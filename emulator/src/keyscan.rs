@@ -5,13 +5,15 @@
 //! code asks for it by name or number (`Key.isDown(Key.LEFT)`,
 //! `on (keyPress "a")`, `e.keyCode == 65`), and as `maybe` when a number
 //! that could be a key code is compared near code that reads one. Keys that
-//! are computed, or live in a movie loaded later, can't be seen at all.
+//! are computed, or live in a movie loaded later, can't be seen. For those,
+//! [`take_asked`] tells which keys an AVM1 game asks for as it runs.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use swf::SwfStr;
@@ -42,16 +44,27 @@ pub struct GameKeys {
     pub open: bool,
     /// Includes what the game loaded as it ran: a wrapper's real game.
     pub loaded: bool,
+    /// Includes keys the running game asked for.
+    pub asked: bool,
 }
 
 /// What movies loaded by the running game added, until [`take_loaded`].
 static LOADED: Mutex<Option<GameKeys>> = Mutex::new(None);
 static WATCHING: AtomicBool = AtomicBool::new(false);
+/// Whether to listen for keys the scan didn't see (scrambled code, say).
+static LISTENING: AtomicBool = AtomicBool::new(false);
+/// The keys the running game asked for so far, and when that last changed.
+static HEARD: Mutex<Option<([u32; 8], Instant)>> = Mutex::new(None);
 
 /// Looks at the movies a game loads as it runs, unless an earlier run did.
 pub fn watch(known: Option<&GameKeys>) {
     WATCHING.store(!known.is_some_and(|k| k.loaded), Ordering::Relaxed);
     *LOADED.lock().unwrap() = None;
+    LISTENING.store(known.is_some_and(|k| k.sure.is_empty() || k.open || k.asked), Ordering::Relaxed);
+    *HEARD.lock().unwrap() = None;
+    for keys in &ruffle_core::ASKED_KEYS {
+        keys.store(0, Ordering::Relaxed);
+    }
     ruffle_core::loader::MOVIE_LOADED.get_or_init(|| |movie| {
         // Bigger ones hold sounds and pictures; no code is worth the memory.
         if !WATCHING.load(Ordering::Relaxed) || movie.data().len() > 2 * MAX_EMBEDDED {
@@ -71,6 +84,38 @@ pub fn take_loaded() -> Option<GameKeys> {
         return None;
     }
     LOADED.lock().unwrap().take()
+}
+
+/// The keys the running game has asked for, once it stops asking for new ones.
+pub fn take_asked() -> Option<GameKeys> {
+    /// A game that asks for more just looks at the whole keyboard.
+    const MOST: u32 = 24;
+    if !LISTENING.load(Ordering::Relaxed) {
+        return None;
+    }
+    let now = std::array::from_fn(|i| ruffle_core::ASKED_KEYS[i].load(Ordering::Relaxed));
+    let mut heard = HEARD.lock().unwrap();
+    match &mut *heard {
+        Some((keys, _)) if *keys == now => {}
+        _ => {
+            *heard = Some((now, Instant::now()));
+            return None;
+        }
+    }
+    let (keys, since) = heard.as_mut()?;
+    // (Taken: not again until there are more.)
+    let far = Duration::from_secs(1 << 30);
+    if since.elapsed() < Duration::from_millis(1500) || *since > Instant::now() {
+        return None;
+    }
+    *since += far;
+    let count: u32 = keys.iter().map(|k| k.count_ones()).sum();
+    if count == 0 || count > MOST {
+        return None;
+    }
+    let codes = (0..256).filter(|c| keys[c / 32] & (1 << (c % 32)) != 0);
+    let sure = codes.filter_map(|c| from_code(c as i64)).map(str::to_owned).collect();
+    Some(GameKeys { sure, asked: true, ..Default::default() })
 }
 
 fn path(game_key: &str) -> PathBuf {
@@ -114,7 +159,8 @@ impl GameKeys {
             self.player = other.player;
         }
         self.open |= other.open;
-        self.loaded = true;
+        self.loaded |= !other.asked;
+        self.asked |= other.asked;
         self.version = VERSION;
     }
 
@@ -339,7 +385,7 @@ pub fn scan(data: &[u8], version: u8, as3: bool) -> GameKeys {
     s.maybe.retain(|id| !s.sure.contains(id));
     let player = s.player.iter().map(|id| id.to_string()).collect();
     let set = |ids: BTreeSet<&str>| ids.into_iter().map(str::to_owned).collect();
-    GameKeys { version: VERSION, size: data.len() as u64, sure: set(s.sure), maybe: set(s.maybe), player, open: s.open, loaded: false }
+    GameKeys { version: VERSION, size: data.len() as u64, sure: set(s.sure), maybe: set(s.maybe), player, open: s.open, loaded: false, asked: false }
 }
 
 /// Largest movie inside a movie that is worth inflating to look at.

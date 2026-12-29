@@ -1038,12 +1038,18 @@ impl App {
             return;
         }
         session.tick();
-        if let Some(found) = keyscan::take_loaded() {
-            // A wrapper has unpacked its game: its keys are known only now.
-            let key = session.key.clone();
-            let mut keys = GameKeys::load(&key).unwrap_or_default();
+        // A wrapper has unpacked its game, or a game whose code can't be read
+        // asks for keys: they are known only now.
+        let mut learned = None;
+        if let Some(found) = keyscan::take_loaded().or_else(keyscan::take_asked) {
+            let mut keys = GameKeys::load(&session.key).unwrap_or_default();
+            let before = keys.clone();
             keys.add(found);
-            tracing::info!("{key} loaded a movie: uses {:?}, maybe {:?}{}", keys.sure, keys.maybe, if keys.open { " and others" } else { "" });
+            learned = (keys != before).then_some(keys);
+        }
+        if let Some(keys) = learned {
+            let key = session.key.clone();
+            tracing::info!("{key} as it runs: uses {:?}, maybe {:?}{}", keys.sure, keys.maybe, if keys.open { " and others" } else { "" });
             keys.save(&key);
             if !self.settings.has_profile(&key) {
                 session.apply_profile(self.settings.load_profile(&key));

@@ -47,11 +47,17 @@ pub fn is_down<'gc>(
     _this: Object<'gc>,
     args: &[Value<'gc>],
 ) -> Result<Value<'gc>, Error<'gc>> {
-    let key = KeyCode::from_code(
-        args.get(0)
-            .unwrap_or(&Value::Undefined)
-            .coerce_to_i32(activation)? as u32,
-    );
+    let code = args
+        .get(0)
+        .unwrap_or(&Value::Undefined)
+        .coerce_to_i32(activation)? as u32;
+    if let Some(asked) = crate::ASKED_KEYS.get(code as usize / 32) {
+        let bit = 1 << (code % 32);
+        if asked.load(std::sync::atomic::Ordering::Relaxed) & bit == 0 {
+            asked.fetch_or(bit, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    let key = KeyCode::from_code(code);
 
     Ok(activation.context.input.is_key_down(key).into())
 }
