@@ -486,7 +486,25 @@ impl<'a, 'gc> Activation<'a, 'gc> {
             i += 1;
 
             let control = match &action.action {
-                Action::Push(push) => self.action_push(push),
+                Action::Push(push) => {
+                    let next = decoded.actions.get(i).map(|next| &next.action);
+                    if let Some(next @ (Action::GetMember | Action::GetVariable)) = next {
+                        if let Some(name) = self.name_pushed_last(push) {
+                            // The name needn't go over the stack.
+                            crate::rv_prof::avm1_op(decoded.actions[i].code);
+                            i += 1;
+                            self.push_values(&push.values[..push.values.len() - 1]);
+                            if matches!(next, Action::GetMember) {
+                                self.get_member(name)?;
+                            } else {
+                                let value: Value<'gc> = self.get_variable(name)?.into();
+                                self.stack_push(value);
+                            }
+                            continue;
+                        }
+                    }
+                    self.action_push(push)
+                }
                 Action::ConstantPool(pool) => self.action_constant_pool(pool),
                 Action::Jump(jump) => match jump_target(action, jump.offset) {
                     (_, Some(index)) => {
@@ -1236,13 +1254,33 @@ impl<'a, 'gc> Activation<'a, 'gc> {
     fn action_get_member(&mut self) -> Result<FrameControl<'gc>, Error<'gc>> {
         let name_val = self.context.avm1.pop();
         let name = name_val.coerce_to_string(self)?;
+        self.get_member(name)?;
+        Ok(FrameControl::Continue)
+    }
+
+    /// Replaces the object on the stack by its member `name`.
+    #[inline]
+    fn get_member(&mut self, name: AvmString<'gc>) -> Result<(), Error<'gc>> {
         let object_val = self.context.avm1.pop();
         let object = object_val.coerce_to_object(self);
 
         let result = object.get_non_slash_path(name, self)?;
         self.stack_push(result);
+        Ok(())
+    }
 
-        Ok(FrameControl::Continue)
+    /// The last value that `push` pushes, if it's a string of the constant pool.
+    #[inline]
+    fn name_pushed_last(&self, push: &Push) -> Option<AvmString<'gc>> {
+        match push.values.last() {
+            Some(swf::avm1::types::Value::ConstantPool(i)) => {
+                match self.constant_pool().get(*i as usize) {
+                    Some(Value::String(name)) => Some(*name),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
     }
 
     fn action_get_property(&mut self) -> Result<FrameControl<'gc>, Error<'gc>> {
@@ -1926,7 +1964,12 @@ impl<'a, 'gc> Activation<'a, 'gc> {
     }
 
     fn action_push(&mut self, action: &Push) -> Result<FrameControl<'gc>, Error<'gc>> {
-        for value in &action.values {
+        self.push_values(&action.values);
+        Ok(FrameControl::Continue)
+    }
+
+    fn push_values(&mut self, values: &[swf::avm1::types::Value<'_>]) {
+        for value in values {
             use swf::avm1::types::Value as SwfValue;
             let value = match *value {
                 SwfValue::Undefined => Value::Undefined,
@@ -1953,7 +1996,6 @@ impl<'a, 'gc> Activation<'a, 'gc> {
             };
             self.stack_push(value); // Needs to handle MovieClipReferences, in case pushing a register
         }
-        Ok(FrameControl::Continue)
     }
 
     fn action_push_duplicate(&mut self) -> Result<FrameControl<'gc>, Error<'gc>> {
