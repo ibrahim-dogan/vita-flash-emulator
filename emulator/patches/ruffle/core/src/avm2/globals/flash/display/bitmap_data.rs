@@ -7,6 +7,7 @@ use crate::avm2::error::{
 };
 use crate::avm2::filters::FilterAvm2Ext;
 use crate::avm2::globals::slots::{
+    flash_filters_displacement_map_filter as displacement_map_filter_slots,
     flash_geom_point as point_slots, flash_geom_rectangle as rectangle_slots,
 };
 pub use crate::avm2::object::bitmap_data_allocator;
@@ -1154,8 +1155,16 @@ pub fn apply_filter<'gc>(
             .unwrap();
         let source_rect = args.get_object(activation, 1, "sourceRect")?;
         let mut source_rect = super::display_object::object_to_rectangle(activation, source_rect)?;
-        let filter = args.get_object(activation, 3, "filter")?;
-        let filter = Filter::from_avm2_object(activation, filter)?;
+        let filter_object = args.get_object(activation, 3, "filter")?;
+        let filter = Filter::from_avm2_object(activation, filter_object)?;
+        // RuffleVita: the CPU needs the bitmap itself.
+        let map = match filter {
+            Filter::DisplacementMapFilter(_) => filter_object
+                .get_slot(displacement_map_filter_slots::MAP_BITMAP)
+                .as_object()
+                .and_then(|map| map.as_bitmap_data()),
+            _ => None,
+        };
 
         if matches!(filter, Filter::ShaderFilter(_)) {
             let source_bitmap_rect = Rectangle {
@@ -1213,6 +1222,7 @@ pub fn apply_filter<'gc>(
             source_size,
             dest_point,
             filter,
+            map,
         );
     }
     Ok(Value::Undefined)

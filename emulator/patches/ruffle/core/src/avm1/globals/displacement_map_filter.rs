@@ -76,6 +76,11 @@ impl<'gc> DisplacementMapFilter<'gc> {
         Self(Gc::new(gc_context, self.0.as_ref().clone()))
     }
 
+    /// RuffleVita: the bitmap that moves the pixels.
+    pub fn map(self) -> Option<BitmapData<'gc>> {
+        self.0.map_bitmap.get()
+    }
+
     fn map_bitmap(self, activation: &mut Activation<'_, 'gc>) -> Option<Object<'gc>> {
         if let Some(map_bitmap) = self.0.map_bitmap.get() {
             let proto = activation.prototypes().bitmap_data;

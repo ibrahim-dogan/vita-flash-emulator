@@ -629,6 +629,11 @@ fn apply_filter<'gc>(
         .unwrap_or(&Value::Undefined)
         .coerce_to_object(activation);
     let filter = bitmap_filter::avm1_to_filter(filter_object, activation.context);
+    // RuffleVita: the CPU needs the bitmap itself.
+    let map = match filter_object.native() {
+        NativeObject::DisplacementMapFilter(filter) => filter.map(),
+        _ => None,
+    };
 
     if let Some(filter) = filter {
         operations::apply_filter(
@@ -639,6 +644,7 @@ fn apply_filter<'gc>(
             (src_width, src_height),
             (dest_x, dest_y),
             filter,
+            map,
         );
         return Ok(0.into());
     }

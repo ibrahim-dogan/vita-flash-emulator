@@ -1307,7 +1307,28 @@ pub fn copy_pixels_with_alpha_source<'gc>(
     write.set_cpu_dirty(context.gc(), dirty_region);
 }
 
+/// RuffleVita: the pixels of `region`.
+fn read_picture<'gc>(
+    context: &mut UpdateContext<'gc>,
+    bitmap: BitmapData<'gc>,
+    region: PixelRegion,
+) -> cpu_filter::Picture {
+    let (width, height) = (region.width() as usize, region.height() as usize);
+    let mut pixels = Vec::with_capacity(width * height);
+    if width * height > 0 {
+        let read = bitmap.read_area(region, context.renderer);
+        for y in region.y_min..region.y_max {
+            pixels.extend((region.x_min..region.x_max).map(|x| {
+                let c = read.get_pixel32_raw(x, y);
+                [c.red(), c.green(), c.blue(), c.alpha()]
+            }));
+        }
+    }
+    cpu_filter::Picture { width, height, pixels }
+}
+
 /// RuffleVita: replaces `dest_region` by the filtered `source_region`.
+/// `map` is the bitmap of a displacement map filter.
 fn filter_on_cpu<'gc>(
     context: &mut UpdateContext<'gc>,
     target: BitmapData<'gc>,
@@ -1315,19 +1336,20 @@ fn filter_on_cpu<'gc>(
     source_region: PixelRegion,
     dest_region: PixelRegion,
     filter: &Filter,
+    map: Option<BitmapData<'gc>>,
 ) {
     let (width, height) = (dest_region.width() as usize, dest_region.height() as usize);
-    let mut picture = cpu_filter::Picture { width, height, pixels: Vec::with_capacity(width * height) };
-    {
-        let read = source.read_area(source_region, context.renderer);
-        for y in 0..height as u32 {
-            picture.pixels.extend((0..width as u32).map(|x| {
-                let c = read.get_pixel32_raw(source_region.x_min + x, source_region.y_min + y);
-                [c.red(), c.green(), c.blue(), c.alpha()]
-            }));
-        }
-    }
-    cpu_filter::apply(&mut picture, filter);
+    let picture = if let (Filter::DisplacementMapFilter(filter), Some(map)) = (filter, map) {
+        let whole = |bitmap: BitmapData<'gc>| PixelRegion::for_whole_size(bitmap.width(), bitmap.height());
+        let from = (source_region.x_min as usize, source_region.y_min as usize);
+        let source = read_picture(context, source, whole(source));
+        let map = read_picture(context, map, whole(map));
+        cpu_filter::displace(&source, &map, filter, from, (width, height))
+    } else {
+        let mut picture = read_picture(context, source, source_region);
+        cpu_filter::apply(&mut picture, filter);
+        picture
+    };
 
     let mut write = target.sync(context.renderer).borrow_mut(context.gc());
     let transparency = write.transparency();
@@ -1347,6 +1369,7 @@ pub fn apply_filter<'gc>(
     source_size: (u32, u32),
     dest_point: (u32, u32),
     filter: Filter,
+    map: Option<BitmapData<'gc>>,
 ) {
     // Prevent creating 0x0 textures.
     // FIXME: this is not correct.
@@ -1373,8 +1396,8 @@ pub fn apply_filter<'gc>(
             return;
         }
 
-        if cpu_filter::supports(&filter) {
-            filter_on_cpu(context, target, source, source_region, dest_region, &filter);
+        if cpu_filter::supports(&filter) || map.is_some() {
+            filter_on_cpu(context, target, source, source_region, dest_region, &filter, map);
             return;
         }
 

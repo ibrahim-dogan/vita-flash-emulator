@@ -4,7 +4,9 @@
 //! tint or soften a picture, or a little one now and then, and mostly read
 //! or change its pixels afterwards.
 
-use ruffle_render::filters::{Filter, RampArea, RampFilter};
+use ruffle_render::filters::{
+    DisplacementMapFilter, DisplacementMapFilterMode, Filter, RampArea, RampFilter,
+};
 
 /// Premultiplied RGBA pixels, `width` of them in a row.
 pub struct Picture {
@@ -67,6 +69,108 @@ pub fn apply(picture: &mut Picture, filter: &Filter) {
             }
         }
     }
+}
+
+/// The part of `source` that starts at `from` and has the size `size`, with
+/// every pixel taken from the place that `map` moves it to.
+pub fn displace(
+    source: &Picture,
+    map: &Picture,
+    filter: &DisplacementMapFilter,
+    from: (usize, usize),
+    size: (usize, usize),
+) -> Picture {
+    let (width, height) = (source.width as i32, source.height as i32);
+    // The way that each value of the map moves a pixel, in 1/256 pixels.
+    let moves = |scale: f32| -> [i32; 256] {
+        std::array::from_fn(|value| ((value as f32 - 128.0) * scale).round() as i32)
+    };
+    let (moves_x, moves_y) = (moves(filter.scale_x), moves(filter.scale_y));
+    let channel = |component: u8| match component {
+        1 => Some(0),
+        2 => Some(1),
+        4 => Some(2),
+        8 => Some(3),
+        _ => None,
+    };
+    let (channel_x, channel_y) = (channel(filter.component_x), channel(filter.component_y));
+    let [r, g, b, a] = [filter.color.r, filter.color.g, filter.color.b, filter.color.a].map(u32::from);
+    let color = [r * a / 255, g * a / 255, b * a / 255, a].map(|c| c as u8);
+
+    // The neighbour of an edge is the other edge if the picture repeats.
+    let wraps = filter.mode == DisplacementMapFilterMode::Wrap;
+    let inside = |at: i32, size: i32| {
+        if (0..size).contains(&at) {
+            at
+        } else if wraps {
+            at.rem_euclid(size)
+        } else {
+            at.clamp(0, size - 1)
+        }
+    };
+    let pixel = |x: i32, y: i32| u32::from_le_bytes(source.pixels[(y * width + x) as usize]);
+
+    let mut pixels = Vec::with_capacity(size.0 * size.1);
+    for y in from.1 as i32..(from.1 + size.1) as i32 {
+        let map_y = y - filter.map_point.1;
+        let row = if (0..map.height as i32).contains(&map_y) {
+            &map.pixels[map_y as usize * map.width..][..map.width]
+        } else {
+            &[]
+        };
+        for x in from.0 as i32..(from.0 + size.0) as i32 {
+            let here = source.pixels[(y * width + x) as usize];
+            let Some(value) = row.get((x - filter.map_point.0) as usize) else {
+                pixels.push(here);
+                continue;
+            };
+            let move_x = channel_x.map_or(0, |c| moves_x[usize::from(value[c])]);
+            let move_y = channel_y.map_or(0, |c| moves_y[usize::from(value[c])]);
+            let (at_x, at_y) = ((x << 8).saturating_add(move_x), (y << 8).saturating_add(move_y));
+            let (left, top) = (at_x >> 8, at_y >> 8);
+
+            // The place counts as outside from the edge of the last pixel on.
+            let outside = at_x < -128
+                || at_y < -128
+                || at_x > (width << 8) - 128
+                || at_y > (height << 8) - 128;
+            if outside {
+                match filter.mode {
+                    DisplacementMapFilterMode::Ignore => {
+                        pixels.push(here);
+                        continue;
+                    }
+                    DisplacementMapFilterMode::Color => {
+                        pixels.push(color);
+                        continue;
+                    }
+                    DisplacementMapFilterMode::Clamp | DisplacementMapFilterMode::Wrap => {}
+                }
+            }
+
+            let (x0, y0) = (inside(left, width), inside(top, height));
+            let (part_x, part_y) = ((at_x & 255) as u32, (at_y & 255) as u32);
+            pixels.push(if part_x | part_y == 0 {
+                source.pixels[(y0 * width + x0) as usize]
+            } else {
+                let (x1, y1) = (inside(left + 1, width), inside(top + 1, height));
+                let upper = mix(pixel(x0, y0), pixel(x1, y0), part_x);
+                let lower = mix(pixel(x0, y1), pixel(x1, y1), part_x);
+                mix(upper, lower, part_y).to_le_bytes()
+            });
+        }
+    }
+    Picture { width: size.0, height: size.1, pixels }
+}
+
+/// `part` / 256 of `b` and the rest of `a`, for four channels at once.
+fn mix(a: u32, b: u32, part: u32) -> u32 {
+    const EVEN: u32 = 0x00ff_00ff;
+    const HALF: u32 = 0x0080_0080;
+    let rest = 256 - part;
+    let even = ((a & EVEN) * rest + (b & EVEN) * part + HALF) >> 8;
+    let odd = ((a >> 8) & EVEN) * rest + ((b >> 8) & EVEN) * part + HALF;
+    (even & EVEN) | (odd & !EVEN)
 }
 
 /// The opacity of every pixel, blurred.
