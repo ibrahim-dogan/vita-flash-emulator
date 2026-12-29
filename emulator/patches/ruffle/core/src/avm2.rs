@@ -98,6 +98,7 @@ pub mod specification;
 mod stack;
 mod string;
 mod stubs;
+pub(crate) mod trait_cache;
 mod traits;
 mod value;
 pub mod vector;
@@ -146,6 +147,10 @@ pub struct Avm2<'gc> {
 
     /// Scopes currently present of the scope stack.
     scope_stack: Vec<Scope<'gc>>,
+
+    /// RuffleVita: see `TraitCache`.
+    #[collect(require_static)]
+    pub(crate) trait_cache: trait_cache::TraitCache,
 
     /// RuffleVita: vtables that compiled code compares with (see `jit::inline`).
     #[cfg(target_arch = "arm")]
@@ -237,6 +242,7 @@ impl<'gc> Avm2<'gc> {
             player_runtime,
             stack: Stack::new(mc),
             scope_stack: Vec::new(),
+            trait_cache: trait_cache::TraitCache::new(),
             #[cfg(target_arch = "arm")]
             jit_vtables: Vec::new(),
             call_stack: GcRefLock::new(mc, CallStack::new().into()),

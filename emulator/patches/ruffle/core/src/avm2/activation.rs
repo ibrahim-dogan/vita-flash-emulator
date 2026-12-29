@@ -9,13 +9,14 @@ use crate::avm2::error::{
     verify_error,
 };
 use crate::avm2::function::FunctionArgs;
-use crate::avm2::method::{Method, NativeMethodImpl, ResolvedParamConfig};
+use crate::avm2::method::{Method, MethodKind, NativeMethodImpl, ResolvedParamConfig};
 use crate::avm2::object::{
     ArrayObject, ByteArrayObject, ClassObject, FunctionObject, NamespaceObject, ScriptObject,
     XmlListObject,
 };
 use crate::avm2::object::{Object, TObject};
 use crate::avm2::op::{LookupSwitch, Op};
+use crate::avm2::property::Property;
 use crate::avm2::scope::{search_scope_stack, Scope, ScopeChain};
 use crate::avm2::script::{Script, TranslationUnit};
 use crate::avm2::stack::StackFrame;
@@ -1205,17 +1206,7 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         multiname: Gc<'gc, Multiname<'gc>>,
         arg_count: u32,
     ) -> Result<(), Error<'gc>> {
-        let args = self.stack.get_args(arg_count as usize);
-        let multiname = multiname.fill_with_runtime_params(self)?;
-        let receiver = self.pop_stack();
-        if matches!(receiver, Value::Null | Value::Undefined) {
-            self.rv_null_receiver(receiver, Some(&multiname))?;
-            self.push_stack(Value::Undefined);
-            return Ok(());
-        }
-
-        let value = receiver.call_property(&multiname, args, self)?;
-
+        let value = self.call_property_of_stack(multiname, arg_count)?;
         self.push_stack(value);
 
         Ok(())
@@ -1253,17 +1244,36 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         multiname: Gc<'gc, Multiname<'gc>>,
         arg_count: u32,
     ) -> Result<(), Error<'gc>> {
+        self.call_property_of_stack(multiname, arg_count)?;
+
+        Ok(())
+    }
+
+    /// RuffleVita: what `CallProperty` and `CallPropVoid` share.
+    #[inline(always)]
+    fn call_property_of_stack(
+        &mut self,
+        multiname: Gc<'gc, Multiname<'gc>>,
+        arg_count: u32,
+    ) -> Result<Value<'gc>, Error<'gc>> {
         let args = self.stack.get_args(arg_count as usize);
-        let multiname = multiname.fill_with_runtime_params(self)?;
+        if multiname.has_lazy_component() {
+            let multiname = multiname.fill_with_runtime_params(self)?;
+            let receiver = self.pop_stack();
+            if matches!(receiver, Value::Null | Value::Undefined) {
+                self.rv_null_receiver(receiver, Some(&multiname))?;
+                return Ok(Value::Undefined);
+            }
+            return receiver.call_property(&multiname, args, self);
+        }
+
         let receiver = self.pop_stack();
         if matches!(receiver, Value::Null | Value::Undefined) {
             self.rv_null_receiver(receiver, Some(&multiname))?;
-            return Ok(());
+            return Ok(Value::Undefined);
         }
-
-        receiver.call_property(&multiname, args, self)?;
-
-        Ok(())
+        let found = self.find_trait(receiver, multiname);
+        receiver.call_property_as(&multiname, found, args, self)
     }
 
     #[cfg_attr(feature = "rv_outline", inline(never))]
@@ -1365,10 +1375,21 @@ impl<'a, 'gc> Activation<'a, 'gc> {
             return Ok(());
         }
 
-        let value = object.get_property(&multiname, self)?;
+        let found = self.find_trait(object, multiname);
+        let value = object.get_property_as(&multiname, found, self)?;
         self.push_stack(value);
 
         Ok(())
+    }
+
+    /// RuffleVita: what a name without runtime parts means on `object`, which
+    /// is neither null nor undefined.
+    #[inline(always)]
+    fn find_trait(&mut self, object: Value<'gc>, multiname: Gc<'gc, Multiname<'gc>>) -> Option<Property> {
+        let vtable = object.vtable(self);
+        let traits = std::ptr::from_ref(vtable.resolved_traits()) as usize;
+        let name = Gc::as_ptr(multiname) as usize;
+        self.avm2().trait_cache.get(traits, name, || vtable.get_trait(&multiname))
     }
 
     #[cfg_attr(feature = "rv_outline", inline(never))]
@@ -1457,7 +1478,8 @@ impl<'a, 'gc> Activation<'a, 'gc> {
             return Ok(());
         }
 
-        object.set_property(&multiname, value, self)?;
+        let found = self.find_trait(object, multiname);
+        object.set_property_as(&multiname, found, value, self)?;
 
         Ok(())
     }
@@ -4046,7 +4068,9 @@ impl<'gc> Activation<'_, 'gc> {
         }
         let callee = object.vtable().get_full_method(index)?;
         let method = callee.method;
-        let compiled = crate::avm2::jit::compiled(method)?;
+        let Some(compiled) = crate::avm2::jit::compiled(method) else {
+            return if arg_count == 1 { self.jit_push_element(object, method) } else { None };
+        };
         if compiled.fast_params? != arg_count {
             return None;
         }
@@ -4068,6 +4092,30 @@ impl<'gc> Activation<'_, 'gc> {
         let args = self.stack.get_args(arg_count);
         let _ = self.pop_stack();
         Some(self.jit_run(compiled, method, callee.scope(), callee.super_class_obj, receiver, args))
+    }
+
+    /// `push` of a `Vector` or an `Array` with one element that is of the
+    /// right type already. `None` (with nothing done) for anything else.
+    fn jit_push_element(&mut self, object: Object<'gc>, method: Method<'gc>) -> Option<Result<Value<'gc>, Error<'gc>>> {
+        use crate::avm2::globals::{array, vector};
+        const VECTOR_PUSH: NativeMethodImpl = vector::push;
+        const ARRAY_PUSH: NativeMethodImpl = array::push;
+
+        let MethodKind::Native { native_method, .. } = method.method_kind() else { return None };
+        let native_method = *native_method as usize;
+        let element = self.stack.peek(0);
+        let length = if native_method == VECTOR_PUSH as usize {
+            object.as_vector_storage_mut(self.gc())?.push_fitting(element)?
+        } else if native_method == ARRAY_PUSH as usize {
+            let mut array = object.as_array_storage_mut(self.gc())?;
+            array.push(element);
+            array.length()
+        } else {
+            return None;
+        };
+        let _ = self.pop_stack();
+        let _ = self.pop_stack();
+        Some(Ok(length.into()))
     }
 
     /// Runs a compiled method. Missing arguments must have default values.

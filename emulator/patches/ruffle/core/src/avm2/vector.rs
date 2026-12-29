@@ -3,6 +3,7 @@
 use crate::avm2::activation::Activation;
 use crate::avm2::class::Class;
 use crate::avm2::error::{make_error_1125, range_error};
+use crate::avm2::object::TObject;
 use crate::avm2::value::Value;
 use crate::avm2::Error;
 use gc_arena::Collect;
@@ -217,6 +218,23 @@ impl<'gc> VectorStorage<'gc> {
         self.storage.push(value);
 
         Ok(())
+    }
+
+    /// RuffleVita: appends `value` and returns the new length. `None` (with
+    /// nothing done) if the length is fixed or `value` may need a coercion.
+    pub fn push_fitting(&mut self, value: Value<'gc>) -> Option<usize> {
+        let class = self.value_type?;
+        let fits = match value {
+            Value::Number(_) => class.is_builtin_number(),
+            Value::Integer(_) => class.is_builtin_int(),
+            Value::Object(object) => object.instance_class() == class || object.is_of_type(class),
+            _ => false,
+        };
+        if self.is_fixed || !fits {
+            return None;
+        }
+        self.storage.push(value);
+        Some(self.storage.len())
     }
 
     /// Pop a value off the end of the vector.

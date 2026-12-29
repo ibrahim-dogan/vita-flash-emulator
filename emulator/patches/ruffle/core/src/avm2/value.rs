@@ -967,9 +967,20 @@ impl<'gc> Value<'gc> {
         multiname: &Multiname<'gc>,
         activation: &mut Activation<'_, 'gc>,
     ) -> Result<Value<'gc>, Error<'gc>> {
+        let found = self.vtable(activation).get_trait(multiname);
+        self.get_property_as(multiname, found, activation)
+    }
+
+    /// RuffleVita: `get_property` where `multiname` is known to be `found`.
+    pub fn get_property_as(
+        &self,
+        multiname: &Multiname<'gc>,
+        found: Option<Property>,
+        activation: &mut Activation<'_, 'gc>,
+    ) -> Result<Value<'gc>, Error<'gc>> {
         let vtable = self.vtable(activation);
 
-        match vtable.get_trait(multiname) {
+        match found {
             Some(Property::Slot { slot_id }) | Some(Property::ConstSlot { slot_id }) => {
                 // Only objects can have slots
                 let object = self.as_object().unwrap();
@@ -1079,9 +1090,19 @@ impl<'gc> Value<'gc> {
         value: Value<'gc>,
         activation: &mut Activation<'_, 'gc>,
     ) -> Result<(), Error<'gc>> {
-        let vtable = self.vtable(activation);
+        let found = self.vtable(activation).get_trait(multiname);
+        self.set_property_as(multiname, found, value, activation)
+    }
 
-        match vtable.get_trait(multiname) {
+    /// RuffleVita: `set_property` where `multiname` is known to be `found`.
+    pub fn set_property_as(
+        &self,
+        multiname: &Multiname<'gc>,
+        found: Option<Property>,
+        value: Value<'gc>,
+        activation: &mut Activation<'_, 'gc>,
+    ) -> Result<(), Error<'gc>> {
+        match found {
             Some(Property::Slot { slot_id }) => {
                 // Only objects can have slots
                 let object = self.as_object().unwrap();
@@ -1221,9 +1242,19 @@ impl<'gc> Value<'gc> {
         arguments: FunctionArgs<'_, 'gc>,
         activation: &mut Activation<'_, 'gc>,
     ) -> Result<Value<'gc>, Error<'gc>> {
-        let vtable = self.vtable(activation);
+        let found = self.vtable(activation).get_trait(multiname);
+        self.call_property_as(multiname, found, arguments, activation)
+    }
 
-        match vtable.get_trait(multiname) {
+    /// RuffleVita: `call_property` where `multiname` is known to be `found`.
+    pub fn call_property_as(
+        &self,
+        multiname: &Multiname<'gc>,
+        found: Option<Property>,
+        arguments: FunctionArgs<'_, 'gc>,
+        activation: &mut Activation<'_, 'gc>,
+    ) -> Result<Value<'gc>, Error<'gc>> {
+        match found {
             Some(Property::Slot { slot_id }) | Some(Property::ConstSlot { slot_id }) => {
                 // Only objects can have slots
                 let object = self.as_object().unwrap();

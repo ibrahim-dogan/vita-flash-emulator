@@ -276,10 +276,9 @@ pub fn exec<'gc>(
             // RuffleVita: the usual few arguments need no list on the heap.
             let mut few = [Value::Undefined; 4];
             let many;
-            let arguments = if signature.len() <= few.len()
-                && arguments.len() <= signature.len()
-                && signature[arguments.len()..].iter().all(|p| p.default_value.is_some())
-            {
+            let count = signature.len().max(arguments.len());
+            let missing = signature.get(arguments.len()..).unwrap_or(&[]);
+            let arguments = if count <= few.len() && missing.iter().all(|p| p.default_value.is_some()) {
                 for (i, param) in signature.iter().enumerate() {
                     let arg = if i < arguments.len() {
                         arguments.get_at(i)
@@ -291,7 +290,11 @@ pub fn exec<'gc>(
                         Some(class) => arg.coerce_to_type(&mut activation, class)?,
                     };
                 }
-                &few[..signature.len()]
+                // The rest of a variadic method's arguments.
+                for i in signature.len()..arguments.len() {
+                    few[i] = arguments.get_at(i);
+                }
+                &few[..count]
             } else {
                 many = activation.resolve_parameters(method, arguments, signature)?;
                 &many

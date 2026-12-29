@@ -13,7 +13,7 @@ use std::sync::Arc;
 use swf::TagCode;
 
 mod __ruffle__;
-mod array;
+pub(super) mod array;
 mod avmplus;
 mod boolean;
 mod class;
@@ -34,7 +34,7 @@ mod reg_exp;
 mod string;
 mod toplevel;
 mod r#uint;
-mod vector;
+pub(super) mod vector;
 mod vector_double;
 mod vector_int;
 mod vector_object;

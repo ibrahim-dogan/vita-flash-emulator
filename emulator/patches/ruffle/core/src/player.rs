@@ -2433,6 +2433,9 @@ impl Player {
 
             let prev_frame_rate = *update_context.frame_rate;
 
+            // RuffleVita: things may have been collected since the last time.
+            update_context.avm2.trait_cache.clear();
+
             let ret = f(&mut update_context);
 
             // If we changed the framerate, let the audio handler now.
