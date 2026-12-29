@@ -4,7 +4,7 @@
 //! tint or soften a picture, or a little one now and then, and mostly read
 //! or change its pixels afterwards.
 
-use ruffle_render::filters::Filter;
+use ruffle_render::filters::{Filter, RampArea, RampFilter};
 
 /// Premultiplied RGBA pixels, `width` of them in a row.
 pub struct Picture {
@@ -17,7 +17,13 @@ pub struct Picture {
 pub fn supports(filter: &Filter) -> bool {
     matches!(
         filter,
-        Filter::BlurFilter(_) | Filter::GlowFilter(_) | Filter::DropShadowFilter(_) | Filter::ColorMatrixFilter(_)
+        Filter::BlurFilter(_)
+            | Filter::GlowFilter(_)
+            | Filter::DropShadowFilter(_)
+            | Filter::ColorMatrixFilter(_)
+            | Filter::BevelFilter(_)
+            | Filter::GradientBevelFilter(_)
+            | Filter::GradientGlowFilter(_)
     )
 }
 
@@ -55,7 +61,59 @@ pub fn apply(picture: &mut Picture, filter: &Filter) {
             };
             glow.apply(picture, blur, f.num_passes());
         }
-        _ => {}
+        _ => {
+            if let Some(filter) = RampFilter::new(filter) {
+                ramp(picture, &filter);
+            }
+        }
+    }
+}
+
+/// The opacity of every pixel, blurred.
+fn blurred_alpha(picture: &Picture, size: (f32, f32), passes: u8) -> Picture {
+    let mut blurred = Picture {
+        width: picture.width,
+        height: picture.height,
+        pixels: picture.pixels.iter().map(|p| [0, 0, 0, p[3]]).collect(),
+    };
+    blur(&mut blurred, 3, size, passes);
+    blurred
+}
+
+/// The same as `filter_ramp.frag`.
+fn ramp(picture: &mut Picture, filter: &RampFilter) {
+    let blurred = blurred_alpha(picture, filter.blur, filter.passes);
+    let (width, height) = (picture.width as isize, picture.height as isize);
+    let (dx, dy) = (filter.offset.0.round() as isize, filter.offset.1.round() as isize);
+    let at = |x: isize, y: isize| {
+        if (0..width).contains(&x) && (0..height).contains(&y) {
+            f32::from(blurred.pixels[(y * width + x) as usize][3]) / 255.0
+        } else {
+            0.0
+        }
+    };
+    for y in 0..height {
+        for x in 0..width {
+            let shadow = at(x - dx, y - dy);
+            let place = if filter.is_glow {
+                let blur = if filter.area == RampArea::Inside { 1.0 - shadow } else { shadow };
+                blur * filter.strength
+            } else {
+                0.5 - 0.5 * ((at(x + dx, y + dy) - shadow) * filter.strength).clamp(-1.0, 1.0)
+            };
+            let color = filter.ramp[(place.clamp(0.0, 1.0) * 255.0 + 0.5) as usize].map(f32::from);
+            let pixel = &mut picture.pixels[(y * width + x) as usize];
+            let source = f32::from(pixel[3]) / 255.0;
+            let (here, keep) = match filter.area {
+                RampArea::Around => (1.0 - source, 1.0),
+                RampArea::Inside => (source, 1.0 - color[3] / 255.0),
+                RampArea::Everywhere => (1.0, 1.0 - color[3] / 255.0),
+            };
+            let keep = if filter.knockout { 0.0 } else { keep };
+            for (channel, color) in pixel.iter_mut().zip(color) {
+                *channel = (color * here + f32::from(*channel) * keep + 0.5) as u8;
+            }
+        }
     }
 }
 
@@ -101,13 +159,7 @@ struct Glow {
 
 impl Glow {
     fn apply(&self, picture: &mut Picture, size: (f32, f32), passes: u8) {
-        let mut blurred = Picture {
-            width: picture.width,
-            height: picture.height,
-            pixels: picture.pixels.iter().map(|p| [0, 0, 0, p[3]]).collect(),
-        };
-        blur(&mut blurred, 3, size, passes);
-
+        let blurred = blurred_alpha(picture, size, passes);
         let (width, height) = (picture.width as isize, picture.height as isize);
         let color = [self.color.r, self.color.g, self.color.b, 255].map(f32::from);
         let opacity = f32::from(self.color.a) / 255.0;

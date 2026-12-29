@@ -1,4 +1,4 @@
-//! RuffleVita: blur, glow, drop shadow and colour matrix filters.
+//! RuffleVita: blur, glow, drop shadow, bevel and colour matrix filters.
 //!
 //! The core draws a filtered object once and keeps the picture until the
 //! object changes (`BitmapCache`). Here its drawing goes into the scratch
@@ -7,7 +7,7 @@
 //! target, and copied to the texture the core keeps.
 
 use super::*;
-use ruffle_render::filters::Filter;
+use ruffle_render::filters::{Filter, RampArea, RampFilter};
 
 /// The size of the targets, and so of the largest filtered object.
 pub(crate) const FILTER_SIZE: (u32, u32) = (1024, 512);
@@ -25,7 +25,7 @@ const TARGET_BYTES: usize = 3 * FILTER_SIZE.0 as usize * FILTER_SIZE.1 as usize 
 const VERTEX: &str = include_str!("../shaders/filter.vert");
 const UNIFORMS: [&str; 13] = [
     "u_texture", "u_blurred", "u_uv_scale", "u_box", "u_color", "u_params", "u_offset", "u_red",
-    "u_green", "u_blue", "u_alpha", "u_add", "",
+    "u_green", "u_blue", "u_alpha", "u_add", "u_ramp",
 ];
 
 struct Program {
@@ -57,7 +57,7 @@ impl Program {
             }
             gl.bind_vertex_array(None);
             let uniforms = UNIFORMS.map(|name| {
-                (!name.is_empty()).then(|| gl.get_uniform_location(program, name)).flatten()
+                gl.get_uniform_location(program, name)
             });
             Ok(Self { program, vao, uniforms })
         }
@@ -88,6 +88,8 @@ pub(crate) struct Filters {
     blur: Program,
     glow: Program,
     matrix: Program,
+    ramp: Program,
+    ramp_texture: glow::Texture,
 }
 
 /// What the core may still filter this frame.
@@ -149,9 +151,21 @@ impl Filters {
                 }
                 Ok(Target { texture, framebuffer })
             };
+            let ramp_texture = gl.create_texture().map_err(Error::GlCreate)?;
+            gl.bind_texture(glow::TEXTURE_2D, Some(ramp_texture));
+            for (param, value) in [
+                (glow::TEXTURE_MIN_FILTER, glow::LINEAR),
+                (glow::TEXTURE_MAG_FILTER, glow::LINEAR),
+                (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE),
+                (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE),
+            ] {
+                gl.tex_parameter_i32(glow::TEXTURE_2D, param, value as i32);
+            }
             Ok(Self {
                 targets: [target()?, target()?, target()?],
                 quad,
+                ramp: Program::new(gl, include_str!("../shaders/filter_ramp.frag"), quad)?,
+                ramp_texture,
                 blur: Program::new(gl, include_str!("../shaders/filter_blur.frag"), quad)?,
                 glow: Program::new(gl, include_str!("../shaders/filter_glow.frag"), quad)?,
                 matrix: Program::new(gl, include_str!("../shaders/filter_matrix.frag"), quad)?,
@@ -191,6 +205,7 @@ impl Filters {
             gl.use_program(Some(program.program));
             gl.uniform_1_i32(program.uniforms[0].as_ref(), 0);
             gl.uniform_1_i32(program.uniforms[1].as_ref(), 1);
+            gl.uniform_1_i32(program.uniforms[UNIFORMS.len() - 1].as_ref(), 2);
         }
     }
 
@@ -237,6 +252,42 @@ impl Filters {
         let add = [m[4] / 255.0, m[9] / 255.0, m[14] / 255.0, m[19] / 255.0];
         self.matrix.set(gl, "u_add", &add);
         self.run(gl, &self.matrix, to, size, source, uv_scale);
+    }
+
+    fn ramp(&self, gl: &glow::Context, filter: &RampFilter, at: usize, size: (u32, u32)) -> usize {
+        let blurred = self.blur(gl, at, size, filter.blur, filter.passes);
+        let to = 3 - at - if blurred == at { (at + 1) % 3 } else { blurred };
+        let bind = |unit, texture| unsafe {
+            gl.active_texture(unit);
+            gl.bind_texture(glow::TEXTURE_2D, texture);
+        };
+        bind(glow::TEXTURE2, Some(self.ramp_texture));
+        unsafe {
+            gl.tex_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                glow::RGBA as i32,
+                256,
+                1,
+                0,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelUnpackData::Slice(Some(filter.ramp.as_flattened())),
+            );
+        }
+        self.use_program(gl, &self.ramp);
+        let flag = |f: bool| if f { 1.0 } else { 0.0 };
+        let (inside, everywhere) = (filter.area == RampArea::Inside, filter.area == RampArea::Everywhere);
+        self.ramp.set(gl, "u_params", &[filter.strength, flag(filter.is_glow), flag(inside), flag(everywhere)]);
+        self.ramp.set(gl, "u_color", &[flag(!filter.knockout), 0.0, 0.0, 0.0]);
+        let offset = [filter.offset.0 / FILTER_SIZE.0 as f32, filter.offset.1 / FILTER_SIZE.1 as f32];
+        self.ramp.set(gl, "u_offset", &offset);
+        bind(glow::TEXTURE1, Some(self.targets[blurred].texture));
+        self.run(gl, &self.ramp, to, size, self.targets[at].texture, used(size));
+        bind(glow::TEXTURE2, None);
+        bind(glow::TEXTURE1, None);
+        unsafe { gl.active_texture(glow::TEXTURE0) };
+        to
     }
 
     /// Applies `filter` to target `at` and returns where the result is.
@@ -292,7 +343,7 @@ impl Filters {
                 self.color_matrix(gl, to, size, self.targets[at].texture, used(size), &f.matrix);
                 to
             }
-            _ => at,
+            _ => RampFilter::new(filter).map_or(at, |f| self.ramp(gl, &f, at, size)),
         }
     }
 
@@ -302,11 +353,12 @@ impl Filters {
                 gl.delete_framebuffer(target.framebuffer);
                 gl.delete_texture(target.texture);
             }
-            for program in [&self.blur, &self.glow, &self.matrix] {
+            for program in [&self.blur, &self.glow, &self.matrix, &self.ramp] {
                 gl.delete_vertex_array(program.vao);
                 gl.delete_program(program.program);
             }
             gl.delete_buffer(self.quad);
+            gl.delete_texture(self.ramp_texture);
         }
     }
 }

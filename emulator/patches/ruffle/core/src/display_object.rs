@@ -1126,6 +1126,9 @@ fn rv_supported(filter: &Filter) -> bool {
             | Filter::ColorMatrixFilter(_)
             | Filter::DropShadowFilter(_)
             | Filter::GlowFilter(_)
+            | Filter::BevelFilter(_)
+            | Filter::GradientBevelFilter(_)
+            | Filter::GradientGlowFilter(_)
     )
 }
 

@@ -78,6 +78,20 @@ impl Filter {
             Filter::DropShadowFilter(filter) => filter.calculate_dest_rect(source_rect),
             Filter::BevelFilter(filter) => filter.calculate_dest_rect(source_rect),
             Filter::DisplacementMapFilter(filter) => filter.calculate_dest_rect(source_rect),
+            Filter::GradientBevelFilter(filter) | Filter::GradientGlowFilter(filter) => {
+                // RuffleVita: as far as a bevel of the same size goes.
+                swf::BevelFilter {
+                    shadow_color: Color::BLACK,
+                    highlight_color: Color::BLACK,
+                    blur_x: filter.blur_x,
+                    blur_y: filter.blur_y,
+                    angle: filter.angle,
+                    distance: filter.distance,
+                    strength: filter.strength,
+                    flags: swf::BevelFilterFlags::from_passes(filter.num_passes()),
+                }
+                .calculate_dest_rect(source_rect)
+            }
             _ => source_rect,
         }
     }
@@ -90,6 +104,97 @@ impl Filter {
             Filter::BlurFilter(filter) => filter.impotent(),
             Filter::ColorMatrixFilter(filter) => filter.impotent(),
             _ => false,
+        }
+    }
+}
+
+/// RuffleVita: a bevel, a gradient bevel or a gradient glow. All of them find
+/// the colour of a pixel in a ramp.
+#[derive(Debug, Clone)]
+pub struct RampFilter {
+    /// Premultiplied. For a bevel from the brightest highlight over nothing, in
+    /// the middle, to the darkest shadow; for a glow from its end inwards.
+    pub ramp: Box<[[u8; 4]; 256]>,
+    pub is_glow: bool,
+    pub blur: (f32, f32),
+    pub passes: u8,
+    pub strength: f32,
+    /// How far the light or the shadow falls.
+    pub offset: (f32, f32),
+    pub area: RampArea,
+    /// Don't show the object itself.
+    pub knockout: bool,
+}
+
+/// Where a `RampFilter` shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RampArea {
+    Around,
+    Inside,
+    Everywhere,
+}
+
+impl RampFilter {
+    pub fn new(filter: &Filter) -> Option<Self> {
+        let premultiply = |c: [f32; 4]| {
+            let a = c[3] / 255.0;
+            [c[0] * a, c[1] * a, c[2] * a, c[3]].map(|v| (v + 0.5) as u8)
+        };
+        let area = |inner, on_top| match (inner, on_top) {
+            (_, true) => RampArea::Everywhere,
+            (true, _) => RampArea::Inside,
+            _ => RampArea::Around,
+        };
+        let towards = |angle: swf::Fixed16, distance: swf::Fixed16| {
+            let (sin, cos) = angle.to_f32().sin_cos();
+            (cos * distance.to_f32(), sin * distance.to_f32())
+        };
+        match filter {
+            Filter::BevelFilter(f) => {
+                let ramp = std::array::from_fn(|i| {
+                    let side = 1.0 - i as f32 / 127.5;
+                    let c = if side > 0.0 { f.highlight_color } else { f.shadow_color };
+                    premultiply([c.r.into(), c.g.into(), c.b.into(), f32::from(c.a) * side.abs()])
+                });
+                Some(Self {
+                    ramp: Box::new(ramp),
+                    is_glow: false,
+                    blur: (f.blur_x.to_f32(), f.blur_y.to_f32()),
+                    passes: f.num_passes(),
+                    strength: f.strength.to_f32(),
+                    offset: towards(f.angle, f.distance),
+                    area: area(f.is_inner(), f.is_on_top()),
+                    knockout: f.is_knockout(),
+                })
+            }
+            Filter::GradientBevelFilter(f) | Filter::GradientGlowFilter(f) => {
+                let color = |c: Color| [c.r, c.g, c.b, c.a].map(f32::from);
+                let ramp = std::array::from_fn(|i| {
+                    let after = f.colors.iter().position(|r| usize::from(r.ratio) >= i);
+                    premultiply(match after {
+                        None => f.colors.last().map_or([0.0; 4], |r| color(r.color)),
+                        Some(0) => color(f.colors[0].color),
+                        Some(n) => {
+                            let (a, b) = (&f.colors[n - 1], &f.colors[n]);
+                            let from = f32::from(a.ratio);
+                            let t = (i as f32 - from) / (f32::from(b.ratio) - from).max(1.0);
+                            let (a, b) = (color(a.color), color(b.color));
+                            std::array::from_fn(|k| a[k] + (b[k] - a[k]) * t.clamp(0.0, 1.0))
+                        }
+                    })
+                });
+                Some(Self {
+                    ramp: Box::new(ramp),
+                    is_glow: matches!(filter, Filter::GradientGlowFilter(_)),
+                    blur: (f.blur_x.to_f32(), f.blur_y.to_f32()),
+                    passes: f.num_passes(),
+                    strength: f.strength.to_f32(),
+                    offset: towards(f.angle, f.distance),
+                    area: area(f.is_inner(), f.is_on_top()),
+                    knockout: f.is_knockout(),
+                })
+            }
+            _ => None,
         }
     }
 }
