@@ -67,6 +67,80 @@ fn convex_polygon_of(commands: &[DrawCommand]) -> Option<([swf::Point<swf::Twips
     Some((corners, n))
 }
 
+/// RuffleVita: the corners of a fill that is one polygon of a few straight lines.
+fn small_polygon_of(commands: &[DrawCommand]) -> Option<Vec<swf::Point<swf::Twips>>> {
+    const MAX_CORNERS: usize = 64;
+    let [DrawCommand::MoveTo(first), lines @ ..] = commands else {
+        return None;
+    };
+    if !(3..=MAX_CORNERS).contains(&lines.len()) {
+        return None;
+    }
+    let mut corners = vec![*first];
+    for command in lines {
+        let DrawCommand::LineTo(p) = command else {
+            return None;
+        };
+        if corners.last() != Some(p) {
+            corners.push(*p);
+        }
+    }
+    if corners.last() == corners.first() {
+        corners.pop();
+    }
+    (corners.len() > 4).then_some(corners)
+}
+
+/// Twice the area of a triangle, negative if it turns the other way.
+fn turn(a: swf::Point<swf::Twips>, b: swf::Point<swf::Twips>, c: swf::Point<swf::Twips>) -> i64 {
+    let d = |a: swf::Twips, b: swf::Twips| i64::from(a.get()) - i64::from(b.get());
+    d(b.x, a.x) * d(c.y, a.y) - d(c.x, a.x) * d(b.y, a.y)
+}
+
+/// RuffleVita: cuts a polygon into triangles, corner by corner. `None` if its
+/// lines cross or touch.
+fn cut_polygon(corners: &[swf::Point<swf::Twips>]) -> Option<Vec<[u32; 3]>> {
+    let n = corners.len();
+    let at = |i: usize| corners[i % n];
+    for i in 0..n {
+        for j in i + 2..n {
+            if i == 0 && j == n - 1 {
+                continue;
+            }
+            let (a, b, c, d) = (at(i), at(i + 1), at(j), at(j + 1));
+            if turn(a, b, c).signum() * turn(a, b, d).signum() <= 0
+                && turn(c, d, a).signum() * turn(c, d, b).signum() <= 0
+            {
+                return None;
+            }
+        }
+    }
+    let area: i64 = (1..n - 1).map(|i| turn(at(0), at(i), at(i + 1))).sum();
+    let side = area.signum();
+    let mut left: Vec<usize> = (0..n).collect();
+    let mut triangles = vec![];
+    while left.len() > 2 {
+        let m = left.len();
+        let ear = (0..m).find(|&i| {
+            let [a, b, c] = [left[(i + m - 1) % m], left[i], left[(i + 1) % m]];
+            let (pa, pb, pc) = (corners[a], corners[b], corners[c]);
+            let size = turn(pa, pb, pc) * side;
+            size == 0
+                || (size > 0
+                    && left.iter().filter(|&&p| p != a && p != b && p != c).all(|&p| {
+                        let p = corners[p];
+                        turn(pa, pb, p) * side < 0 || turn(pb, pc, p) * side < 0 || turn(pc, pa, p) * side < 0
+                    }))
+        })?;
+        let [a, b, c] = [left[(ear + m - 1) % m], left[ear], left[(ear + 1) % m]];
+        if turn(corners[a], corners[b], corners[c]) != 0 {
+            triangles.push([a as u32, b as u32, c as u32]);
+        }
+        left.remove(ear);
+    }
+    Some(triangles)
+}
+
 impl ShapeTessellator {
     pub fn new() -> Self {
         Self {
@@ -190,6 +264,11 @@ impl ShapeTessellator {
                 translucent = Some((*style, first, color));
             }
 
+            let first = (self.lyon_mesh.vertices.len(), self.lyon_mesh.indices.len());
+            let polygon = match &path {
+                DrawPath::Fill { commands, .. } => small_polygon_of(commands),
+                _ => None,
+            };
             let mut buffers_builder =
                 BuffersBuilder::new(&mut self.lyon_mesh, RuffleVertexCtor { color });
             let result = match path {
@@ -239,6 +318,9 @@ impl ShapeTessellator {
             };
             match result {
                 Ok(_) => {
+                    if let Some(corners) = polygon {
+                        self.correct_polygon(first, &corners, color);
+                    }
                     if needs_flush {
                         // Non-solid color fills are isolated draw calls; flush immediately.
                         self.flush_draw(draw);
@@ -263,6 +345,36 @@ impl ShapeTessellator {
             draws: std::mem::take(&mut self.mesh),
             gradients: std::mem::take(&mut self.gradients).into_iter().collect(),
         }
+    }
+
+    /// RuffleVita: Lyon cuts a few simple polygons into triangles that overlap
+    /// and reach outside (some in Super Smash Flash 2 and Samurai Jack). They
+    /// have another area than the polygon then.
+    fn correct_polygon(&mut self, first: (usize, usize), corners: &[swf::Point<swf::Twips>], color: swf::Color) {
+        let twice: i64 = (1..corners.len() - 1).map(|i| turn(corners[0], corners[i], corners[i + 1])).sum();
+        let want = twice.abs() as f32 / 800.0;
+        let mut covered = 0.0;
+        for t in self.lyon_mesh.indices[first.1..].chunks_exact(3) {
+            let [a, b, c] = [t[0], t[1], t[2]].map(|i| &self.lyon_mesh.vertices[i as usize]);
+            covered += ((b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y)).abs() / 2.0;
+        }
+        if (covered - want).abs() <= want * 0.01 + 0.5 {
+            return;
+        }
+        // (If its lines cross, it's right that the area differs.)
+        let Some(triangles) = cut_polygon(corners) else {
+            return;
+        };
+        self.lyon_mesh.vertices.truncate(first.0);
+        self.lyon_mesh.indices.truncate(first.1);
+        self.lyon_mesh.vertices.extend(corners.iter().map(|p| Vertex {
+            x: p.x.to_pixels() as f32,
+            y: p.y.to_pixels() as f32,
+            color,
+        }));
+        self.lyon_mesh
+            .indices
+            .extend(triangles.iter().flatten().map(|i| i + first.0 as u32));
     }
 
     /// RuffleVita: replaces the triangles from `first` on by ones that cover the
