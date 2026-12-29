@@ -24,7 +24,7 @@ use crate::keys;
 use crate::swfinfo::tags;
 
 /// Raise when the scan learns something new, so games are looked at again.
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 
 /// The keys a game uses, by their ids in [`keys::KEYS`].
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -35,6 +35,9 @@ pub struct GameKeys {
     size: u64,
     pub sure: BTreeSet<String>,
     pub maybe: BTreeSet<String>,
+    /// The first player's keys, when the game keeps them together in an
+    /// object: up, down, left, right, then what the fingers do.
+    pub player: Vec<String>,
     /// The game also asks for keys this scan couldn't name.
     pub open: bool,
     /// Includes what the game loaded as it ran: a wrapper's real game.
@@ -107,6 +110,9 @@ impl GameKeys {
         self.sure.extend(other.sure);
         self.maybe.extend(other.maybe);
         self.maybe.retain(|id| !self.sure.contains(id));
+        if self.player.is_empty() {
+            self.player = other.player;
+        }
         self.open |= other.open;
         self.loaded = true;
         self.version = VERSION;
@@ -126,6 +132,25 @@ impl GameKeys {
     pub fn suggest(&self, profile: &mut Profile) -> bool {
         let before = profile.clone();
         let factory = Profile::default();
+        if let [up, down, left, right, actions @ ..] = &self.player[..] {
+            let moves = [up, left, down, right];
+            for (btn, id) in [Btn::Up, Btn::Left, Btn::Down, Btn::Right].into_iter().zip(moves) {
+                if let Some(k) = keys::find(id).filter(|_| profile.action(btn) == factory.action(btn)) {
+                    profile.set_action(btn, Action::Key(k));
+                }
+            }
+            if moves == WASD && profile.left_stick == factory.left_stick {
+                profile.left_stick = StickMode::Wasd;
+            }
+            let buttons = [Btn::Cross, Btn::Circle, Btn::Square, Btn::Triangle, Btn::L]
+                .into_iter()
+                .filter(|b| profile.action(*b) == factory.action(*b))
+                .collect::<Vec<_>>();
+            for (btn, k) in buttons.into_iter().zip(actions.iter().filter_map(|id| keys::find(id))) {
+                profile.set_action(btn, Action::Key(k));
+            }
+            return *profile != before;
+        }
         let arrows = ARROWS.iter().any(|id| self.uses(id));
         let wasd = self.group(&["A", "D"]) && (self.uses("W") || self.uses("S"));
         if wasd && !arrows {
@@ -312,8 +337,9 @@ pub fn scan(data: &[u8], version: u8, as3: bool) -> GameKeys {
     s.movie(data, as3, 0);
     s.resolve_variables();
     s.maybe.retain(|id| !s.sure.contains(id));
+    let player = s.player.iter().map(|id| id.to_string()).collect();
     let set = |ids: BTreeSet<&str>| ids.into_iter().map(str::to_owned).collect();
-    GameKeys { version: VERSION, size: data.len() as u64, sure: set(s.sure), maybe: set(s.maybe), open: s.open, loaded: false }
+    GameKeys { version: VERSION, size: data.len() as u64, sure: set(s.sure), maybe: set(s.maybe), player, open: s.open, loaded: false }
 }
 
 /// Largest movie inside a movie that is worth inflating to look at.
@@ -324,6 +350,7 @@ struct Scan {
     version: u8,
     sure: BTreeSet<&'static str>,
     maybe: BTreeSet<&'static str>,
+    player: Vec<&'static str>,
     open: bool,
     /// AVM1 variables by name: the numbers they are set to anywhere, and
     /// those a key was looked up with.
@@ -496,10 +523,17 @@ impl Scan {
                 }
                 Op1::InitObject => {
                     let n = if let Sym::Num(n) = pop() { n.clamp(0, 256) } else { 0 };
+                    let mut members = Vec::new();
                     for _ in 0..n {
                         let (value, name) = (pop(), pop());
+                        if let (Sym::Str(name), Sym::Num(n)) = (name, value) {
+                            members.push((lower(name), n));
+                        }
                         self.assigned(name, value);
                     }
+                    // The last member is on top.
+                    members.reverse();
+                    self.key_set(&members);
                     stack.push(Sym::Unknown);
                 }
                 Op1::CallMethod => {
@@ -564,6 +598,34 @@ impl Scan {
                 }
                 // Anything else: what it leaves on the stack isn't a key.
                 _ => stack.clear(),
+            }
+        }
+    }
+
+    /// `{up: 87, down: 83, left: 65, right: 68, attack: 79}`: a player's keys.
+    fn key_set(&mut self, members: &[(Vec<u8>, i64)]) {
+        let is = |name: &[u8], word: &str| name.windows(word.len()).any(|w| w == word.as_bytes());
+        let key = |word: &str| members.iter().find(|(name, _)| is(name, word)).and_then(|(_, n)| from_code(*n));
+        let (Some(up), Some(down), Some(left), Some(right)) = (key("up"), key("down"), key("left"), key("right")) else { return };
+        let moves = [up, down, left, right];
+        if BTreeSet::from(moves).len() < 4 {
+            return;
+        }
+        let all = members.iter().filter_map(|(_, n)| from_code(*n));
+        // The first is the first player's.
+        if !self.player.is_empty() {
+            self.maybe.extend(all);
+            return;
+        }
+        self.sure.extend(all);
+        self.player.extend(moves);
+        // A taunt can wait for the last button, and pausing has no place there.
+        let rank = |name: &[u8]| ["taunt", "chat", "mute"].iter().any(|w| is(name, w));
+        let mut actions: Vec<_> = members.iter().filter(|(name, _)| !is(name, "start") && !is(name, "pause")).collect();
+        actions.sort_by_key(|(name, _)| rank(name));
+        for id in actions.into_iter().filter_map(|(_, n)| from_code(*n)) {
+            if !self.player.contains(&id) {
+                self.player.push(id);
             }
         }
     }
@@ -829,6 +891,23 @@ mod tests {
     }
 
     #[test]
+    fn takes_a_players_keys_together() {
+        let mut s = Scan::default();
+        let set = |m: &[(&str, i64)]| m.iter().map(|(n, v)| (n.as_bytes().to_vec(), *v)).collect::<Vec<_>>();
+        s.key_set(&set(&[("top", 1), ("left", 3), ("right", 3)]));
+        assert!(s.player.is_empty());
+        // Super Smash Flash 2's
+        s.key_set(&set(&[("_up", 87), ("_down", 83), ("_left", 65), ("_right", 68), ("_button1", 79), ("_button2", 80), ("_grab", 0), ("_start", 8), ("_taunt", 49), ("_shield", 73), ("_jump", 87)]));
+        s.key_set(&set(&[("_up", 38), ("_down", 40), ("_left", 37), ("_right", 39)]));
+        assert_eq!(s.player, ["W", "S", "A", "D", "O", "P", "I", "1"]);
+        let k = GameKeys { player: s.player.iter().map(|p| p.to_string()).collect(), ..found(&["Enter"], &["Up"]) };
+        let mut p = Profile::default();
+        assert!(k.suggest(&mut p));
+        assert_eq!([Btn::Up, Btn::Left, Btn::Cross, Btn::Circle, Btn::Square, Btn::Triangle].map(|b| sent(&p, b)), ["W", "A", "O", "P", "I", "1"]);
+        assert_eq!(p.left_stick, StickMode::Wasd);
+    }
+
+    #[test]
     fn leaves_what_works_alone() {
         let mut p = Profile::default();
         // Arrows and Space are there already; P is only a maybe.
@@ -854,7 +933,7 @@ mod tests {
             let ids = |s: &BTreeSet<String>| s.iter().map(String::as_str).collect::<Vec<_>>().join(" ");
             let name = std::path::Path::new(file).file_stem().unwrap_or_default().to_string_lossy().into_owned();
             let as3 = if buf.header.is_action_script_3() { "AS3" } else { "AS2" };
-            println!("{as3} {name}: {} | {} |{} {} ms", ids(&k.sure), ids(&k.maybe), if k.open { " open" } else { "" }, started.elapsed().as_millis());
+            println!("{as3} {name}: {} | {} | {} |{} {} ms", ids(&k.sure), ids(&k.maybe), k.player.join(" "), if k.open { " open" } else { "" }, started.elapsed().as_millis());
         }
     }
 }
