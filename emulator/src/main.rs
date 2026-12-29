@@ -866,7 +866,9 @@ impl App {
         self.worker.set_throttled(true);
         let url = backends::navigator::path_to_url(&path);
         self.worker.submit(Job::LoadMovie { key: key.clone(), path, url });
-        self.mode = Mode::Loading(LoadingScreen::new(key, name));
+        let played = self.lib.games.get(index).is_some_and(|g| g.db.play_count > 1);
+        let profile = played.then(|| self.settings.load_profile(&key));
+        self.mode = Mode::Loading(LoadingScreen::new(key, name, profile));
         self.input.clear_events();
     }
 
@@ -1371,7 +1373,7 @@ impl App {
         match &mut self.modal {
             Some(Modal::Pause(menu)) => {
                 let (name, fps) = self.session.as_ref().map(|s| (s.name.clone(), s.fps)).unwrap_or_default();
-                menu.draw(g, &name, fps);
+                menu.draw(g, &name, fps, self.session.as_ref().map(|s| &s.profile));
             }
             Some(Modal::Settings { screen, .. }) => screen.draw(g),
             Some(Modal::Bubble(prompt)) => prompt.draw(g),

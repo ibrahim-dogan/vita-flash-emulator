@@ -3,9 +3,8 @@
 
 use std::collections::HashMap;
 
-use crate::config::{Action, Profile, Settings, Sort, StickMode};
+use crate::config::{Profile, Settings, Sort};
 use crate::input::{Btn, InputEvent, TouchPhase};
-use crate::keys;
 use crate::library::{Game, Library};
 use crate::platform;
 use crate::screens::{self, Tab, ThumbCache};
@@ -346,38 +345,7 @@ fn draw_details(g: &mut Gfx, game: &Game, profile: &Profile, thumbs: &ThumbCache
         g.circle(DETAIL.x + 6.0, y, 5.0, color);
         g.text_mid(FontId::Bold, 14.5, DETAIL.x + 20.0, y, theme::PAPER, &text);
     }
-    draw_keys(g, profile, (y + 32.0).min(DETAIL.bottom() - 14.0));
-}
-
-/// What moves the player and what the face buttons send, in one line.
-fn draw_keys(g: &mut Gfx, profile: &Profile, cy: f32) {
-    let mut x = DETAIL.x;
-    let moves = match (profile.action(Btn::Up), profile.left_stick) {
-        (Action::Key(k), _) if keys::get(k).id == "W" => Some("WASD"),
-        (Action::Key(k), _) if keys::get(k).id == "Up" => Some("Arrows"),
-        (_, StickMode::Wasd) => Some("WASD"),
-        (_, StickMode::Arrows) => Some("Arrows"),
-        _ => None,
-    };
-    if let Some(moves) = moves {
-        g.circle(x + 12.0, cy, 12.0, theme::INK);
-        g.icon(Icon::DPad, x + 3.0, cy - 9.0, 18.0, theme::ON_INK_DIM);
-        x += 29.0;
-        x += ui::keycap(g, x, cy, moves, theme::PAPER) + 14.0;
-    }
-    for b in [Btn::Cross, Btn::Circle, Btn::Square, Btn::Triangle] {
-        let cap = match profile.action(b) {
-            Action::Key(k) => keys::cap_name(k),
-            Action::MouseLeft => "Click".to_owned(),
-            Action::None | Action::Menu => continue,
-        };
-        if x + 29.0 + ui::keycap_width(g, &cap) > DETAIL.right() {
-            break;
-        }
-        ui::button_glyph(g, b, x + 12.0, cy, 24.0);
-        x += 29.0;
-        x += ui::keycap(g, x, cy, &cap, theme::PAPER) + 14.0;
-    }
+    screens::keys_row(g, profile, DETAIL.x, DETAIL.w, (y + 32.0).min(DETAIL.bottom() - 14.0), false);
 }
 
 fn empty_state(g: &mut Gfx) {

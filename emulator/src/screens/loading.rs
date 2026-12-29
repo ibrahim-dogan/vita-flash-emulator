@@ -2,9 +2,10 @@
 
 use std::time::Instant;
 
+use crate::config::Profile;
 use crate::input::{Btn, InputEvent};
 use crate::platform::{SCREEN_H, SCREEN_W};
-use crate::screens::ThumbCache;
+use crate::screens::{self, ThumbCache};
 use crate::ui::{self, Color, FontId, Gfx, Rect, theme};
 
 pub struct LoadingScreen {
@@ -12,12 +13,14 @@ pub struct LoadingScreen {
     pub name: String,
     pub progress: f32,
     pub error: Option<String>,
+    /// The buttons, once the game has been played: before, they may still change.
+    profile: Option<Profile>,
     started: Instant,
 }
 
 impl LoadingScreen {
-    pub fn new(key: String, name: String) -> Self {
-        Self { key, name, progress: 0.0, error: None, started: Instant::now() }
+    pub fn new(key: String, name: String, profile: Option<Profile>) -> Self {
+        Self { key, name, progress: 0.0, error: None, profile, started: Instant::now() }
     }
 
     /// Returns true when the user dismisses an error.
@@ -65,10 +68,13 @@ impl LoadingScreen {
 
         let p = self.progress.clamp(0.0, 1.0);
         let status = if p < 1.0 { "Loading\u{2026}" } else { "Starting\u{2026}" };
-        ui::progress_bar(g, Rect::new(cx - 200.0, 380.0, 400.0, 34.0), p, status, &format!("{:.0}%", p * 100.0));
+        ui::progress_bar(g, Rect::new(cx - 200.0, 372.0, 400.0, 34.0), p, status, &format!("{:.0}%", p * 100.0));
         let t = self.started.elapsed().as_secs_f32();
         if p >= 1.0 {
-            ui::spinner(g, cx + 228.0, 397.0, 26.0, theme::PAPER, t);
+            ui::spinner(g, cx + 228.0, 389.0, 26.0, theme::PAPER, t);
+        }
+        if let Some(profile) = &self.profile {
+            screens::keys_row(g, profile, cx - 300.0, 600.0, 448.0, true);
         }
         g.text_mid_center(
             FontId::Bold,
@@ -76,7 +82,7 @@ impl LoadingScreen {
             cx,
             SCREEN_H as f32 - 30.0,
             theme::ON_BLUE_DIM,
-            "Tip: press SELECT in-game for the menu \u{00b7} L + R + START always works",
+            "SELECT opens the menu \u{00b7} L + R + START always does",
         );
     }
 }

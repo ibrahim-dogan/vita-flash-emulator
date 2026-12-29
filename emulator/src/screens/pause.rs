@@ -1,7 +1,9 @@
 //! In-game menu (Select, or L+R+Start).
 
+use crate::config::Profile;
 use crate::input::{Btn, InputEvent, Panel, TouchPhase};
 use crate::platform::{SCREEN_H, SCREEN_W};
+use crate::screens;
 use crate::ui::{self, FontId, Gfx, Icon, Rect, theme};
 
 #[derive(Clone, Copy, PartialEq)]
@@ -22,7 +24,7 @@ const ITEMS: [(PauseAction, Icon, &str); 5] = [
     (PauseAction::Quit, Icon::Exit, "Quit to library"),
 ];
 
-const PANEL: Rect = Rect::new(290.0, 70.0, 380.0, 382.0);
+const PANEL: Rect = Rect::new(290.0, 44.0, 380.0, 382.0);
 const ITEM_H: f32 = 52.0;
 const ITEMS_TOP: f32 = PANEL.y + 96.0;
 
@@ -112,7 +114,7 @@ impl PauseMenu {
         PauseAction::None
     }
 
-    pub fn draw(&self, g: &mut Gfx, game_name: &str, fps: f32) {
+    pub fn draw(&self, g: &mut Gfx, game_name: &str, fps: f32, profile: Option<&Profile>) {
         g.rect(Rect::new(0.0, 0.0, SCREEN_W as f32, SCREEN_H as f32), theme::INK.alpha(0.55));
         ui::card(g, PANEL, theme::RADIUS + 2.0, theme::PAPER);
         let name = g.ellipsize(FontId::Display, 24.0, game_name, PANEL.w - 56.0);
@@ -138,6 +140,9 @@ impl PauseMenu {
                 _ => label,
             };
             g.text_mid(FontId::Bold, 16.5, r.x + 52.0, r.center_y(), ink, text);
+        }
+        if let Some(profile) = profile {
+            screens::keys_row(g, profile, 180.0, 600.0, PANEL.bottom() + 38.0, true);
         }
         ui::footer(g, &[(Btn::Circle, "Resume"), (Btn::Cross, "Select")]);
     }
