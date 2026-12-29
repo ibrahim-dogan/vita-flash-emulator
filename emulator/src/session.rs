@@ -483,6 +483,9 @@ impl Session {
         let mut player = self.player.lock().unwrap();
         // Set before handling events so the first click after idling still hits.
         player.set_mouse_in_stage(mouse_active);
+        if !mouse_active {
+            self.events.mouse_left();
+        }
         for ev in self.events.take(player.frames_run(), all) {
             player.handle_event(ev);
         }
