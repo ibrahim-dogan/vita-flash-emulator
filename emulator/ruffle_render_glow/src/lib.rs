@@ -42,6 +42,7 @@ mod light;
 mod filters;
 mod fixed;
 mod lod;
+mod clip;
 
 #[derive(Error, Debug)]
 pub enum Error {
@@ -826,6 +827,7 @@ impl GlowRenderBackend {
         let bounds = corners.fold([f32::MAX, f32::MAX, f32::MIN, f32::MIN], |b, v| {
             [b[0].min(v.x), b[1].min(v.y), b[2].max(v.x), b[3].max(v.y)]
         });
+        let max_vertices = clip::max_batched_vertices(bounds);
         let mut draws = Vec::with_capacity(lyon_mesh.draws.len());
         for draw in lyon_mesh.draws {
             let num_indices = draw.indices.len() as i32;
@@ -833,7 +835,7 @@ impl GlowRenderBackend {
 
             if self.batching
                 && matches!(draw.draw_type, TessDrawType::Color)
-                && draw.vertices.len() <= BATCHABLE_MAX_VERTICES
+                && draw.vertices.len() <= max_vertices
             {
                 draws.push(MeshDraw::Cpu(CpuDraw::new(
                     draw.vertices.into_iter().map(Vertex::from).collect(),
@@ -843,7 +845,7 @@ impl GlowRenderBackend {
                 continue;
             }
             if let TessDrawType::Gradient { matrix, gradient } = &draw.draw_type {
-                if self.batching && draw.vertices.len() <= BATCHABLE_MAX_VERTICES {
+                if self.batching && draw.vertices.len() <= max_vertices {
                     let tess_gradient = &lyon_mesh.gradients[*gradient];
                     if let Some(row) = self.ramp_atlas.allocate(&ramp_pixels(tess_gradient)) {
                         let (gradient_type, repeat_mode, focal_point) = gradient_params(tess_gradient);
@@ -869,7 +871,7 @@ impl GlowRenderBackend {
                 continue;
             }
             if let TessDrawType::Bitmap(bitmap) = &draw.draw_type {
-                if self.batching && draw.vertices.len() <= BATCHABLE_MAX_VERTICES {
+                if self.batching && draw.vertices.len() <= max_vertices {
                     // The shader's `u_matrix * vec3(position, 1.0)`, done once here.
                     let uv = |x: f32, y: f32| apply_uv_matrix(&bitmap.matrix, x, y);
                     draws.push(MeshDraw::CpuBitmap(CpuBitmapDraw {
@@ -2750,8 +2752,9 @@ impl CommandHandler for GlowRenderBackend {
             || self.mask_state == MaskState::ClearMaskStencil;
 
         let mesh = as_mesh(&shape);
+        let window = self.window(&transform.matrix, bounds);
         // (Lines are left out of masks, so those can't be drawn whole.)
-        let fixed = (self.batching && !drawing_stencil)
+        let fixed = (self.batching && !drawing_stencil && window.is_none())
             .then(|| mesh.fixed(&transform.matrix, &self.color_program, &self.fixed_program))
             .flatten();
         if let Some(fixed) = fixed {
@@ -2786,6 +2789,8 @@ impl CommandHandler for GlowRenderBackend {
                     let cpu = cpu.for_size(&transform.matrix);
                     // Ignore strokes when drawing a mask stencil.
                     let count = if drawing_stencil { cpu.num_mask_indices } else { cpu.indices.len() };
+                    let cut = window.and_then(|w| cpu.cut(count, &transform.matrix, w));
+                    let (cpu, count) = cut.as_ref().map_or((cpu, count), |c| (c, c.indices.len()));
                     if count > 0 {
                         let color = color
                             .get_or_insert_with(|| ColorTransformer::new(mult_color, add_color));
@@ -2805,6 +2810,8 @@ impl CommandHandler for GlowRenderBackend {
                         log::warn!("Tried to render a handleless bitmap");
                         continue;
                     };
+                    let cut = window.and_then(|w| cpu.cut(count, &transform.matrix, w));
+                    let (cpu, count) = cut.as_ref().map_or((cpu, count), |c| (c, c.indices.len()));
                     if count > 0 {
                         let filter = if cpu.is_smoothed { glow::LINEAR } else { glow::NEAREST };
                         self.begin_bitmap_batch(
@@ -2822,6 +2829,8 @@ impl CommandHandler for GlowRenderBackend {
                 }
                 MeshDraw::CpuGradient(cpu) => {
                     let count = if drawing_stencil { cpu.num_mask_indices } else { cpu.indices.len() };
+                    let cut = window.and_then(|w| cpu.cut(count, &transform.matrix, w));
+                    let (cpu, count) = cut.as_ref().map_or((cpu, count), |c| (c, c.indices.len()));
                     if count > 0 {
                         self.begin_gradient_batch(mult_color, add_color, cpu.positions.len());
                         self.gradient_batch.append(cpu, count, &transform.matrix);
@@ -3318,6 +3327,16 @@ struct RampRow {
 impl std::fmt::Debug for RampRow {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "RampRow({})", self.row)
+    }
+}
+
+impl RampRow {
+    /// The same row for one more draw.
+    fn share(&self) -> Self {
+        if let Ok(mut rows) = self.rows.lock() {
+            rows.refs[usize::from(self.row)] += 1;
+        }
+        Self { rows: self.rows.clone(), row: self.row }
     }
 }
 
