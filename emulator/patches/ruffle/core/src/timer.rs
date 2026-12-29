@@ -69,6 +69,7 @@ impl<'gc> Timers<'gc> {
             // TODO: Can we avoid these clones?
             let callback = timer.callback.clone();
             let expected_id = timer.id;
+            let tick_time = timer.tick_time;
 
             let cancel_timer = match callback {
                 TimerCallback::Avm1Function { func, params } => {
@@ -191,10 +192,12 @@ impl<'gc> Timers<'gc> {
                 }
             } else {
                 drop(timer);
-                // The timer is no longer the next in line, and this can only happen if
-                // it cancelled itself manually, or it set a new timer in the past.
-                // Let's make sure it's the former.
-                debug_assert!(!context.timers.timer_exists(expected_id));
+                // The timer is no longer the next in line. It may have cancelled
+                // itself, or changed its own delay.
+                // RuffleVita: or another one is due at the same time, and removing
+                // timers put that one first. Then this one is still to be removed
+                // or reset, or it would fire once more.
+                context.timers.finish_tick(expected_id, tick_time, cancel_timer);
             }
         }
 
@@ -270,6 +273,21 @@ impl<'gc> Timers<'gc> {
         // Sanity check: Either we removed a single timer, or none.
         debug_assert!(len == old_len || len == old_len - 1);
         len < old_len
+    }
+
+    /// Removes or resets timer `id`, if it's still there, after it fired at
+    /// `tick_time`.
+    fn finish_tick(&mut self, id: i32, tick_time: u64, cancel: bool) {
+        let Some(mut timer) = self.timers.iter().find(|t| t.id == id).cloned() else {
+            return;
+        };
+        if timer.is_timeout || cancel {
+            self.remove(id);
+        } else if timer.tick_time == tick_time {
+            self.remove(id);
+            timer.tick_time = timer.tick_time.wrapping_add(timer.interval);
+            self.timers.push(timer);
+        }
     }
 
     pub fn remove_all(&mut self) {
@@ -382,4 +400,33 @@ pub enum TimerCallback<'gc> {
         closure: Option<Avm2FunctionObject<'gc>>,
         params: Vec<Avm2Value<'gc>>,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn timers(ids: &[(i32, u64, bool)]) -> Timers<'static> {
+        let mut timers = Timers::new();
+        for &(id, tick_time, is_timeout) in ids {
+            let callback = TimerCallback::Avm2Callback { closure: None, params: vec![] };
+            timers.timers.push(Timer { id, callback, tick_time, interval: 10, is_timeout });
+        }
+        timers
+    }
+
+    #[test]
+    fn a_fired_timer_that_is_not_first_is_finished() {
+        let mut t = timers(&[(1, 5, true), (2, 5, false), (3, 5, false)]);
+        t.finish_tick(1, 5, false);
+        assert!(!t.timer_exists(1));
+        t.finish_tick(2, 5, false);
+        assert_eq!(t.timers.iter().find(|t| t.id == 2).unwrap().tick_time, 15);
+        t.finish_tick(3, 5, true);
+        assert!(!t.timer_exists(3));
+        // It changed its own delay.
+        t.finish_tick(2, 5, false);
+        assert_eq!(t.timers.iter().find(|t| t.id == 2).unwrap().tick_time, 15);
+        t.finish_tick(9, 5, false);
+    }
 }
