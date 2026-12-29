@@ -51,6 +51,12 @@ impl<'gc, V> PropertyMap<'gc, V> {
         }
     }
 
+    /// RuffleVita: whether one of `names`, in any case, is in here.
+    pub fn contains_any(&self, names: &[AvmString<'gc>]) -> bool {
+        // (The names' hashes are known.)
+        !self.0.is_empty() && names.iter().any(|&name| self.contains_key(name, false))
+    }
+
     pub fn entry<'a>(&'a mut self, key: AvmString<'gc>, case_sensitive: bool) -> Entry<'gc, 'a, V> {
         if case_sensitive {
             match self.0.get_index_of(&CaseSensitive::new(&key)) {

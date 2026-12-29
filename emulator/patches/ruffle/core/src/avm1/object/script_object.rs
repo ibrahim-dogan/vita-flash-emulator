@@ -6,7 +6,7 @@ use crate::avm1::property::{Attribute, Property};
 use crate::avm1::property_map::{Entry, PropertyMap};
 use crate::avm1::{ObjectPtr, Value};
 use crate::context::UpdateContext;
-use crate::display_object::{DisplayObject, TDisplayObject as _};
+use crate::display_object::{DisplayObject, TDisplayObject as _, TDisplayObjectContainer as _};
 use crate::ecma_conversions::f64_to_wrapping_i32;
 use crate::string::{AvmString, StringContext};
 use core::{fmt, mem};
@@ -708,6 +708,40 @@ impl<'gc> Object<'gc> {
 
         // Fallback: display object properties
         dobj.is_some_and(|o| stage_object::has_display_object_property(o, activation, name))
+    }
+
+    /// RuffleVita: whether `has_property` may be true for one of `names`, none
+    /// of which starts with `_`. `is_proto`: this is some object's prototype,
+    /// so the answer is kept while looking for the object under the mouse.
+    pub fn may_have_one_of(
+        self,
+        context: &UpdateContext<'gc>,
+        names: &[AvmString<'gc>],
+        is_proto: bool,
+    ) -> bool {
+        let address = self.as_ptr() as usize;
+        if is_proto {
+            if let Some(known) = crate::display_object::kept_answer(address) {
+                return known;
+            }
+        }
+        let (native, own, proto) = {
+            let data = self.0.borrow();
+            let proto = data.properties.get_likely_first(istr!(context, "__proto__"), false);
+            (data.native, data.properties.contains_any(names), proto.map(|p| p.data()))
+        };
+        let answer = own
+            || match native {
+                NativeObject::Super(_) => true,
+                native => native.as_display_object().is_some_and(|o| {
+                    o.as_container().is_some_and(|c| c.may_have_child_named(names))
+                }),
+            }
+            || matches!(proto, Some(Value::Object(proto)) if proto.may_have_one_of(context, names, true));
+        if is_proto {
+            crate::display_object::keep_answer(address, answer);
+        }
+        answer
     }
 
     /// RuffleVita: `has_property` followed by `get_non_slash_path`, with one

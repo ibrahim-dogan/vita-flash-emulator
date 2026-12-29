@@ -1196,6 +1196,19 @@ thread_local! {
     /// By (some bits of) the object's address.
     static KEPT: [Cell<(usize, Matrix)>; KEPT_MATRICES] =
         const { [const { Cell::new((0, Matrix::IDENTITY)) }; KEPT_MATRICES] };
+    /// See `kept_answer`.
+    static ANSWERS: [Cell<(usize, bool)>; 16] = const { [const { Cell::new((0, false)) }; 16] };
+}
+
+/// RuffleVita: what `Object::may_have_one_of` found for a prototype during this
+/// search for the object under the mouse. Most clips share theirs.
+pub fn kept_answer(address: usize) -> Option<bool> {
+    let (whose, answer) = ANSWERS.with(|a| a[(address >> 4) % 16].get());
+    (whose == address && PICKING.with(|p| p.get())).then_some(answer)
+}
+
+pub fn keep_answer(address: usize, answer: bool) {
+    ANSWERS.with(|a| a[(address >> 4) % 16].set((address, answer)));
 }
 
 /// RuffleVita: runs `f`, which looks for the object under the mouse and changes
@@ -1209,6 +1222,7 @@ pub fn with_kept_matrices<T>(f: impl FnOnce() -> T) -> T {
         }
     }
     KEPT.with(|kept| kept.iter().for_each(|k| k.set((0, Matrix::IDENTITY))));
+    ANSWERS.with(|a| a.iter().for_each(|k| k.set((0, false))));
     PICKING.with(|p| p.set(true));
     let _stop = Stop;
     f()

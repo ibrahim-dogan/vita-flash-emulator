@@ -12,7 +12,7 @@ use crate::display_object::movie_clip::MovieClip;
 use crate::display_object::stage::Stage;
 use crate::display_object::{Depth, DisplayObject, TDisplayObject, TInteractiveObject};
 use crate::focus_tracker::TabOrder;
-use crate::string::WStr;
+use crate::string::{AvmString, WStr};
 use crate::tag_utils::SwfMovie;
 use gc_arena::{Collect, Mutation};
 use ruffle_macros::{enum_trait_object, istr};
@@ -177,6 +177,13 @@ pub trait TDisplayObjectContainer<'gc>:
     fn child_by_name(self, name: &WStr, case_sensitive: bool) -> Option<DisplayObject<'gc>> {
         crate::rv_deep_zone!(Avm1ChildByName);
         self.raw_container().get_name(name, case_sensitive)
+    }
+
+    /// RuffleVita: whether `child_by_name` may find one of `names`, all of
+    /// which start with an o.
+    #[no_dynamic]
+    fn may_have_child_named(self, names: &[AvmString<'gc>]) -> bool {
+        self.raw_container().may_have_named(names)
     }
 
     /// Returns the number of children on the render list.
@@ -968,6 +975,19 @@ impl<'gc> ChildContainer<'gc> {
     /// Checks if there's a child at a given depth.
     fn has_depth(&self, depth: Depth) -> bool {
         self.depth_list.contains_key(&depth)
+    }
+
+    fn may_have_named(&self, names: &[AvmString<'gc>]) -> bool {
+        let one_of = |child: &DisplayObject<'gc>| {
+            child.name().is_some_and(|name| {
+                matches!(name.get(0), Some(0x4f | 0x6f)) && names.iter().any(|n| n.eq_ignore_case(&name))
+            })
+        };
+        if self.has_pending_removals {
+            self.depth_list.values().any(one_of)
+        } else {
+            self.render_list.iter().any(one_of)
+        }
     }
 
     /// Get a child by it's instance/timeline name.

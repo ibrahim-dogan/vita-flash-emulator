@@ -2496,13 +2496,18 @@ impl<'gc> MovieClip<'gc> {
         } else if self.avm1_parent().is_none() {
             false
         } else if let Some(object) = self.0.object1.get() {
+            let names = ClipEvent::button_event_methods(&context.strings);
+            // Nearly no clip has any, and this is asked for each one.
+            if !object.may_have_one_of(context, &names, false) {
+                return false;
+            }
             let mut activation = Avm1Activation::from_nothing(
                 context,
                 ActivationIdentifier::root("[Mouse Pick]"),
                 self.avm1_root(),
             );
 
-            ClipEvent::button_event_methods(&activation.context.strings)
+            names
                 .into_iter()
                 .any(|handler| object.has_property(&mut activation, handler))
         } else {
