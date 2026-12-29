@@ -179,10 +179,27 @@ impl Matrix {
     }
 }
 
+impl Matrix {
+    /// Whether this has no scale, rotation or skew.
+    #[inline(always)]
+    fn is_only_moved(&self) -> bool {
+        const ONE: u32 = 1.0f32.to_bits();
+        ((self.a.to_bits() ^ ONE) | self.b.to_bits() | self.c.to_bits() | (self.d.to_bits() ^ ONE)) == 0
+    }
+}
+
 impl std::ops::Mul for Matrix {
     type Output = Self;
 
     fn mul(self, rhs: Self) -> Self {
+        // RuffleVita: most objects are only moved, many not even that.
+        if rhs.is_only_moved() {
+            if rhs.tx.get() == 0 && rhs.ty.get() == 0 {
+                return self;
+            }
+            let Point { x: tx, y: ty } = self * Point::new(rhs.tx, rhs.ty);
+            return Matrix { tx, ty, ..self };
+        }
         let (rhs_tx, rhs_ty) = (rhs.tx.get() as f32, rhs.ty.get() as f32);
         let (out_tx, out_ty) = (
             round_to_i32(self.a * rhs_tx + self.c * rhs_ty).wrapping_add(self.tx.get()),
@@ -264,19 +281,7 @@ impl Default for Matrix {
 
 impl std::ops::MulAssign for Matrix {
     fn mul_assign(&mut self, rhs: Self) {
-        let (rhs_tx, rhs_ty) = (rhs.tx.get() as f32, rhs.ty.get() as f32);
-        let (out_tx, out_ty) = (
-            round_to_i32(self.a * rhs_tx + self.c * rhs_ty) + self.tx.get(),
-            round_to_i32(self.b * rhs_tx + self.d * rhs_ty) + self.ty.get(),
-        );
-        *self = Matrix {
-            a: self.a * rhs.a + self.c * rhs.b,
-            b: self.b * rhs.a + self.d * rhs.b,
-            c: self.a * rhs.c + self.c * rhs.d,
-            d: self.b * rhs.c + self.d * rhs.d,
-            tx: Twips::new(out_tx),
-            ty: Twips::new(out_ty),
-        }
+        *self = *self * rhs;
     }
 }
 
@@ -310,14 +315,23 @@ impl From<Matrix> for swf::Matrix {
 /// (e.g., both 1.5 and 2.5 will round to 2).
 /// This is the rounding method used by Flash for the above transforms.
 /// This also clamps out-of-range values and NaN to `i32::MIN`.
+#[inline(always)]
 fn round_to_i32(f: f32) -> i32 {
     // RuffleVita: the CPU has no instruction for this, and the library function
     // takes a while; every object needs dozens of these per frame. At 1.5 * 2^23
     // a float has no room for fractions, so adding that rounds, ties to even.
     const NO_FRACTIONS: f32 = 12_582_912.0;
-    if f.abs() < 4_194_304.0 {
-        return (f + NO_FRACTIONS).to_bits() as i32 - NO_FRACTIONS.to_bits() as i32;
+    let bits = (f + NO_FRACTIONS).to_bits();
+    // Still between 2^23 and 2^24? (Comparing floats makes the CPU wait.)
+    if bits >> 23 == NO_FRACTIONS.to_bits() >> 23 {
+        return bits as i32 - NO_FRACTIONS.to_bits() as i32;
     }
+    round_large(f)
+}
+
+#[cold]
+#[inline(never)]
+fn round_large(f: f32) -> i32 {
     if f.is_finite() {
         if f < 2_147_483_648.0_f32 {
             f.round_ties_even() as i32
@@ -334,6 +348,37 @@ fn round_to_i32(f: f32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rounds_like_the_library() {
+        let plain = |f: f32| match f {
+            f if !f.is_finite() => 0,
+            f if f >= 2_147_483_648.0 => i32::MIN,
+            f => f.round_ties_even() as i32,
+        };
+        for bits in (0..=u32::MAX).step_by(977) {
+            let f = f32::from_bits(bits);
+            assert_eq!(round_to_i32(f), plain(f), "{f}");
+        }
+        for i in -8_388_700i32..=-8_388_500 {
+            for f in [i as f32, i as f32 * -1.0, i as f32 * 0.5, i as f32 * -0.5, i as f32 * 0.25] {
+                assert_eq!(round_to_i32(f), plain(f), "{f}");
+            }
+        }
+    }
+
+    #[test]
+    fn moving_is_a_product_too() {
+        let m = Matrix { a: 1.3, b: -0.2, c: 0.7, d: 2.1, tx: Twips::new(-77), ty: Twips::new(901) };
+        for (x, y) in [(0, 0), (0, 5), (1234, -987), (-20_000_001, 33_333_333)] {
+            let moved = Matrix { tx: Twips::new(x), ty: Twips::new(y), ..Matrix::IDENTITY };
+            let (fx, fy) = (x as f32, y as f32);
+            let product = m * moved;
+            assert_eq!((product.a, product.b, product.c, product.d), (m.a, m.b, m.c, m.d));
+            assert_eq!(product.tx.get(), round_to_i32(m.a * fx + m.c * fy) + m.tx.get());
+            assert_eq!(product.ty.get(), round_to_i32(m.b * fx + m.d * fy) + m.ty.get());
+        }
+    }
 
     #[test]
     fn rounding() {
