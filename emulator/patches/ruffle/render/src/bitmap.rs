@@ -171,11 +171,13 @@ impl<'a> Bitmap<'a> {
         // Converts this bitmap to RGBA, if it is not already.
         match self.format {
             BitmapFormat::Rgb => {
-                self.data = self
-                    .data
-                    .chunks_exact(3)
-                    .flat_map(|rgb| [rgb[0], rgb[1], rgb[2], 255])
-                    .collect();
+                // RuffleVita: a pixel at a time, not a byte.
+                let (pixels, _) = self.data.as_chunks::<3>();
+                let mut rgba = vec![255u8; pixels.len() * 4];
+                for (to, rgb) in rgba.as_chunks_mut::<4>().0.iter_mut().zip(pixels) {
+                    *to = u32::from_le_bytes([rgb[0], rgb[1], rgb[2], 255]).to_le_bytes();
+                }
+                self.data = Cow::Owned(rgba);
             }
             BitmapFormat::Rgba => {} // no-op
             BitmapFormat::Yuv420p => {

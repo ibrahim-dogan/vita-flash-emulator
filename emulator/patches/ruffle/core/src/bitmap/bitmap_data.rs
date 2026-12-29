@@ -1248,9 +1248,13 @@ fn copy_pixels_to_bitmapdata(
     for (row, y) in (area.y_min..area.y_max).enumerate() {
         let src = &buffer[row * stride..][..row_len * 4];
         let dst = &mut pixels[area.x_min as usize + y as usize * width..][..row_len];
-        for (d, s) in dst.iter_mut().zip(src.chunks_exact(4)) {
-            let a = if transparency { s[3] } else { 255 };
-            *d = Color::rgba(s[0], s[1], s[2], a);
+        // SAFETY: `Color` is four bytes in this order, and `src` has as many;
+        // it's the renderer's buffer, not `dst`.
+        unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), dst.as_mut_ptr().cast::<u8>(), src.len()) };
+        if !transparency {
+            for pixel in Color::slice_as_raw_mut(dst) {
+                *pixel |= 0xff00_0000;
+            }
         }
     }
 }

@@ -67,20 +67,22 @@ pub fn over_row(dest: &mut [u32], source: &[u32], opaque: bool) {
     }
 }
 
-/// `over` for eight pixels, without branches so that it's vectorized.
+/// `over` for eight pixels, without branches so that it's vectorized. (With
+/// arrays of bytes the compiler moves each byte through a register.)
 #[inline(always)]
 fn over_block(dest: &mut [u32; 8], source: &[u32; 8], force: u32) {
-    let (d, s) = (dest.map(u32::to_le_bytes), source.map(u32::to_le_bytes));
-    let force = force.to_le_bytes();
-    let mut out = [[0u8; 4]; 8];
-    for i in 0..8 {
-        let keep = u16::from(255 - s[i][3]);
-        for c in 0..4 {
-            let x = u16::from(d[i][c]) * keep;
-            out[i][c] = s[i][c].wrapping_add(((x + 1 + (x >> 8)) >> 8) as u8) | force[c];
-        }
+    const LANES: u32 = 0x00ff_00ff;
+    for (d, s) in dest.iter_mut().zip(source) {
+        let (dest, source) = (*d, *s);
+        let keep = 255 - (source >> 24);
+        let rb = (dest & LANES).wrapping_mul(keep);
+        let rb = (rb.wrapping_add(0x0001_0001).wrapping_add((rb >> 8) & LANES) >> 8) & LANES;
+        let ga = ((dest >> 8) & LANES).wrapping_mul(keep);
+        let ga = (ga.wrapping_add(0x0001_0001).wrapping_add((ga >> 8) & LANES) >> 8) & LANES;
+        let rb = (source & LANES).wrapping_add(rb) & LANES;
+        let ga = ((source >> 8) & LANES).wrapping_add(ga) & LANES;
+        *d = rb | (ga << 8) | force;
     }
-    *dest = out.map(u32::from_le_bytes);
 }
 
 #[inline(always)]
