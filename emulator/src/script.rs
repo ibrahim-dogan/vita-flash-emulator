@@ -17,6 +17,8 @@ enum Step {
     Press(Btn),
     Hold(Btn, u32),
     Tap(f32, f32),
+    /// Finger down at the first place, moved to the second in so many frames, up.
+    Drag([f32; 4], u32),
     /// Text typed on a keyboard; `_` stands for a space.
     Type(String),
     Enter,
@@ -42,6 +44,8 @@ pub struct Script {
     release: Option<(Btn, u32)>,
     /// Where to lift the finger, and in how many frames.
     touch_up: Option<(f32, f32, u32)>,
+    /// Where the finger goes from and to, frames done, frames in all.
+    drag: Option<([f32; 4], u32, u32)>,
     until: Option<std::time::Instant>,
     at: Option<u64>,
 }
@@ -63,6 +67,10 @@ impl Script {
                 ["press", b] => parse_btn(b).map(Step::Press),
                 ["hold", b, n] => parse_btn(b).zip(n.parse().ok()).map(|(b, n)| Step::Hold(b, n)),
                 ["tap", x, y] => x.parse().ok().zip(y.parse().ok()).map(|(x, y)| Step::Tap(x, y)),
+                ["drag", places @ .., frames] => {
+                    let places: Vec<f32> = places.iter().filter_map(|p| p.parse().ok()).collect();
+                    places.try_into().ok().zip(frames.parse().ok()).map(|(p, n)| Step::Drag(p, n))
+                }
                 ["type", text] => Some(Step::Type(text.replace('_', " "))),
                 ["enter"] => Some(Step::Enter),
                 ["shot", path] => Some(Step::Shot((*path).to_owned())),
@@ -77,7 +85,7 @@ impl Script {
                 None => eprintln!("RUFFLEVITA_SCRIPT: ignoring '{cmd}'"),
             }
         }
-        Some(Script { steps, wait: 0, release: None, touch_up: None, until: None, at: None })
+        Some(Script { steps, wait: 0, release: None, touch_up: None, drag: None, until: None, at: None })
     }
 
     /// Runs once per frame, before the app consumes input. `game_frame` is
@@ -96,6 +104,20 @@ impl Script {
             } else {
                 self.touch_up = Some((x, y, n - 1));
             }
+        }
+        if let Some((places, done, frames)) = self.drag.take() {
+            let [x, y, to_x, to_y] = places;
+            // (Held for a while before and after.)
+            let part = (done.saturating_sub(5) as f32 / frames.max(1) as f32).min(1.0);
+            let (x, y) = (x + (to_x - x) * part, y + (to_y - y) * part);
+            if done == frames + 10 {
+                input.inject_touch(TouchPhase::Up, x, y);
+                self.wait = 3;
+            } else {
+                input.inject_touch(TouchPhase::Move, x, y);
+                self.drag = Some((places, done + 1, frames));
+            }
+            return Output::None;
         }
         if self.wait > 0 {
             self.wait -= 1;
@@ -134,6 +156,10 @@ impl Script {
                 // Longer than a frame of a slow game on a fast screen.
                 self.touch_up = Some((x, y, 5));
                 self.wait = 8;
+            }
+            Some(Step::Drag(places, frames)) => {
+                input.inject_touch(TouchPhase::Down, places[0], places[1]);
+                self.drag = Some((places, 0, frames));
             }
             Some(Step::Type(text)) => {
                 input.inject_event(crate::input::InputEvent::Text(text));
