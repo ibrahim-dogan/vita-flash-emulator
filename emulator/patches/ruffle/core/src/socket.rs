@@ -144,6 +144,9 @@ impl<'gc> Sockets<'gc> {
             self.sender.clone(),
         );
 
+        // RuffleVita: what an earlier connection left unfinished.
+        xml_socket.read_buffer().clear();
+
         if let Some(existing_handle) = xml_socket.set_handle(handle) {
             // NOTE: AS2 docs don't specify what happens when connect is called with open connection,
             //       but we will close the existing connection anyway.
@@ -363,6 +366,10 @@ impl<'gc> Sockets<'gc> {
                                     // to be used when the next packet arrives.
                                     xml_socket.read_buffer().extend(data);
                                 }
+                            } else {
+                                // RuffleVita: the end of the message is still to come. (This part
+                                // used to get lost, and with it the start of every long message.)
+                                xml_socket.read_buffer().extend(data);
                             }
                         }
                     }
