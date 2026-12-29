@@ -1377,7 +1377,7 @@ impl App {
         let g = &mut self.gfx;
         match &mut self.modal {
             Some(Modal::Pause(menu)) => {
-                let (name, fps) = self.session.as_ref().map(|s| (s.name.clone(), s.fps)).unwrap_or_default();
+                let (name, fps) = self.session.as_ref().map(|s| (s.name.clone(), s.game_fps)).unwrap_or_default();
                 menu.draw(g, &name, fps, self.session.as_ref().map(|s| &s.profile));
             }
             Some(Modal::Settings { screen, .. }) => screen.draw(g),

@@ -656,9 +656,8 @@ impl SettingsScreen {
                     g.icon(Icon::Stick, lx, r.center_y() - 12.0, 24.0, ink);
                     lx += 36.0;
                 }
-                Row::GameKey(_) => {
-                    g.icon(Icon::Keyboard, lx, r.center_y() - 11.0, 22.0, ink);
-                    lx += 36.0;
+                Row::GameKey(k) => {
+                    ui::keycap(g, lx, r.center_y(), &keys::display_name(*k), theme::PAPER);
                 }
                 Row::ResetControls => {
                     g.icon(Icon::Refresh, lx, r.center_y() - 11.0, 22.0, ink);
@@ -679,9 +678,8 @@ impl SettingsScreen {
                 _ => {}
             }
             let (label, help) = Self::label(*row);
-            let name = if let Row::GameKey(k) = row { keys::display_name(*k) } else { label.to_owned() };
-            let label = name.as_str();
             match (help, selected) {
+                _ if matches!(row, Row::GameKey(_)) => {}
                 (Some(h), true) => {
                     g.text_mid(FontId::Bold, 15.5, lx, r.center_y() - 8.0, ink, label);
                     g.text_mid(FontId::Regular, 12.0, lx, r.center_y() + 10.0, ink.alpha(0.7), h);
