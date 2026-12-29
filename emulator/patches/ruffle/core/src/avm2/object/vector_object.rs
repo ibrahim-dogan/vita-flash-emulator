@@ -36,6 +36,50 @@ pub fn vector_allocator<'gc>(
     .into())
 }
 
+/// RuffleVita: where compiled code finds a vector's parts, as offsets from the
+/// object's data (see `ArrayLayout`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct VectorLayout {
+    pub elements: u32,
+    pub len: u32,
+    /// The class of its elements.
+    pub value_type: u32,
+}
+
+impl VectorLayout {
+    /// Also returns the vector it looked at. That one isn't of a real vector
+    /// class: there may be none yet.
+    pub(crate) fn find<'gc>(activation: &mut Activation<'_, 'gc>) -> (VectorObject<'gc>, Option<Self>) {
+        let class = activation.avm2().class_defs().number;
+        // SAFETY: a class is one pointer.
+        let class_word = unsafe { std::mem::transmute_copy::<_, usize>(&class) } as u32;
+        let mut storage = Vec::with_capacity(5);
+        storage.extend([Value::Integer(0); 3]);
+        let elements = storage.as_ptr() as usize as u32;
+        let vector = VectorObject(Gc::new(
+            activation.gc(),
+            VectorObjectData {
+                base: ScriptObjectData::new(activation.avm2().classes().object),
+                vector: RefLock::new(VectorStorage::from_values(storage, false, Some(class))),
+            },
+        ));
+        let start = vector.0.vector.as_ptr().cast::<std::mem::MaybeUninit<u32>>();
+        let offset = (start as usize - Gc::as_ptr(vector.0) as usize) as u32;
+        let count = size_of::<VectorStorage<'_>>() / 4;
+        // SAFETY: inside the storage; words are only compared.
+        let words: Vec<u32> = (0..count).map(|i| unsafe { start.add(i).read().assume_init() }).collect();
+        let find = |word: u32| {
+            let mut found = (0..words.len()).filter(|&i| words[i] == word);
+            found.next().filter(|_| found.next().is_none()).map(|i| offset + i as u32 * 4)
+        };
+        let layout = match (find(elements), find(3), find(class_word)) {
+            (Some(elements), Some(len), Some(value_type)) => Some(Self { elements, len, value_type }),
+            _ => None,
+        };
+        (vector, layout)
+    }
+}
+
 /// An Object which stores typed properties in vector storage
 #[derive(Collect, Clone, Copy)]
 #[collect(no_drop)]

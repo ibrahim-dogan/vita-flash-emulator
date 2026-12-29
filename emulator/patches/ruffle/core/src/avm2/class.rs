@@ -981,6 +981,15 @@ impl<'gc> Class<'gc> {
     /// interface we are checking against this class.
     ///
     /// To test if a class *instance* is of a given type, see `Object::is_of_type`.
+    /// RuffleVita: where compiled code finds a class's superclass and
+    /// attributes, and the byte that says "interface" in the latter.
+    #[cfg(target_arch = "arm")]
+    pub(crate) const JIT_LAYOUT: (usize, usize, u32) = (
+        std::mem::offset_of!(ClassData<'static>, super_class),
+        std::mem::offset_of!(ClassData<'static>, attributes),
+        ClassAttributes::INTERFACE.bits() as u32,
+    );
+
     pub fn has_class_in_chain(self, test_class: Class<'gc>) -> bool {
         let mut my_class = Some(self);
 

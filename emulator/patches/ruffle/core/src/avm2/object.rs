@@ -157,6 +157,7 @@ pub use crate::avm2::object::textformat_object::{
     textformat_allocator, TextFormatObject, TextFormatObjectWeak,
 };
 pub use crate::avm2::object::texture_object::{TextureObject, TextureObjectWeak};
+pub(crate) use crate::avm2::object::vector_object::VectorLayout;
 pub use crate::avm2::object::vector_object::{vector_allocator, VectorObject, VectorObjectWeak};
 pub use crate::avm2::object::vertex_buffer_3d_object::{
     VertexBuffer3DObject, VertexBuffer3DObjectWeak,

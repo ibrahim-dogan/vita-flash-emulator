@@ -88,6 +88,24 @@ macro_rules! op_helper {
 }
 
 op_helper!(h_step, |act, method, op| act.jit_step(method, op));
+
+/// An op that found other numbers than it was compiled for.
+pub unsafe extern "C" fn h_wrong_guess<'gc>(ctx: *mut Ctx<'gc>, ip: u32) -> u32 {
+    unsafe {
+        guarded(ctx, |ctx, act| {
+            let op = &*ctx.ops.add(ip as usize);
+            (*ctx.compiled).note_slow(ip, op);
+            let result = match op {
+                Op::Add => act.jit_add(op),
+                _ => act.jit_step(ctx.method, op),
+            };
+            match result {
+                Ok(()) => 0,
+                Err(error) => threw(ctx, act, ip, error),
+            }
+        })
+    }
+}
 pub unsafe extern "C" fn h_call_method<'gc>(ctx: *mut Ctx<'gc>, ip: u32) -> u32 {
     unsafe {
         guarded(ctx, |ctx, act| {
@@ -190,6 +208,17 @@ pub unsafe extern "C" fn h_branch<'gc>(ctx: *mut Ctx<'gc>, ip: u32) -> u32 {
         return STATUS_PANIC + 1;
     }
     status
+}
+
+/// `h_branch`, like `h_wrong_guess`.
+pub unsafe extern "C" fn h_wrong_branch<'gc>(ctx: *mut Ctx<'gc>, ip: u32) -> u32 {
+    unsafe {
+        guarded(ctx, |ctx, _| {
+            (*ctx.compiled).note_slow(ip, &*ctx.ops.add(ip as usize));
+            0
+        });
+        h_branch(ctx, ip)
+    }
 }
 
 /// A backward branch, when the counter says the time should be checked.

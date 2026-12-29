@@ -750,6 +750,10 @@ impl<'gc> ClassObject<'gc> {
         self.0.instance_vtable.get()
     }
 
+    /// RuffleVita: where compiled code finds the class.
+    #[cfg(target_arch = "arm")]
+    pub(crate) const CLASS_OFFSET: usize = std::mem::offset_of!(ClassObjectData<'static>, class);
+
     pub fn inner_class_definition(self) -> Class<'gc> {
         self.0.class
     }

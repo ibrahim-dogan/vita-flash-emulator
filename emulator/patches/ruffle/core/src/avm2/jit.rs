@@ -30,7 +30,7 @@ mod types;
 
 use crate::avm2::activation::Activation;
 use crate::avm2::method::Method;
-use crate::avm2::object::{script_object_jit_layout as object_layout, ArrayLayout, ArrayObject, Object, TObject};
+use crate::avm2::object::{script_object_jit_layout as object_layout, ArrayLayout, ArrayObject, ClassObject, Object, TObject, VectorLayout};
 use crate::avm2::op::Op;
 use crate::avm2::value::Value;
 use crate::avm2::Error;
@@ -46,6 +46,7 @@ use types::{State, Ty};
 const NEVER: usize = 0xFF;
 /// Deopts at one op before the method is compiled anew without the guess.
 const DEOPTS_PER_SITE: u8 = 2;
+const SLOW_PER_SITE: u8 = 64;
 const MAX_VERSIONS: u8 = 12;
 /// How often to watch a method's calls again, and how many calls to let go by
 /// before the first time (8 times as many before each further one).
@@ -133,6 +134,19 @@ struct Layout {
     script_tag: u32,
     array_tag: u32,
     array: Option<ArrayLayout>,
+    vector_tag: u32,
+    vector: Option<VectorLayout>,
+    class_object_tag: u32,
+    /// In a class object: its class.
+    class: u32,
+    /// In a class.
+    super_class: u32,
+    attributes: u32,
+    interface_bit: u32,
+    /// The classes themselves.
+    number_class: u32,
+    int_class: u32,
+    object_class: u32,
 }
 
 /// What went wrong with the guesses at one op.
@@ -144,6 +158,8 @@ struct Site {
     mode: u8,
     /// It's an addition etc., where `mode` 1 has a meaning.
     arithmetic: bool,
+    /// How often its guess was wrong without spoiling anything.
+    slow: u8,
     /// For a call: the receivers' vtable, as an index in `Avm2::jit_vtables`.
     vtable: Option<u32>,
 }
@@ -255,6 +271,25 @@ impl Compiled {
         site.arithmetic = matches!(op, Op::Add | Op::Subtract | Op::Multiply);
         site.deopts = site.deopts.saturating_add(1);
         if site.deopts >= DEOPTS_PER_SITE && self.version < MAX_VERSIONS && !self.last.get() {
+            self.stale.set(true);
+        }
+    }
+}
+
+impl Compiled {
+    /// Op `ip` guessed wrongly, though what follows it doesn't mind. Being
+    /// slow each time isn't worth it, so it's compiled without the guess.
+    fn note_slow(&self, ip: u32, op: &Op<'_>) {
+        if self.stale.get() || self.last.get() || self.version >= MAX_VERSIONS {
+            return;
+        }
+        let mut sites = self.sites.borrow_mut();
+        let site = sites.entry(body::site_key(&self.inlined, ip as usize)).or_default();
+        site.slow += 1;
+        if site.slow >= SLOW_PER_SITE {
+            site.slow = 0;
+            site.arithmetic = matches!(op, Op::Add | Op::Subtract | Op::Multiply);
+            site.deopts = site.deopts.max(1);
             self.stale.set(true);
         }
     }
@@ -461,15 +496,19 @@ fn layout(act: &mut Activation<'_, '_>) -> Result<Layout, String> {
     if !ok {
         return Err("unexpected value layout".into());
     }
-    static ARRAY: std::sync::OnceLock<(u32, Option<ArrayLayout>)> = std::sync::OnceLock::new();
-    let (array_tag, array) = *ARRAY.get_or_init(|| {
+    static LISTS: std::sync::OnceLock<(u32, Option<ArrayLayout>, u32, Option<VectorLayout>)> = std::sync::OnceLock::new();
+    let (array_tag, array, vector_tag, vector) = *LISTS.get_or_init(|| {
         let object: Object<'_> = ArrayObject::empty(act).into();
-        let layout = ArrayLayout::find(act);
+        let (vector, vectors) = VectorLayout::find(act);
+        let vector: Object<'_> = vector.into();
+        let arrays = ArrayLayout::find(act);
         if config().log {
-            eprintln!("JIT: arrays {layout:?}");
+            eprintln!("JIT: {arrays:?} {vectors:?}");
         }
-        (value_words(object.into())[1], layout)
+        (value_words(object.into())[1], arrays, value_words(vector.into())[1], vectors)
     });
+    let defs = act.avm2().class_defs();
+    let (super_class, attributes, interface_bit) = crate::avm2::class::Class::JIT_LAYOUT;
     Ok(Layout {
         slots: header + object_layout::SLOTS as u32,
         vtable: header + object_layout::VTABLE as u32,
@@ -479,6 +518,20 @@ fn layout(act: &mut Activation<'_, '_>) -> Result<Layout, String> {
         script_tag: object_layout::SCRIPT_TAG,
         array_tag,
         array: array.map(|a| ArrayLayout { tag: header + a.tag, elements: header + a.elements, len: header + a.len }),
+        vector_tag,
+        vector: vector.map(|v| VectorLayout {
+            elements: header + v.elements,
+            len: header + v.len,
+            value_type: header + v.value_type,
+        }),
+        class_object_tag: words[1],
+        class: header + ClassObject::CLASS_OFFSET as u32,
+        super_class: header + super_class as u32,
+        attributes: header + attributes as u32,
+        interface_bit,
+        number_class: gc_word(&defs.number),
+        int_class: gc_word(&defs.int),
+        object_class: gc_word(&defs.object),
     })
 }
 

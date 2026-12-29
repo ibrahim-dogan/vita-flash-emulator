@@ -1054,6 +1054,8 @@ impl<'a, 'gc> Gen<'a, 'gc> {
                 self.get_slot(e, slot);
             }
             Op::GetPropertyFast { multiname } if !multiname.has_lazy_ns() && self.on(MASK_MISC) => return self.get_element(),
+            Op::SetPropertyFast { multiname } if !multiname.has_lazy_ns() && self.on(MASK_MISC) => return self.set_element(),
+            Op::IsTypeLate if self.on(MASK_MISC) => return self.is_type_late(),
             Op::GetSlot { index } => {
                 if !self.on(MASK_SLOTS) || self.mode() >= 2 || !is_object_like(top(self, 0)) {
                     return false;
@@ -1464,9 +1466,127 @@ impl<'a, 'gc> Gen<'a, 'gc> {
         r
     }
 
-    /// `array[index]` of a dense array; everything else is left to the helper.
+    /// `vector[index] = number` in a `Vector.<Number>` or `Vector.<int>`;
+    /// everything else is left to the helper.
+    fn set_element(&mut self) -> bool {
+        let Some(vector) = self.layout.vector else { return false };
+        let [.., object, index, value] = self.stack[..] else { return false };
+        let in_memory = |e: Ent| !matches!(e.kind, Kind::Const(_));
+        let number = |e: Ent| e.ty.is_numeric() || e.ty == Ty::Any && in_memory(e);
+        if self.mode() == MODE_HELPER || !is_object_like(object) || !in_memory(object) || !number(index) || !number(value) {
+            return false;
+        }
+        // Operands may refer to the element that's about to change.
+        for i in 0..self.stack.len() - 3 {
+            if matches!(self.stack[i].kind, Kind::Ref(..)) {
+                self.materialise(i);
+            }
+        }
+        for _ in 0..3 {
+            self.pop();
+        }
+        let (index, value) = (self.cached(index), self.cached(value));
+        self.pin(index);
+        self.pin(value);
+        let slow = self.slow();
+        let d = self.to_f64(value, false);
+        let i = self.to_index(index);
+        self.pins_i |= 1 << i;
+        let r = self.alloc_i();
+        let (base, off) = self.mem_of(object).expect("objects are in memory");
+        if object.ty != Ty::Obj {
+            self.cmp_tag(base, off, TAG_OBJECT);
+            self.asm.b(Cond::Ne, slow);
+        }
+        self.cmp_tag(base, off + 4, self.layout.vector_tag);
+        self.asm.b(Cond::Ne, slow);
+        self.asm.ldr(0, base, off + 8);
+        self.asm.ldr(LR, 0, vector.len);
+        self.asm.dp(Dp::Cmp, 0, i, LR);
+        self.asm.b(Cond::Hs, slow);
+        self.asm.ldr(r, 0, vector.elements);
+        self.asm.ldr(LR, 0, vector.value_type);
+        self.asm.add_lsl(r, r, i, 4);
+        self.asm.mov_imm(0, self.layout.number_class);
+        self.asm.dp(Dp::Cmp, 0, LR, 0);
+        let (not_number, done) = (self.asm.label(), self.asm.label());
+        self.asm.b(Cond::Ne, not_number);
+        self.store(Ent { kind: Kind::F(d), ty: Ty::Num }, r, 0, false);
+        self.asm.b(Cond::Al, done);
+
+        self.asm.bind(not_number);
+        self.asm.mov_imm(0, self.layout.int_class);
+        self.asm.dp(Dp::Cmp, 0, LR, 0);
+        self.asm.b(Cond::Ne, slow);
+        self.asm.vcvt_s32_f64(0, d);
+        self.asm.vcvt_f64_s32(1, 0);
+        self.asm.vcmp(d, 1);
+        self.asm.vmrs();
+        self.asm.b(Cond::Ne, slow);
+        self.asm.vmov_r_s(LR, 0);
+        self.asm.dp_imm(Dp::Add, 0, LR, 1 << 28);
+        self.asm.dp_imm(Dp::Cmp, 0, 0, 1 << 29);
+        self.asm.b(Cond::Hs, slow);
+        self.store(Ent { kind: Kind::I(LR), ty: Ty::Small }, r, 0, false);
+        self.asm.bind(done);
+        true
+    }
+
+    /// `value is type`, unless `type` is an interface.
+    fn is_type_late(&mut self) -> bool {
+        let [.., value, class] = self.stack[..] else { return false };
+        let fits = |e: Ent| is_object_like(e) && !matches!(e.kind, Kind::Const(_));
+        if self.mode() == MODE_HELPER || !fits(value) || !fits(class) {
+            return false;
+        }
+        self.pop();
+        self.pop();
+        let slow = self.slow();
+        let r = self.alloc_i();
+        for e in [value, class] {
+            if e.ty != Ty::Obj {
+                let (base, off) = self.mem_of(e).expect("objects are in memory");
+                self.cmp_tag(base, off, TAG_OBJECT);
+                self.asm.b(Cond::Ne, slow);
+            }
+        }
+        let (base, off) = self.mem_of(class).expect("objects are in memory");
+        self.cmp_tag(base, off + 4, self.layout.class_object_tag);
+        self.asm.b(Cond::Ne, slow);
+        self.asm.ldr(LR, base, off + 8);
+        self.asm.ldr(LR, LR, self.layout.class);
+        let (base, off) = self.mem_of(value).expect("objects are in memory");
+        self.asm.ldr(0, base, off + 8);
+        self.asm.ldr(0, 0, self.layout.instance_class);
+
+        let (next, yes, done) = (self.asm.label(), self.asm.label(), self.asm.label());
+        self.asm.bind(next);
+        self.asm.dp(Dp::Cmp, 0, 0, LR);
+        self.asm.b(Cond::Eq, yes);
+        self.asm.ldr(0, 0, self.layout.super_class);
+        self.asm.dp_imm(Dp::Cmp, 0, 0, 0);
+        self.asm.b(Cond::Ne, next);
+
+        // Interfaces aren't among the superclasses, and any object is an `Object`.
+        self.asm.ldrb(0, LR, self.layout.attributes);
+        self.asm.dp_imm(Dp::Tst, 0, 0, self.layout.interface_bit);
+        self.asm.b(Cond::Ne, slow);
+        self.asm.mov_imm(0, self.layout.object_class);
+        self.asm.dp(Dp::Cmp, 0, 0, LR);
+        self.asm.b(Cond::Eq, slow);
+        self.asm.dp_imm(Dp::Mov, r, 0, 0);
+        self.asm.b(Cond::Al, done);
+        self.asm.bind(yes);
+        self.asm.dp_imm(Dp::Mov, r, 0, 1);
+        self.asm.bind(done);
+        self.push(Kind::I(r), Ty::Bool);
+        true
+    }
+
+    /// `array[index]` of a dense array or a vector; everything else is left to
+    /// the helper.
     fn get_element(&mut self) -> bool {
-        let Some(array) = self.layout.array else { return false };
+        let (Some(array), Some(vector)) = (self.layout.array, self.layout.vector) else { return false };
         let [.., object, index] = self.stack[..] else { return false };
         let is_index = index.ty.is_numeric() || index.ty == Ty::Any;
         if self.mode() == MODE_HELPER
@@ -1490,16 +1610,27 @@ impl<'a, 'gc> Gen<'a, 'gc> {
             self.cmp_tag(base, off, TAG_OBJECT);
             self.asm.b(Cond::Ne, slow);
         }
+        let (is_vector, found) = (self.asm.label(), self.asm.label());
         self.cmp_tag(base, off + 4, self.layout.array_tag);
-        self.asm.b(Cond::Ne, slow);
+        self.asm.b(Cond::Ne, is_vector);
         self.asm.ldr(0, base, off + 8);
         self.asm.ldr(LR, 0, array.tag);
         self.asm.dp_imm(Dp::Cmp, 0, LR, 0);
         self.asm.b(Cond::Ne, slow);
         self.asm.ldr(LR, 0, array.len);
+        self.asm.ldr(r, 0, array.elements);
+        self.asm.b(Cond::Al, found);
+
+        self.asm.bind(is_vector);
+        self.asm.dp_imm(Dp::Cmp, 0, 0, self.layout.vector_tag);
+        self.asm.b(Cond::Ne, slow);
+        self.asm.ldr(0, base, off + 8);
+        self.asm.ldr(LR, 0, vector.len);
+        self.asm.ldr(r, 0, vector.elements);
+
+        self.asm.bind(found);
         self.asm.dp(Dp::Cmp, 0, i, LR);
         self.asm.b(Cond::Hs, slow);
-        self.asm.ldr(r, 0, array.elements);
         self.asm.add_lsl(r, r, i, 4);
         // A hole?
         self.asm.ldr(0, r, 0);
@@ -1834,12 +1965,13 @@ impl<'a, 'gc> Gen<'a, 'gc> {
         };
         let (a_null, b_null) = (self.asm.label(), self.asm.label());
         let (differ, both_null, done) = (self.asm.label(), self.asm.label(), self.asm.label());
+        let integers = self.asm.label();
         load(self, 0, a, 0);
         load(self, LR, b, 0);
         self.asm.dp_imm(Dp::Cmp, 0, 0, TAG_NULL);
         self.asm.b(Cond::Ls, a_null);
         self.asm.dp_imm(Dp::Cmp, 0, 0, TAG_OBJECT);
-        self.asm.b(Cond::Ne, slow);
+        self.asm.b(Cond::Ne, integers);
         self.asm.dp_imm(Dp::Cmp, 0, LR, TAG_NULL);
         self.asm.b(Cond::Ls, b_null);
         self.asm.dp_imm(Dp::Cmp, 0, LR, TAG_OBJECT);
@@ -1863,6 +1995,16 @@ impl<'a, 'gc> Gen<'a, 'gc> {
         plain(self, a);
         self.asm.bind(differ);
         self.asm.dp_imm(Dp::Cmp, 0, CTX, 0); // Never null: "not equal".
+        self.asm.b(Cond::Al, done);
+
+        self.asm.bind(integers);
+        self.asm.dp_imm(Dp::Cmp, 0, 0, TAG_INTEGER);
+        self.asm.b(Cond::Ne, slow);
+        self.asm.dp_imm(Dp::Cmp, 0, LR, TAG_INTEGER);
+        self.asm.b(Cond::Ne, slow);
+        load(self, 0, a, 1);
+        load(self, LR, b, 1);
+        self.asm.dp(Dp::Cmp, 0, 0, LR);
         self.asm.b(Cond::Al, done);
 
         self.asm.bind(both_null);
@@ -2029,13 +2171,22 @@ impl<'a, 'gc> Gen<'a, 'gc> {
             }
         }
         self.set_sp(pre.stack.len());
+        // Whether `strict` guessed that a number is a `Number`.
+        let guessed = self.site_mode(ip) == 0;
         if let Some(taken) = taken {
-            self.call(rt::h_branch as unsafe extern "C" fn(_, _) -> _ as usize, ip);
+            let guessed = guessed && matches!(self.ops[ip], Op::IfLt { .. } | Op::IfNotLt { .. } | Op::IfLe { .. } | Op::IfNotLe { .. }
+                | Op::IfGt { .. } | Op::IfNotGt { .. } | Op::IfGe { .. } | Op::IfNotGe { .. });
+            type Helper = unsafe extern "C" fn(*mut rt::Ctx<'static>, u32) -> u32;
+            let helper = if guessed { rt::h_wrong_branch as Helper } else { rt::h_branch as Helper };
+            self.call(helper as usize, ip);
             self.asm.dp_imm(Dp::Cmp, 0, 0, 1);
             self.asm.b(Cond::Hi, self.exit_minus_1);
             self.asm.b(Cond::Eq, taken);
         } else {
-            self.call(rt::helper_for(&self.ops[ip]), ip);
+            let guessed = guessed && matches!(self.ops[ip], Op::Add | Op::Subtract | Op::Multiply | Op::Divide | Op::LessThan
+                | Op::LessEquals | Op::GreaterThan | Op::GreaterEquals);
+            let helper = if guessed { rt::h_wrong_guess as unsafe extern "C" fn(_, _) -> _ as usize } else { rt::helper_for(&self.ops[ip]) };
+            self.call(helper, ip);
             self.asm.dp_imm(Dp::Cmp, 0, 0, 0);
             self.asm.b(Cond::Ne, self.exit);
         }
