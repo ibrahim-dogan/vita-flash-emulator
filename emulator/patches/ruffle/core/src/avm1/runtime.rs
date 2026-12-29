@@ -501,8 +501,13 @@ impl<'gc> Avm1<'gc> {
     /// See [`find_display_objects_pending_removal`] for details
     fn remove_pending(context: &mut UpdateContext<'gc>) {
         // RuffleVita: usually there's nothing to find.
-        let pending = crate::display_object::PENDING_REMOVALS.get();
-        if pending == 0 {
+        if crate::display_object::PENDING_REMOVALS.get() == 0 {
+            #[cfg(debug_assertions)]
+            if let Some(root_clip) = context.stage.root_clip() {
+                let mut missed = Vec::new();
+                Self::find_display_objects_pending_removal(root_clip, &mut missed);
+                assert!(missed.is_empty(), "objects to remove were missed: {missed:?}");
+            }
             return;
         }
 
@@ -513,9 +518,9 @@ impl<'gc> Avm1<'gc> {
         // Find objects to remove
         if let Some(root_clip) = context.stage.root_clip() {
             Self::find_display_objects_pending_removal(root_clip, &mut out);
+            // Any that weren't found went away together with what they were in.
+            crate::display_object::PENDING_REMOVALS.set(0);
         }
-        // (Those that weren't found are looked for again.)
-        crate::display_object::PENDING_REMOVALS.set(pending.saturating_sub(out.len()));
 
         for &child in &out {
             // Get the parent of this object
