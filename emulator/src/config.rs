@@ -313,10 +313,23 @@ impl LaunchOptions {
 
     pub fn load(swf: &std::path::Path) -> Self {
         let path = Self::path_for(swf);
-        let Ok(text) = std::fs::read_to_string(&path) else { return Self::default() };
+        let Ok(text) = std::fs::read_to_string(&path) else { return Self::known(swf) };
         let opts = Self::parse(&text);
         tracing::info!("Launch options from {}: {opts:?}", path.display());
         opts
+    }
+
+    /// What a game is known to need when nothing is set for it.
+    fn known(swf: &std::path::Path) -> Self {
+        // These save only for a player logged in to Mochi, whose servers are
+        // gone, or on Kongregate.
+        const KONGREGATE: [&str; 1] = ["shoppingcarthero3"];
+        let name = swf.file_stem().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+        let name: String = name.chars().filter(char::is_ascii_alphanumeric).collect();
+        match KONGREGATE.iter().find(|g| name.contains(*g)) {
+            Some(game) => Self { url: Some(format!("http://chat.kongregate.com/gamez/{game}.swf")), ..Self::default() },
+            None => Self::default(),
+        }
     }
 
     fn parse(text: &str) -> Self {
@@ -416,5 +429,8 @@ mod launch_options_tests {
         let pairs: Vec<(&str, &str)> = o.flashvars.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
         assert_eq!(pairs, [("server", "a b"), ("x", "1"), ("y", "two words"), ("z", "")]);
         assert_eq!(LaunchOptions::parse(""), LaunchOptions::default());
+        let known = |name: &str| LaunchOptions::known(std::path::Path::new(name)).url.is_some();
+        assert!(known("ux0:data/FlashGames/Shopping Cart Hero 3.swf") && known("shopping-cart-hero-3_v2.swf"));
+        assert!(!known("Shopping Cart Hero 2.swf"));
     }
 }
