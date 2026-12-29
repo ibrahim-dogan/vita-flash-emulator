@@ -1749,8 +1749,92 @@ fn blend_bitmap_on_cpu<'gc>(
     write.set_cpu_dirty(context.gc(), dest_region);
 }
 
+/// RuffleVita: a part of a drawing that the CPU can do.
+enum CpuStep {
+    Shapes(CpuTriangles),
+    /// Drawn on their own first. Without a mode: a layer.
+    Blend(Vec<CpuStep>, Option<RowBlend>),
+}
+
+impl CpuStep {
+    /// `false` if `commands` have anything else than shapes in them.
+    fn collect(renderer: &dyn RenderBackend, commands: &[Command], steps: &mut Vec<CpuStep>) -> bool {
+        for command in commands {
+            match command {
+                Command::RenderShape { shape, transform } => {
+                    if !matches!(steps.last(), Some(CpuStep::Shapes(_))) {
+                        steps.push(CpuStep::Shapes(CpuTriangles::default()));
+                    }
+                    let Some(CpuStep::Shapes(triangles)) = steps.last_mut() else { return false };
+                    if !renderer.rv_cpu_triangles(shape, transform, triangles) {
+                        return false;
+                    }
+                }
+                Command::Blend(commands, RenderBlendMode::Builtin(mode)) => {
+                    let mut inner = vec![];
+                    if !Self::collect(renderer, &commands.commands, &mut inner) {
+                        return false;
+                    }
+                    steps.push(CpuStep::Blend(inner, RowBlend::new(*mode)));
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    fn move_by(&mut self, dx: f32, dy: f32) {
+        match self {
+            CpuStep::Shapes(shapes) => {
+                for [x, y] in shapes.triangles.iter_mut().flat_map(|t| &mut t.corners) {
+                    *x += dx;
+                    *y += dy;
+                }
+                for gradient in &mut shapes.gradients {
+                    for m in gradient.matrix.as_chunks_mut::<3>().0 {
+                        m[2] -= m[0] * dx + m[1] * dy;
+                    }
+                }
+            }
+            CpuStep::Blend(steps, _) => steps.iter_mut().for_each(|s| s.move_by(dx, dy)),
+        }
+    }
+
+    /// `area` is `[x0, y0, x1, y1]`.
+    fn draw(self, dest: &mut [u32], width: usize, area: [usize; 4], smooth: bool, opaque: bool) {
+        match self {
+            CpuStep::Shapes(mut shapes) => {
+                if smooth {
+                    cpu_draw::fill_triangles_smooth(dest, width, area.into(), &mut shapes, opaque);
+                } else {
+                    cpu_draw::fill_triangles(dest, width, area.into(), &shapes, opaque);
+                }
+            }
+            CpuStep::Blend(steps, blend) => {
+                let [x0, y0, x1, y1] = area;
+                let (w, h) = (x1 - x0, y1 - y0);
+                if w == 0 {
+                    return;
+                }
+                let mut layer = vec![0u32; w * h];
+                for mut step in steps {
+                    step.move_by(-(x0 as f32), -(y0 as f32));
+                    step.draw(&mut layer, w, [0, 0, w, h], smooth, false);
+                }
+                for (y, row) in layer.chunks_exact(w).enumerate() {
+                    let to = &mut dest[(y0 + y) * width + x0..][..w];
+                    match blend {
+                        Some(blend) => cpu_draw::blend_row(to, row, blend, opaque),
+                        None => cpu_draw::over_row(to, row, opaque),
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// RuffleVita: runs `commands` on the CPU if they are only shapes with colours
-/// and gradients. A game that changes the bitmap on the CPU as well, or prepares its
+/// and gradients, blended in any way. A game that changes the bitmap on the CPU as well, or prepares its
 /// sprites like this, has it sent to the GPU and read back otherwise. `false` (with nothing done) for others.
 fn draw_shapes_on_cpu<'gc>(
     mc: &Mutation<'gc>,
@@ -1796,12 +1880,12 @@ fn draw_shapes_on_cpu<'gc>(
         area[0] = area[0].max(x.0).min(area[2]);
         area[1] = area[1].max(y.0).min(area[3]);
     }
-    let mut triangles = CpuTriangles::default();
-    for command in commands {
-        let Command::RenderShape { shape, transform } = command else { return false };
-        if !renderer.rv_cpu_triangles(shape, transform, &mut triangles) {
-            return false;
-        }
+    let mut steps = vec![];
+    if !CpuStep::collect(renderer, commands, &mut steps) {
+        return false;
+    }
+    if blend.is_some() {
+        steps = vec![CpuStep::Blend(steps, blend)];
     }
     if !target.ready_for_cpu(renderer) {
         return false;
@@ -1814,39 +1898,8 @@ fn draw_shapes_on_cpu<'gc>(
     let mut write = target.sync(renderer).borrow_mut(mc);
     let (width, opaque) = (write.width() as usize, !write.transparency());
     let dest = Color::slice_as_raw_mut(write.raw_pixels_mut());
-    if let Some(blend) = blend {
-        // The drawing first, then all of it at once.
-        let [x0, y0, x1, y1] = area;
-        let (w, h) = (x1 - x0, y1 - y0);
-        for [x, y] in triangles.triangles.iter_mut().flat_map(|t| &mut t.corners) {
-            *x -= x0 as f32;
-            *y -= y0 as f32;
-        }
-        for gradient in &mut triangles.gradients {
-            for m in gradient.matrix.as_chunks_mut::<3>().0 {
-                m[2] += m[0] * x0 as f32 + m[1] * y0 as f32;
-            }
-        }
-        let mut drawing = vec![0u32; w * h];
-        if smooth {
-            cpu_draw::fill_triangles_smooth(&mut drawing, w, (0, 0, w, h), &mut triangles, false);
-        } else {
-            cpu_draw::fill_triangles(&mut drawing, w, (0, 0, w, h), &triangles, false);
-        }
-        if w > 0 {
-            for (y, row) in drawing.chunks_exact(w).enumerate() {
-                cpu_draw::blend_row(&mut dest[(y0 + y) * width + x0..][..w], row, blend, opaque);
-            }
-        }
-        write.add_cpu_draw();
-        write.set_cpu_dirty(mc, region);
-        return true;
-    }
-    let area = area.into();
-    if smooth {
-        cpu_draw::fill_triangles_smooth(dest, width, area, &mut triangles, opaque);
-    } else {
-        cpu_draw::fill_triangles(dest, width, area, &triangles, opaque);
+    for step in steps {
+        step.draw(dest, width, area, smooth, opaque);
     }
     write.add_cpu_draw();
     write.set_cpu_dirty(mc, region);

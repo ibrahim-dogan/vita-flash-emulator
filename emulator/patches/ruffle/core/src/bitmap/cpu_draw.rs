@@ -320,7 +320,11 @@ pub fn fill_triangles_smooth(
 /// `x * y / 255`, rounded, for bytes.
 #[inline(always)]
 fn mul(x: u32, y: u32) -> u32 {
-    (x * y + 128) * 257 >> 16
+    by_255(x * y)
+}
+
+fn by_255(x: u32) -> u32 {
+    (x + 128) * 257 >> 16
 }
 
 /// The blend modes that `blend_row` has.
@@ -334,6 +338,22 @@ pub enum RowBlend {
     Difference,
     /// `s + d`
     Add,
+    /// `d - s`
+    Subtract,
+    /// The smaller one, where both are.
+    Darken,
+    /// The bigger one.
+    Lighten,
+    /// Multiply or screen, by which half `s` is in.
+    HardLight,
+    /// Multiply or screen, by which half `d` is in.
+    Overlay,
+    /// The colours of `d` turned around where `s` is.
+    Invert,
+    /// Only what `s` covers stays.
+    Alpha,
+    /// Only what `s` doesn't cover stays.
+    Erase,
 }
 
 impl RowBlend {
@@ -343,7 +363,15 @@ impl RowBlend {
             swf::BlendMode::Screen => Some(Self::Screen),
             swf::BlendMode::Difference => Some(Self::Difference),
             swf::BlendMode::Add => Some(Self::Add),
-            _ => None,
+            swf::BlendMode::Subtract => Some(Self::Subtract),
+            swf::BlendMode::Darken => Some(Self::Darken),
+            swf::BlendMode::Lighten => Some(Self::Lighten),
+            swf::BlendMode::HardLight => Some(Self::HardLight),
+            swf::BlendMode::Overlay => Some(Self::Overlay),
+            swf::BlendMode::Invert => Some(Self::Invert),
+            swf::BlendMode::Alpha => Some(Self::Alpha),
+            swf::BlendMode::Erase => Some(Self::Erase),
+            swf::BlendMode::Normal | swf::BlendMode::Layer => None,
         }
     }
 }
@@ -362,6 +390,11 @@ pub fn blend_row(dest: &mut [u32], source: &[u32], blend: RowBlend, opaque: bool
         };
     }
     let cover = |sa: u32, da: u32| sa + mul(da, 255 - sa);
+    // `both` where both are, and else the one that is.
+    let mix = |s: u32, d: u32, sa: u32, da: u32, both: u32| by_255(s * (255 - da) + d * (255 - sa) + both).min(255);
+    let light = |s: u32, d: u32, sa: u32, da: u32, dark: bool| {
+        if dark { 2 * s * d } else { sa * da - 2 * da.saturating_sub(d) * sa.saturating_sub(s) }
+    };
     match blend {
         RowBlend::Screen => row!(|s: u32, d: u32, _, _| s + mul(d, 255 - s), cover),
         // (Never more than 255 for premultiplied colours.)
@@ -371,6 +404,20 @@ pub fn blend_row(dest: &mut [u32], source: &[u32], blend: RowBlend, opaque: bool
             cover
         ),
         RowBlend::Add => row!(|s: u32, d: u32, _, _| (s + d).min(255), |sa: u32, da: u32| (sa + da).min(255)),
+        RowBlend::Subtract => row!(|s: u32, d: u32, _, _| d.saturating_sub(s), cover),
+        RowBlend::Darken => row!(|s: u32, d: u32, sa: u32, da: u32| mix(s, d, sa, da, (s * da).min(d * sa)), cover),
+        RowBlend::Lighten => row!(|s: u32, d: u32, sa: u32, da: u32| mix(s, d, sa, da, (s * da).max(d * sa)), cover),
+        RowBlend::HardLight => {
+            row!(|s: u32, d: u32, sa: u32, da: u32| mix(s, d, sa, da, light(s, d, sa, da, 2 * s <= sa)), cover)
+        }
+        RowBlend::Overlay => {
+            row!(|s: u32, d: u32, sa: u32, da: u32| mix(s, d, sa, da, light(s, d, sa, da, 2 * d <= da)), cover)
+        }
+        RowBlend::Invert => {
+            row!(|_, d: u32, sa: u32, da: u32| by_255(d * (255 - sa) + da.saturating_sub(d) * sa), |_, da: u32| da)
+        }
+        RowBlend::Alpha => row!(|_, d: u32, sa: u32, _| mul(d, sa), |sa: u32, da: u32| mul(da, sa)),
+        RowBlend::Erase => row!(|_, d: u32, sa: u32, _| mul(d, 255 - sa), |sa: u32, da: u32| mul(da, 255 - sa)),
     }
 }
 
@@ -393,7 +440,20 @@ mod tests {
         for i in 0..300_000 {
             let (d, a) = (next(), next() >> 24);
             let s = [0, 8, 16].iter().fold(a << 24, |s, shift| s | (next() >> 24).min(a) << shift);
-            for blend in [RowBlend::Multiply, RowBlend::Screen, RowBlend::Difference, RowBlend::Add] {
+            for blend in [
+                RowBlend::Multiply,
+                RowBlend::Screen,
+                RowBlend::Difference,
+                RowBlend::Add,
+                RowBlend::Subtract,
+                RowBlend::Darken,
+                RowBlend::Lighten,
+                RowBlend::HardLight,
+                RowBlend::Overlay,
+                RowBlend::Invert,
+                RowBlend::Alpha,
+                RowBlend::Erase,
+            ] {
                 // Premultiplied, as all pixels are.
                 let da = d >> 24;
                 let d = [0, 8, 16].iter().fold(da << 24, |v, shift| v | ((d >> shift) & 255).min(da) << shift);
@@ -405,7 +465,19 @@ mod tests {
                     let want = match (shift, blend) {
                         (24, _) if i % 2 == 0 => 1.0,
                         (_, RowBlend::Add) => (sc + dc).min(1.0),
+                        (_, RowBlend::Alpha) => dc * sa,
+                        (_, RowBlend::Erase) => dc * (1.0 - sa),
+                        (24, RowBlend::Invert) => da,
                         (24, _) => sc + dc * (1.0 - sa),
+                        (_, RowBlend::Subtract) => (dc - sc).max(0.0),
+                        (_, RowBlend::Invert) => dc * (1.0 - sa) + (da - dc) * sa,
+                        (_, RowBlend::Darken) => sc * (1.0 - da) + dc * (1.0 - sa) + (sc * da).min(dc * sa),
+                        (_, RowBlend::Lighten) => sc * (1.0 - da) + dc * (1.0 - sa) + (sc * da).max(dc * sa),
+                        (_, RowBlend::HardLight | RowBlend::Overlay) => {
+                            let dark = if blend == RowBlend::Overlay { 2.0 * dc <= da } else { 2.0 * sc <= sa };
+                            let both = if dark { 2.0 * sc * dc } else { sa * da - 2.0 * (da - dc) * (sa - sc) };
+                            sc * (1.0 - da) + dc * (1.0 - sa) + both
+                        }
                         (_, RowBlend::Screen) => sc + dc * (1.0 - sc),
                         (_, RowBlend::Multiply) => sc * dc + dc * (1.0 - sa),
                         (_, RowBlend::Difference) => sc + dc - 2.0 * (sc * da).min(dc * sa),
