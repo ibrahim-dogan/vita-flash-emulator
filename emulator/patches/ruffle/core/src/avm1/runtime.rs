@@ -500,6 +500,12 @@ impl<'gc> Avm1<'gc> {
     /// Remove all display objects pending removal
     /// See [`find_display_objects_pending_removal`] for details
     fn remove_pending(context: &mut UpdateContext<'gc>) {
+        // RuffleVita: usually there's nothing to find.
+        let pending = crate::display_object::PENDING_REMOVALS.get();
+        if pending == 0 {
+            return;
+        }
+
         // Storage for objects to remove
         // Have to do this in two passes to avoid borrow-mut while already borrowed
         let mut out = Vec::new();
@@ -508,6 +514,8 @@ impl<'gc> Avm1<'gc> {
         if let Some(root_clip) = context.stage.root_clip() {
             Self::find_display_objects_pending_removal(root_clip, &mut out);
         }
+        // (Those that weren't found are looked for again.)
+        crate::display_object::PENDING_REMOVALS.set(pending.saturating_sub(out.len()));
 
         for &child in &out {
             // Get the parent of this object
@@ -542,6 +550,9 @@ impl<'gc> Avm1<'gc> {
         let mut next = context.avm1.clip_exec_list;
         while let Some(clip) = next {
             next = clip.next_avm1_clip();
+            if let Some(next) = next {
+                next.fetch();
+            }
             if clip.avm1_removed() {
                 // Clean up removed clips from this frame or a previous frame.
                 if let Some(prev) = prev {

@@ -530,6 +530,19 @@ impl<'gc> ActionQueue<'gc> {
             .rev()
             .find_map(VecDeque::pop_front)
     }
+
+    /// RuffleVita: asks for what the event handlers after the next few need.
+    /// With many clips on the stage, each one is out of the cache by its turn.
+    pub fn fetch_next(&self) {
+        let [queue, ..] = &self.action_queue;
+        if let Some(QueuedAction { clip, action_type: ActionType::Method { object, .. }, .. }) = queue.get(4) {
+            clip.fetch();
+            object.fetch();
+        }
+        if let Some(QueuedAction { action_type: ActionType::Method { object, .. }, .. }) = queue.get(2) {
+            object.fetch_first_property();
+        }
+    }
 }
 
 impl Default for ActionQueue<'_> {

@@ -2195,10 +2195,11 @@ impl Player {
         let _zone = crate::rv_prof::zone(crate::rv_prof::Zone::QueuedActions);
         // Note that actions can queue further actions, so a while loop is necessary here.
         while let Some(action) = context.action_queue.pop_action() {
+            context.action_queue.fetch_next();
             // We don't run frame actions if the clip was removed (or scheduled to be removed) after it queued the action.
             if !action.is_unload
-                && (!action.clip.movie().is_action_script_3()
-                    && (action.clip.avm1_removed() || action.clip.avm1_pending_removal()))
+                && (action.clip.avm1_removed() || action.clip.avm1_pending_removal())
+                && !action.clip.movie().is_action_script_3()
             {
                 continue;
             }

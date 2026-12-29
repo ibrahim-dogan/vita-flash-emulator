@@ -425,9 +425,21 @@ impl<'gc> MovieClip<'gc> {
         false
     }
 
+    /// RuffleVita: asks for what an AVM1 clip needs in each frame.
+    pub fn fetch(self) {
+        use crate::rv_fetch::fetch;
+        let data = Gc::as_ref(self.0);
+        fetch(&data.base);
+        fetch(&data.cell);
+        fetch(&data.object1);
+        fetch(&data.next_avm1_clip);
+        fetch(&data.clip_event_handlers);
+        fetch(&data.flags);
+    }
+
     /// Execute all other timeline actions on this object.
     pub fn run_frame_avm1(self, context: &mut UpdateContext<'gc>) {
-        if !self.movie().is_action_script_3() {
+        if !self.0.swf().is_action_script_3() {
             // Run my load/enterFrame clip event.
             let is_load_frame = !self.0.contains_flag(MovieClipFlags::INITIALIZED);
             if is_load_frame {
@@ -3124,7 +3136,7 @@ impl<'gc> TInteractiveObject<'gc> for MovieClip<'gc> {
 
         let mut handled = ClipEventResult::NotHandled;
         if let Some(object) = self.0.object1.get() {
-            let swf_version = self.0.movie().version();
+            let swf_version = self.0.swf().version();
             if swf_version >= 5 {
                 if let Some(flag) = event.flag() {
                     for event_handler in self
@@ -3154,7 +3166,9 @@ impl<'gc> TInteractiveObject<'gc> for MovieClip<'gc> {
 
                 // Queue ActionScript-defined event handlers after the SWF defined ones.
                 // (e.g., clip.onEnterFrame = foo).
-                if self.should_fire_event_handlers(context, event) {
+                if swf_version >= 6
+                    && (!event.is_key_event() || self.should_fire_event_handlers(context, event))
+                {
                     if let Some(name) = event.method_name(&context.strings) {
                         context.action_queue.queue_action(
                             self.into(),
@@ -3394,6 +3408,11 @@ impl<'gc> MovieClipData<'gc> {
 
     pub fn movie(&self) -> Arc<SwfMovie> {
         self.shared.get().movie()
+    }
+
+    /// RuffleVita: `movie`, to look at only.
+    fn swf(&self) -> &'gc SwfMovie {
+        &Gc::as_ref(self.shared.get()).swf.movie
     }
 }
 

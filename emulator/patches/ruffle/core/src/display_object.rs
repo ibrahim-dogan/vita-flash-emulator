@@ -425,6 +425,13 @@ pub struct DisplayObjectBase<'gc> {
     extent: Cell<Extent>,
 }
 
+thread_local! {
+    /// RuffleVita: how many AVM1 objects were marked to be removed and haven't
+    /// been found by `Avm1::remove_pending` yet, which looks through all
+    /// objects.
+    pub static PENDING_REMOVALS: Cell<usize> = const { Cell::new(0) };
+}
+
 /// RuffleVita: what is known about where a movie clip draws, in its own
 /// coordinates. A level of Koopa's Revenge 2 has a thousand objects, of which
 /// forty are on the screen: going through all of them took a fifth of the time.
@@ -836,6 +843,9 @@ impl<'gc> DisplayObjectBase<'gc> {
     }
 
     fn set_avm1_pending_removal(&self, value: bool) {
+        if value && !self.avm1_pending_removal() {
+            PENDING_REMOVALS.set(PENDING_REMOVALS.get() + 1);
+        }
         self.set_flag(DisplayObjectFlags::AVM1_PENDING_REMOVAL, value);
     }
 
@@ -1738,6 +1748,14 @@ pub trait TDisplayObject<'gc>:
     #[no_dynamic]
     fn local_bounds(self) -> Rectangle<Twips> {
         self.bounds_with_transform(&self.base().matrix())
+    }
+
+    /// RuffleVita: asks for what the next frame needs of this object.
+    #[no_dynamic]
+    fn fetch(self) {
+        if let DisplayObject::MovieClip(clip) = self {
+            clip.fetch();
+        }
     }
 
     /// RuffleVita: whether this object draws where its bounds are.

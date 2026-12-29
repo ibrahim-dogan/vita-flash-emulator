@@ -70,6 +70,7 @@ mod orphan_manager;
 pub mod pixel_bender;
 mod player;
 mod prelude;
+mod rv_fetch;
 pub mod sandbox;
 pub mod socket;
 mod streams;

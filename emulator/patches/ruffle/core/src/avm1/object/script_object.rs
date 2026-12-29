@@ -715,6 +715,24 @@ impl<'gc> Object<'gc> {
         dobj.is_some_and(|o| stage_object::has_display_object_property(o, activation, name))
     }
 
+    /// RuffleVita: asks for the object, which is needed soon.
+    pub fn fetch(self) {
+        // SAFETY: only the addresses are used.
+        let data = unsafe { &*self.0.as_ptr() };
+        crate::rv_fetch::fetch(&data.native);
+        crate::rv_fetch::fetch(&data.properties);
+        crate::rv_fetch::fetch(&data.interfaces);
+    }
+
+    /// RuffleVita: asks for the first property (usually `__proto__`).
+    pub fn fetch_first_property(self) {
+        if let Ok(data) = self.0.try_borrow() {
+            if let Some(first) = data.properties.get_index(0) {
+                crate::rv_fetch::fetch(first);
+            }
+        }
+    }
+
     /// RuffleVita: whether `has_property` may be true for one of `names`, all
     /// of which start with an o. `filter`: of these names. `depth`: 0 for the object itself, more for its
     /// prototypes, whose answers are kept while looking for the object under
