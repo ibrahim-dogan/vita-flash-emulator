@@ -20,6 +20,8 @@ mod input;
 mod keys;
 mod keyscan;
 mod library;
+#[cfg(target_os = "vita")]
+mod memory;
 mod net;
 mod platform;
 mod screens;

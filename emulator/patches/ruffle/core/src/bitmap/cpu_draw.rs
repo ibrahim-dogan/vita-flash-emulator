@@ -70,45 +70,6 @@ fn fetch<T>(at: *const T, ahead: usize) {
     let _ = (at, ahead);
 }
 
-/// `dest.copy_from_slice(source)` for long runs of pixels.
-pub fn copy_row(dest: &mut [u32], source: &[u32]) {
-    copy_row_ahead::<AHEAD>(dest, source)
-}
-
-fn copy_row_ahead<const AHEAD: usize>(dest: &mut [u32], source: &[u32]) {
-    #[cfg(target_arch = "arm")]
-    {
-        assert_eq!(dest.len(), source.len());
-        let blocks = dest.len() / 16;
-        if AHEAD != 0 && blocks != 0 {
-            // SAFETY: reads and writes `blocks` times 64 bytes, inside both.
-            unsafe {
-                std::arch::asm!(
-                    "2:",
-                    "pld [{s}, #{ahead}]",
-                    "pld [{s}, #{ahead} + 32]",
-                    "vld1.32 {{d0, d1, d2, d3}}, [{s}]!",
-                    "vld1.32 {{d4, d5, d6, d7}}, [{s}]!",
-                    "subs {n}, {n}, #1",
-                    "vst1.32 {{d0, d1, d2, d3}}, [{d}]!",
-                    "vst1.32 {{d4, d5, d6, d7}}, [{d}]!",
-                    "bne 2b",
-                    s = inout(reg) source.as_ptr() => _,
-                    d = inout(reg) dest.as_mut_ptr() => _,
-                    n = inout(reg) blocks => _,
-                    ahead = const AHEAD,
-                    out("d0") _, out("d1") _, out("d2") _, out("d3") _,
-                    out("d4") _, out("d5") _, out("d6") _, out("d7") _,
-                    options(nostack)
-                );
-            }
-            dest[blocks * 16..].copy_from_slice(&source[blocks * 16..]);
-            return;
-        }
-    }
-    dest.copy_from_slice(source);
-}
-
 /// Development: how long the ways to go through a screen of pixels take.
 pub fn measure() -> String {
     use std::hint::black_box;
@@ -128,10 +89,13 @@ pub fn measure() -> String {
     let mut dest = vec![0xff00_0000u32; LEN];
     for round in 1..=2 {
         out.push_str(&format!("measure, round {round}\n"));
-        time("measure memcpy", &mut out, &mut dest, &solid, |d, s| d.copy_from_slice(s));
-        time("measure copy, 128 ahead", &mut out, &mut dest, &solid, copy_row_ahead::<128>);
-        time("measure copy, 192 ahead", &mut out, &mut dest, &solid, copy_row_ahead::<192>);
-        time("measure copy, 320 ahead", &mut out, &mut dest, &solid, copy_row_ahead::<320>);
+        time("measure copy", &mut out, &mut dest, &solid, |d, s| d.copy_from_slice(s));
+        time("measure copy, 24 bytes each", &mut out, &mut dest, &solid, |d, s| {
+            for (d, s) in d.chunks_exact_mut(6).zip(s.chunks_exact(6)) {
+                d[..black_box(6)].copy_from_slice(&s[..black_box(6)]);
+            }
+        });
+        time("measure clear", &mut out, &mut dest, &clear, |d, _| d.fill(0));
         for (name, source) in [("clear", &clear), ("solid", &solid), ("soft", &soft)] {
             time(&format!("measure over, {name}, 0 ahead"), &mut out, &mut dest, source, |d, s| over_row_ahead::<0>(d, s, true));
             time(&format!("measure over, {name}, 192 ahead"), &mut out, &mut dest, source, |d, s| over_row_ahead::<192>(d, s, true));

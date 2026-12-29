@@ -1233,14 +1233,7 @@ impl<'gc> BitmapRawData<'gc> {
         pixels.reserve_exact(self.width as usize * self.height as usize);
         for y in region.y_min as usize..region.y_max as usize {
             let start = y * source_width;
-            let row = Color::slice_as_raw(&source[start + region.x_min as usize..start + region.x_max as usize]);
-            let len = pixels.len();
-            // SAFETY: the room was reserved, and `copy_row` only writes it.
-            unsafe {
-                let room = std::slice::from_raw_parts_mut(pixels.as_mut_ptr().add(len).cast::<u32>(), row.len());
-                super::cpu_draw::copy_row(room, row);
-                pixels.set_len(len + row.len());
-            }
+            pixels.extend_from_slice(&source[start + region.x_min as usize..start + region.x_max as usize]);
         }
         self.pixels = OnceCell::from(pixels);
         self.shared = None;
