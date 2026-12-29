@@ -6,6 +6,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::keyscan::GameKeys;
 use crate::input::Btn;
 use crate::keys;
 use crate::platform;
@@ -382,8 +383,21 @@ impl Settings {
         write_ron(&settings_path(), self);
     }
 
+    /// The game's own settings. Until the user changes any, the default ones
+    /// with the buttons set to the keys the game uses.
     pub fn load_profile(&self, game_key: &str) -> Profile {
-        read_ron(&profile_path(game_key)).unwrap_or_else(|| self.default_profile.clone())
+        read_ron(&profile_path(game_key)).unwrap_or_else(|| {
+            let mut profile = self.default_profile.clone();
+            if let Some(keys) = GameKeys::load(game_key) {
+                keys.suggest(&mut profile);
+            }
+            profile
+        })
+    }
+
+    /// Whether the user has changed any of this game's settings.
+    pub fn has_profile(&self, game_key: &str) -> bool {
+        profile_path(game_key).exists()
     }
 
     pub fn save_profile(&self, game_key: &str, profile: &Profile) {

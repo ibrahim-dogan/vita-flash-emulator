@@ -1,5 +1,8 @@
 //! Management of async loaders
 
+/// RuffleVita: called with every movie the running one loads, before it starts.
+pub static MOVIE_LOADED: std::sync::OnceLock<fn(&SwfMovie)> = std::sync::OnceLock::new();
+
 use crate::avm1::{Activation, ActivationIdentifier};
 use crate::avm1::{Attribute, Avm1};
 use crate::avm1::{ExecutionReason, NativeObject};
@@ -1541,7 +1544,11 @@ impl<'gc> MovieLoader<'gc> {
 
         let movie = match sniffed_type {
             ContentType::Swf => {
-                Arc::new(SwfMovie::from_data(data, url.clone(), loader_url.clone())?)
+                let movie = SwfMovie::from_data(data, url.clone(), loader_url.clone())?;
+                if let Some(seen) = MOVIE_LOADED.get() {
+                    seen(&movie);
+                }
+                Arc::new(movie)
             }
             ContentType::Gif | ContentType::Jpeg | ContentType::Png => {
                 Arc::new(SwfMovie::from_loaded_image(url.clone(), length))

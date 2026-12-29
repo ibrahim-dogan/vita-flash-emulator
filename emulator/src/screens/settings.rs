@@ -2,8 +2,10 @@
 //! launcher's own (General). Used from the library, Explore (General only)
 //! and the in-game pause menu (where changes apply live).
 
-use crate::config::{PhysicsMode, Profile, Quality, ScaleMode, StickMode};
+use crate::config::{Action, PhysicsMode, Profile, Quality, ScaleMode, StickMode};
 use crate::input::{Btn, InputEvent, Panel, TouchPhase};
+use crate::keys;
+use crate::keyscan::{Sender, senders};
 use crate::platform::{SCREEN_H, SCREEN_W};
 use crate::screens::keypicker::{KeyPicker, PickResult};
 use crate::ui::{self, FontId, Gfx, Icon, Rect, theme};
@@ -23,6 +25,7 @@ pub enum SettingsResult {
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
     Controls,
+    GameKeys,
     Display,
     HomeScreen,
     General,
@@ -32,6 +35,7 @@ impl Tab {
     fn name(self) -> &'static str {
         match self {
             Tab::Controls => "Controls",
+            Tab::GameKeys => "Game keys",
             Tab::Display => "Display",
             Tab::HomeScreen => "Home screen",
             Tab::General => "General",
@@ -45,6 +49,8 @@ enum Row {
     LeftStick,
     RightStick,
     ResetControls,
+    /// A key the game uses, and what sends it.
+    GameKey(u16),
     Scale,
     Quality,
     Physics,
@@ -77,6 +83,10 @@ pub struct SettingsScreen {
     cursor: usize,
     scroll: f32,
     picker: Option<KeyPicker>,
+    /// The keys the game uses, as far as its code tells.
+    keys: Vec<u16>,
+    /// The key waiting for a button to be pressed for it.
+    binding: Option<u16>,
     tab_rects: Vec<Rect>,
     touch_row: Option<usize>,
 }
@@ -106,9 +116,19 @@ impl SettingsScreen {
             cursor: 0,
             scroll: 0.0,
             picker: None,
+            keys: Vec::new(),
+            binding: None,
             tab_rects: Vec::new(),
             touch_row: None,
         }
+    }
+
+    /// Lists the keys the game uses in a tab of their own.
+    pub fn set_keys(&mut self, keys: Vec<u16>) {
+        if !keys.is_empty() && !self.tabs.contains(&Tab::GameKeys) {
+            self.tabs.insert(1, Tab::GameKeys);
+        }
+        self.keys = keys;
     }
 
     fn rows(&self) -> Vec<Row> {
@@ -120,6 +140,7 @@ impl SettingsScreen {
                 v.push(Row::ResetControls);
                 v
             }
+            Tab::GameKeys => self.keys.iter().map(|k| Row::GameKey(*k)).collect(),
             Tab::Display => vec![
                 Row::Scale,
                 Row::Quality,
@@ -188,6 +209,10 @@ impl SettingsScreen {
                 self.picker = Some(KeyPicker::new(b, self.profile.action(b)));
                 SettingsResult::None
             }
+            Row::GameKey(k) => {
+                self.binding = Some(k);
+                SettingsResult::None
+            }
             Row::ResetControls => {
                 let d = Profile::default();
                 self.profile.buttons = d.buttons;
@@ -223,6 +248,23 @@ impl SettingsScreen {
                     return SettingsResult::Changed;
                 }
             }
+        }
+
+        if let Some(key) = self.binding {
+            for ev in events {
+                match ev {
+                    // Select is the way to the menu: not given away here.
+                    InputEvent::Button(Btn::Select, true) => self.binding = None,
+                    InputEvent::Button(b, true) => {
+                        self.profile.set_action(*b, Action::Key(key));
+                        self.binding = None;
+                        return SettingsResult::Changed;
+                    }
+                    InputEvent::Touch(t) if t.panel == Panel::Front && matches!(t.phase, TouchPhase::Down) => self.binding = None,
+                    _ => {}
+                }
+            }
+            return SettingsResult::None;
         }
 
         let rows = self.rows();
@@ -329,13 +371,15 @@ impl SettingsScreen {
             Row::VSync => (on_off(self.vsync), true),
             Row::DarkMode => (on_off(self.dark_mode), true),
             Row::CursorSpeed => (format!("{}", p.cursor_speed), true),
-            Row::ResetControls | Row::MakeDefault | Row::RefreshCatalog | Row::AddBubble => (String::new(), false),
+            Row::GameKey(k) if senders(p, k).is_empty() => ("No button".into(), false),
+            Row::GameKey(_) | Row::ResetControls | Row::MakeDefault | Row::RefreshCatalog | Row::AddBubble => (String::new(), false),
         }
     }
 
     fn label(row: Row) -> (&'static str, Option<&'static str>) {
         match row {
             Row::Button(b) => (b.label(), None),
+            Row::GameKey(k) => (keys::get(k).label, None),
             Row::LeftStick => ("Left stick", None),
             Row::RightStick => ("Right stick", None),
             Row::ResetControls => ("Reset controls to defaults", None),
@@ -397,6 +441,10 @@ impl SettingsScreen {
                     g.icon(Icon::Stick, lx, r.center_y() - 12.0, 24.0, ink);
                     lx += 36.0;
                 }
+                Row::GameKey(_) => {
+                    g.icon(Icon::Keyboard, lx, r.center_y() - 11.0, 22.0, ink);
+                    lx += 36.0;
+                }
                 Row::ResetControls => {
                     g.icon(Icon::Refresh, lx, r.center_y() - 11.0, 22.0, ink);
                     lx += 36.0;
@@ -416,6 +464,8 @@ impl SettingsScreen {
                 _ => {}
             }
             let (label, help) = Self::label(*row);
+            let name = if let Row::GameKey(k) = row { keys::display_name(*k) } else { label.to_owned() };
+            let label = name.as_str();
             match (help, selected) {
                 (Some(h), true) => {
                     g.text_mid(FontId::Bold, 15.5, lx, r.center_y() - 8.0, ink, label);
@@ -426,6 +476,23 @@ impl SettingsScreen {
                 }
             }
 
+            if let Row::GameKey(k) = row {
+                // From the right: the buttons and sticks that send it.
+                let mut x = r.right() - 16.0;
+                for s in senders(&self.profile, *k).into_iter().rev() {
+                    match s {
+                        Sender::Button(b) => {
+                            let w = ui::button_glyph_width(g, b, 24.0).max(24.0);
+                            ui::button_glyph(g, b, x - w * 0.5, r.center_y(), 24.0);
+                            x -= w + 10.0;
+                        }
+                        Sender::Stick(name) => {
+                            let color = if selected { ink } else { theme::MUTED };
+                            x -= g.text_mid_right(FontId::Bold, 15.5, x, r.center_y(), color, name) + 12.0;
+                        }
+                    }
+                }
+            }
             let (value, cyclable) = self.value(*row);
             if !value.is_empty() {
                 let right = r.right() - 16.0;
@@ -443,13 +510,22 @@ impl SettingsScreen {
         crate::screens::scrollbar(g, list, self.scroll, rows.len() as f32 * ROW_H);
 
         let action = match rows.get(self.cursor) {
-            Some(Row::Button(_)) => "Change",
+            Some(Row::Button(_) | Row::GameKey(_)) => "Change",
             Some(Row::ResetControls) => "Reset",
             Some(Row::MakeDefault) => "Apply",
             Some(Row::RefreshCatalog) => "Refresh",
             Some(Row::AddBubble) => "Add",
             _ => "Toggle",
         };
+        if let Some(key) = self.binding {
+            let r = Rect::new(SCREEN_W as f32 * 0.5 - 230.0, SCREEN_H as f32 * 0.5 - 66.0, 460.0, 132.0);
+            g.rect(Rect::new(0.0, 0.0, SCREEN_W as f32, SCREEN_H as f32), theme::INK.alpha(0.55));
+            ui::card(g, r, theme::RADIUS + 2.0, theme::PAPER);
+            let text = format!("Press the button for {}", keys::display_name(key));
+            g.text_mid_center(FontId::Display, 24.0, r.center_x(), r.center_y() - 16.0, theme::INK, &text);
+            g.text_mid_center(FontId::Regular, 15.0, r.center_x(), r.center_y() + 24.0, theme::MUTED, "Touch the screen to cancel");
+            return;
+        }
         match &self.picker {
             Some(p) => p.draw(g),
             None if self.tabs.len() > 1 => {

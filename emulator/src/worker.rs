@@ -11,6 +11,7 @@ use std::sync::{Arc, Condvar, Mutex};
 
 use ruffle_core::tag_utils::SwfMovie;
 
+use crate::keyscan::{self, GameKeys};
 use crate::swfinfo::{self, Image, SwfInfo};
 use crate::thumbs::{self, ThumbKind};
 
@@ -20,7 +21,9 @@ pub enum Job {
     LoadThumb { key: String },
     /// A frame captured in-game (already cropped to the stage).
     SaveScreenshot { key: String, img: Image },
-    LoadMovie { path: PathBuf, url: String },
+    LoadMovie { key: String, path: PathBuf, url: String },
+    /// Finds the keys a game uses, unless that is known already.
+    ScanKeys { key: String, path: PathBuf },
 }
 
 pub enum Done {
@@ -29,6 +32,8 @@ pub enum Done {
     Thumb { key: String, thumb: Option<(Image, ThumbKind)> },
     /// An `Analyze` job finished; `cover_checked` if extraction was attempted.
     Analyzed { key: String, cover_checked: bool },
+    /// The keys a game uses, found for the first time.
+    Keys { key: String, keys: GameKeys },
     MovieProgress(f32),
     Movie(Result<SwfMovie, String>),
 }
@@ -39,7 +44,7 @@ impl Job {
         match self {
             Job::LoadMovie { .. } => 0,
             Job::SaveScreenshot { .. } => 1,
-            Job::LoadThumb { .. } => 2,
+            Job::ScanKeys { .. } | Job::LoadThumb { .. } => 2,
             Job::Analyze { .. } => 3,
         }
     }
@@ -161,13 +166,46 @@ fn run(shared: Arc<Shared>, tx: Sender<Done>) {
                     Err(e) => tracing::warn!("Couldn't save screenshot for {key}: {e}"),
                 }
             }
-            Job::LoadMovie { path, url } => {
+            Job::ScanKeys { key, path } => {
+                if GameKeys::load(&key).is_none() {
+                    let keys = std::panic::catch_unwind(|| {
+                        let size = std::fs::metadata(&path).ok()?.len();
+                        if size > swfinfo::MAX_PREVIEW_SOURCE {
+                            return None;
+                        }
+                        let buf = swf::decompress_swf(&std::fs::read(&path).ok()?[..]).ok()?;
+                        Some(keyscan::scan(&buf.data, buf.header.version(), buf.header.is_action_script_3()))
+                    });
+                    if let Ok(Some(keys)) = keys {
+                        keys.save(&key);
+                        send(Done::Keys { key, keys });
+                    }
+                }
+            }
+            Job::LoadMovie { key, path, url } => {
                 // A broken SWF must not take the worker thread (and the app) down.
                 let movie = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| load_movie(&path, url, &send)))
                     .unwrap_or_else(|_| Err(format!("Couldn't open it: {}", crate::crash_message())));
+                if let Ok(m) = &movie {
+                    scan_loaded(key, m, &send);
+                }
                 send(Done::Movie(movie));
             }
         }
+    }
+}
+
+/// Looks for the keys a game uses in the movie about to start, once per game.
+fn scan_loaded(key: String, movie: &SwfMovie, send: &dyn Fn(Done)) {
+    if GameKeys::load(&key).is_some_and(|k| k.is_for(movie.data().len())) {
+        return;
+    }
+    let started = std::time::Instant::now();
+    let scan = || keyscan::scan(movie.data(), movie.version(), movie.is_action_script_3());
+    if let Ok(keys) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(scan)) {
+        tracing::info!("{key} uses {:?}, maybe {:?}{} ({} ms)", keys.sure, keys.maybe, if keys.open { " and others" } else { "" }, started.elapsed().as_millis());
+        keys.save(&key);
+        send(Done::Keys { key, keys });
     }
 }
 

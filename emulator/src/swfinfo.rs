@@ -63,7 +63,7 @@ fn u32le(d: &[u8], i: usize) -> Option<u32> {
 
 /// Iterates `(code, body)` over a tag stream, stopping at the first
 /// truncated tag.
-fn tags(data: &[u8]) -> impl Iterator<Item = (u16, &[u8])> {
+pub fn tags(data: &[u8]) -> impl Iterator<Item = (u16, &[u8])> {
     let mut pos = 0;
     std::iter::from_fn(move || {
         let head = u16le(data, pos)?;
@@ -206,7 +206,7 @@ pub struct Image {
 }
 
 /// Largest movie we are willing to fully inflate just to find a cover.
-const MAX_PREVIEW_SOURCE: u64 = 48 * 1024 * 1024;
+pub const MAX_PREVIEW_SOURCE: u64 = 48 * 1024 * 1024;
 
 /// Picks the embedded bitmap most likely to be a title screen or key art:
 /// big, roughly screen-shaped, and ideally close to the stage size.

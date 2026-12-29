@@ -17,6 +17,7 @@ mod event_queue;
 mod fetcher;
 mod input;
 mod keys;
+mod keyscan;
 mod library;
 mod net;
 mod platform;
@@ -34,6 +35,7 @@ use std::time::{Duration, Instant};
 use sdl2::controller::GameController;
 use sdl2::event::Event;
 
+use keyscan::GameKeys;
 use config::{Settings, Sort};
 use input::{Input, InputEvent};
 use library::Library;
@@ -666,6 +668,7 @@ impl App {
                     });
                     self.thumbs.insert(&self.gfx, &key, thumb);
                 }
+                Done::Keys { key, keys } => self.keys_found(&key, keys),
                 Done::MovieProgress(p) => {
                     if let Mode::Loading(ls) = &mut self.mode {
                         ls.progress = p;
@@ -678,6 +681,25 @@ impl App {
     }
 
     // ------------------------------------------------------------- flow
+
+    /// The keys a game uses are known now: its settings can list them, and its
+    /// buttons may have changed with them.
+    fn keys_found(&mut self, key: &str, keys: GameKeys) {
+        self.lib_screen.invalidate_profile(key);
+        let changed = !self.settings.has_profile(key) && keys.suggest(&mut self.settings.default_profile.clone());
+        if changed && matches!(self.mode, Mode::Loading(_) | Mode::Playing) {
+            self.toast = Some(Toast::lasting("Buttons set to the keys this game uses", 6000));
+        }
+        if let Some(Modal::Settings { screen, key: Some(k), original, .. }) = &mut self.modal
+            && k == key
+        {
+            screen.set_keys(keys.all());
+            if changed && screen.profile == *original {
+                screen.profile = self.settings.load_profile(key);
+                *original = screen.profile.clone();
+            }
+        }
+    }
 
     /// Shows what a game's home screen bubble will look like, to add it.
     fn open_bubble(&mut self, index: usize) {
@@ -813,7 +835,7 @@ impl App {
         self.lib.save_if_dirty();
         self.worker.set_throttled(true);
         let url = backends::navigator::path_to_url(&path);
-        self.worker.submit(Job::LoadMovie { path, url });
+        self.worker.submit(Job::LoadMovie { key: key.clone(), path, url });
         self.mode = Mode::Loading(LoadingScreen::new(key, name));
         self.input.clear_events();
     }
@@ -839,6 +861,7 @@ impl App {
         }
         movie.trust_mochi();
         movie.append_parameters(options.flashvars);
+        keyscan::watch(GameKeys::load(&key).as_ref());
         let profile = self.settings.load_profile(&key);
         let started = guarded(|| Session::new(self.gl.clone(), &self.audio, &self.window, movie, &url, key.clone(), name, profile))
             .unwrap_or_else(|| Err(crash_message()));
@@ -927,6 +950,19 @@ impl App {
             None => (None, None),
         };
         let screen = SettingsScreen::new(game, self.settings.vsync, ui::gfx::is_dark(), from_pause);
+        let mut screen = screen;
+        if let Some(key) = &key {
+            match GameKeys::load(key) {
+                Some(keys) => screen.set_keys(keys.all()),
+                // Not while a game runs: its memory is spoken for.
+                None if self.session.is_none() => {
+                    if let Some(game) = self.lib.games.iter().find(|g| g.key == *key) {
+                        self.worker.submit(Job::ScanKeys { key: key.clone(), path: game.path.clone() });
+                    }
+                }
+                None => {}
+            }
+        }
         let original = screen.profile.clone();
         self.modal = Some(Modal::Settings { screen, key, original, from_pause });
         self.input.clear_events();
@@ -956,6 +992,19 @@ impl App {
             return;
         }
         session.tick();
+        if let Some(found) = keyscan::take_loaded() {
+            // A wrapper has unpacked its game: its keys are known only now.
+            let key = session.key.clone();
+            let mut keys = GameKeys::load(&key).unwrap_or_default();
+            keys.add(found);
+            tracing::info!("{key} loaded a movie: uses {:?}, maybe {:?}{}", keys.sure, keys.maybe, if keys.open { " and others" } else { "" });
+            keys.save(&key);
+            if !self.settings.has_profile(&key) {
+                session.apply_profile(self.settings.load_profile(&key));
+            }
+            self.keys_found(&key, keys);
+            return;
+        }
         let missing = session.take_missing();
         if !missing.is_empty() {
             tracing::warn!("{} asked for missing files: {missing:?}", session.key);

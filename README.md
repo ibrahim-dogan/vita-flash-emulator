@@ -103,6 +103,8 @@ Version 1.0.0 was released as FlashVita. RuffleVita installs as a new app next t
 
 Open **Game settings** from the library (△) or the pause menu. There you can bind any button to any key, a mouse click or the menu. Sticks can be arrows, WASD, mouse cursor or off. You can also change how the game fits the screen, the render quality, the physics speed, the FPS counter, the cursor speed and the rear touchpad (as a trackpad). **"Use these settings for new games"** makes the current setup your default.
 
+The **Game keys** tab lists the keys the game itself uses, read from its code, with the buttons that send each one. Choose a key and press a button to bind it. Until you change a game's settings, RuffleVita sets the controls to those keys by itself: WASD on the D-pad when the game doesn't use the arrows, and its action keys on buttons that would otherwise do nothing. Some games hide their keys too well to be found. If the game is packed inside another file, the tab appears after you have started it once.
+
 The *General* tab of Options has what applies everywhere: V-Sync, **Dark mode** for RuffleVita's own menus, and refreshing the Explore catalog.
 
 ## Features
