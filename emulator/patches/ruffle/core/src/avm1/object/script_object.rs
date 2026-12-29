@@ -1042,7 +1042,7 @@ impl<'gc> Object<'gc> {
             return false;
         }
 
-        let index_str = element_name(activation, index);
+        let index_str = activation.strings().number(index);
         self.has_own_property(activation, index_str)
     }
 
@@ -1053,7 +1053,7 @@ impl<'gc> Object<'gc> {
             return Value::Undefined;
         }
 
-        let index_str = element_name(activation, index);
+        let index_str = activation.strings().number(index);
         self.get_data(index_str, activation)
     }
 
@@ -1076,7 +1076,7 @@ impl<'gc> Object<'gc> {
             _ => (),
         }
 
-        let index_str = element_name(activation, index);
+        let index_str = activation.strings().number(index);
         self.set_data(index_str, value, activation)
     }
 
@@ -1087,16 +1087,8 @@ impl<'gc> Object<'gc> {
             return false;
         }
 
-        let index_str = element_name(activation, index);
+        let index_str = activation.strings().number(index);
         self.delete(activation, index_str)
-    }
-}
-
-/// RuffleVita: the name of an array's element; the first ones share theirs.
-fn element_name<'gc>(activation: &mut Activation<'_, 'gc>, index: i32) -> AvmString<'gc> {
-    match index {
-        0..=9 => activation.strings().ascii_char(b'0' + index as u8),
-        _ => AvmString::new_utf8(activation.gc(), index.to_string()),
     }
 }
 

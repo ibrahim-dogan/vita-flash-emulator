@@ -1,6 +1,6 @@
 //! Container mix-in for display objects
 
-use crate::avm1::{Activation, ActivationIdentifier};
+use crate::avm1::{Activation, ActivationIdentifier, PropertyKey};
 use crate::avm2::{
     Activation as Avm2Activation, Avm2, EventObject as Avm2EventObject, Multiname as Avm2Multiname,
     Value as Avm2Value,
@@ -18,7 +18,6 @@ use gc_arena::{Collect, Mutation};
 use ruffle_macros::{enum_trait_object, istr};
 use ruffle_render::commands::CommandHandler;
 use std::cell::{Ref, RefCell, RefMut};
-use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
@@ -176,7 +175,20 @@ pub trait TDisplayObjectContainer<'gc>:
     #[no_dynamic]
     fn child_by_name(self, name: &WStr, case_sensitive: bool) -> Option<DisplayObject<'gc>> {
         crate::rv_deep_zone!(Avm1ChildByName);
-        self.raw_container().get_name(name, case_sensitive)
+        self.raw_container()
+            .get_name(name, name.key_hash(), case_sensitive)
+    }
+
+    /// RuffleVita: `child_by_name` for a string that remembers its hash.
+    #[no_dynamic]
+    fn child_by_avm_name(
+        self,
+        name: AvmString<'gc>,
+        case_sensitive: bool,
+    ) -> Option<DisplayObject<'gc>> {
+        crate::rv_deep_zone!(Avm1ChildByName);
+        self.raw_container()
+            .get_name(&name, name.key_hash(), case_sensitive)
     }
 
     /// RuffleVita: whether `child_by_name` may find one of `names`, all of
@@ -738,18 +750,13 @@ impl NameIndex {
         data.lookups = 0;
     }
 
-    fn hash(name: &WStr) -> u64 {
-        let mut hasher = fnv::FnvHasher::default();
-        name.hash(&mut hasher);
-        hasher.finish()
-    }
-
     /// The first child in render order named `name` (case sensitive), or
     /// `None` if the caller should search linearly instead.
     fn find<'gc>(
         &self,
         render_list: &[DisplayObject<'gc>],
         name: &WStr,
+        hash: u64,
     ) -> Option<Option<DisplayObject<'gc>>> {
         if render_list.len() < Self::MIN_CHILDREN {
             return None;
@@ -768,13 +775,13 @@ impl NameIndex {
             let mut map = fnv::FnvHashMap::<u64, smallvec::SmallVec<[u32; 2]>>::default();
             for (i, child) in render_list.iter().enumerate() {
                 if let Some(child_name) = child.name() {
-                    map.entry(Self::hash(&child_name)).or_default().push(i as u32);
+                    map.entry(child_name.key_hash()).or_default().push(i as u32);
                 }
             }
             data.map = Some(map);
             data.generation = generation;
         }
-        let positions = data.map.as_ref()?.get(&Self::hash(name));
+        let positions = data.map.as_ref()?.get(&hash);
         Some(positions.and_then(|positions| {
             positions
                 .iter()
@@ -997,20 +1004,32 @@ impl<'gc> ChildContainer<'gc> {
     ///
     /// If multiple children with the same name exist, the one that occurs
     /// first in the render list wins.
-    fn get_name(&self, name: &WStr, case_sensitive: bool) -> Option<DisplayObject<'gc>> {
+    ///
+    /// RuffleVita: `hash` is `name`'s `PropertyKey::key_hash`. It ignores case
+    /// and names remember theirs, so most children need no look at their text.
+    fn get_name(
+        &self,
+        name: &WStr,
+        hash: u64,
+        case_sensitive: bool,
+    ) -> Option<DisplayObject<'gc>> {
+        let is_named = |child: &DisplayObject<'gc>| {
+            child.name().is_some_and(|n| {
+                n.key_hash() == hash
+                    && if case_sensitive {
+                        n == name
+                    } else {
+                        n.eq_ignore_case(name)
+                    }
+            })
+        };
         if self.has_pending_removals {
             // Find matching children by searching the depth list
-            let mut matching_render_children = if case_sensitive {
-                self.depth_list
-                    .iter()
-                    .filter(|(_, child)| child.name().is_some_and(|n| n == name))
-                    .collect::<Vec<_>>()
-            } else {
-                self.depth_list
-                    .iter()
-                    .filter(|(_, child)| child.name().is_some_and(|n| n.eq_ignore_case(name)))
-                    .collect::<Vec<_>>()
-            };
+            let mut matching_render_children = self
+                .depth_list
+                .iter()
+                .filter(|(_, child)| is_named(child))
+                .collect::<Vec<_>>();
 
             // Sort so we can get the lowest depth child
             matching_render_children.sort_by_key(|&(depth, _child)| *depth);
@@ -1022,19 +1041,11 @@ impl<'gc> ChildContainer<'gc> {
                 .copied()
         } else {
             if case_sensitive {
-                if let Some(found) = self.name_index.find(&self.render_list, name) {
+                if let Some(found) = self.name_index.find(&self.render_list, name, hash) {
                     return found;
                 }
-                self.render_list
-                    .iter()
-                    .copied()
-                    .find(|child| child.name().is_some_and(|n| n == name))
-            } else {
-                self.render_list
-                    .iter()
-                    .copied()
-                    .find(|child| child.name().is_some_and(|n| n.eq_ignore_case(name)))
             }
+            self.render_list.iter().copied().find(is_named)
         }
     }
 

@@ -7,9 +7,9 @@ use crate::avm1::parameters::{ParametersExt, UndefinedAs};
 use crate::avm1::property_decl::{DeclContext, Declaration, SystemClass};
 use crate::avm1::{Attribute, NativeObject, Object, Value};
 use crate::ecma_conversions::f64_to_wrapping_i32;
-use crate::string::{AvmString, StringContext};
+use crate::string::{AvmAtom, AvmString, StringContext, NUMBERS_LEN};
 use bitflags::bitflags;
-use gc_arena::Mutation;
+use gc_arena::{Gc, Mutation};
 use ruffle_macros::istr;
 use std::cmp::Ordering;
 
@@ -86,7 +86,7 @@ pub struct ArrayBuilder<'gc> {
     proto_prop: AvmString<'gc>,
     /// RuffleVita: the names of the first elements. Games build arrays by the
     /// ten thousand, and each element's name used to be a string of its own.
-    digits: [AvmString<'gc>; 10],
+    numbers: Gc<'gc, [AvmAtom<'gc>; NUMBERS_LEN]>,
     proto: Object<'gc>,
 }
 
@@ -105,7 +105,7 @@ impl<'gc> ArrayBuilder<'gc> {
             mc: context.gc(),
             length_prop: istr!(context, "length"),
             proto_prop: istr!(context, "__proto__"),
-            digits: std::array::from_fn(|i| context.ascii_char(b'0' + i as u8)),
+            numbers: context.common().numbers,
             proto,
         }
     }
@@ -116,8 +116,8 @@ impl<'gc> ArrayBuilder<'gc> {
         // (And the length.)
         this.reserve_properties(self.mc, elements.size_hint().0 + 1);
         for value in elements {
-            let length_str = match self.digits.get(length as usize) {
-                Some(digit) => *digit,
+            let length_str = match self.numbers.get(length as usize) {
+                Some(number) => (*number).into(),
                 None => AvmString::new_utf8(self.mc, length.to_string()),
             };
             this.define_value(self.mc, length_str, value, Attribute::empty());

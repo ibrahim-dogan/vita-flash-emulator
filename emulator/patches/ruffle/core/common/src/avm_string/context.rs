@@ -98,6 +98,15 @@ impl<'gc> StringContext<'gc> {
         self.common().ascii_chars[c as usize].into()
     }
 
+    /// RuffleVita: a whole number as a string; small ones are shared.
+    #[must_use]
+    pub fn number(&self, n: i32) -> AvmString<'gc> {
+        match self.common().numbers.get(n as usize) {
+            Some(s) => (*s).into(),
+            None => AvmString::new_utf8(self.gc(), n.to_string()),
+        }
+    }
+
     #[must_use]
     pub fn substring(&self, s: AvmString<'gc>, range: Range<usize>) -> AvmString<'gc> {
         self.interner

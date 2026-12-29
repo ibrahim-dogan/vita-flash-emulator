@@ -1,5 +1,5 @@
 use super::AvmAtom;
-use gc_arena::Collect;
+use gc_arena::{Collect, Gc, Mutation};
 
 macro_rules! define_common_strings {
     (
@@ -12,18 +12,32 @@ macro_rules! define_common_strings {
         pub struct CommonStrings<'gc> {
             pub $ascii: [AvmAtom<'gc>; ASCII_CHARS_LEN],
 
+            /// RuffleVita: the numbers from 0, which name the elements of
+            /// arrays. Behind a pointer, so an array builder can hold them.
+            pub numbers: Gc<'gc, [AvmAtom<'gc>; NUMBERS_LEN]>,
+
             $(
                 pub $field: AvmAtom<'gc>,
             )*
         }
 
         impl<'gc> CommonStrings<'gc> {
-            pub(super) fn new(mut intern_from_static: impl FnMut(&'static [u8]) -> AvmAtom<'gc>) -> Self {
+            pub(super) fn new(
+                mc: &Mutation<'gc>,
+                mut intern_from_static: impl FnMut(&'static [u8]) -> AvmAtom<'gc>,
+            ) -> Self {
+                let $ascii: [AvmAtom<'gc>; ASCII_CHARS_LEN] = std::array::from_fn(|i| {
+                    let c = &ASCII_CHARS[i];
+                    intern_from_static(std::slice::from_ref(c))
+                });
+                let numbers = std::array::from_fn(|i| match i {
+                    0..=9 => $ascii[b'0' as usize + i],
+                    10..=99 => intern_from_static(&NUMBERS[i][1..]),
+                    _ => intern_from_static(&NUMBERS[i]),
+                });
                 Self {
-                    $ascii: std::array::from_fn(|i| {
-                        let c = &ASCII_CHARS[i];
-                        intern_from_static(std::slice::from_ref(c))
-                    }),
+                    $ascii,
+                    numbers: Gc::new(mc, numbers),
                     $($field: intern_from_static($str)),*
                 }
             }
@@ -40,6 +54,18 @@ static ASCII_CHARS: [u8; ASCII_CHARS_LEN] = {
         i += 1;
     }
     chs
+};
+
+/// How many numbers have a string of their own.
+pub const NUMBERS_LEN: usize = 512;
+static NUMBERS: [[u8; 3]; NUMBERS_LEN] = {
+    let mut numbers = [[0; 3]; NUMBERS_LEN];
+    let mut i = 0;
+    while i < NUMBERS_LEN {
+        numbers[i] = [b'0' + (i / 100) as u8, b'0' + (i / 10 % 10) as u8, b'0' + (i % 10) as u8];
+        i += 1;
+    }
+    numbers
 };
 
 define_common_strings! {

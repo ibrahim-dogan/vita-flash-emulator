@@ -63,6 +63,7 @@ impl<'gc> AvmStringInterner<'gc> {
         let mut interned = WeakSet::default();
 
         let common = CommonStrings::new(
+            mc,
             // We can't use `Self::intern_static` because we don't have a Self yet.
             #[inline(never)]
             |s: &'static [u8]| {

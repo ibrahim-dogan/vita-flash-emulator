@@ -894,13 +894,7 @@ impl<'gc> Value<'gc> {
                     AvmString::new_utf8(activation.gc(), n.to_string())
                 }
             }
-            Value::Integer(i) => {
-                if *i >= 0 && *i < 10 {
-                    activation.strings().ascii_char(b'0' + *i as u8)
-                } else {
-                    AvmString::new_utf8(activation.gc(), i.to_string())
-                }
-            }
+            Value::Integer(i) => activation.strings().number(*i),
             Value::String(s) => *s,
             Value::Object(_) => self
                 .coerce_to_primitive(Some(Hint::String), activation)?

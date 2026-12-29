@@ -35,7 +35,7 @@ pub fn get_property<'gc>(
     // 2) Child display objects with the given instance name
     if let Some(child) = dobj
         .as_container()
-        .and_then(|o| o.child_by_name(&name, activation.is_case_sensitive()))
+        .and_then(|o| o.child_by_avm_name(name, activation.is_case_sensitive()))
     {
         return if is_slash_path {
             Some(child.object1_or_undef())
@@ -117,7 +117,7 @@ pub fn has_display_object_property<'gc>(
 
     if dobj
         .as_container()
-        .and_then(|o| o.child_by_name(&name, case_sensitive))
+        .and_then(|o| o.child_by_avm_name(name, case_sensitive))
         .is_some()
     {
         return true;

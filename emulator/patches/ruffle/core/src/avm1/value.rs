@@ -548,13 +548,7 @@ fn f64_to_string<'gc>(activation: &mut Activation<'_, 'gc>, mut n: f64) -> AvmSt
         istr!("0")
     } else if n >= -2147483648.0 && n <= 2147483647.0 && n.fract() == 0.0 {
         // Fast path for integers.
-        let n = n as i32;
-
-        if n >= 0 && n < 10 {
-            activation.strings().ascii_char(b'0' + n as u8)
-        } else {
-            AvmString::new_utf8(activation.gc(), n.to_string())
-        }
+        activation.strings().number(n as i32)
     } else {
         // AVM1 f64 -> String (also trying to reproduce bugs).
         // Flash Player's AVM1 does this in a straightforward way, shifting the float into the

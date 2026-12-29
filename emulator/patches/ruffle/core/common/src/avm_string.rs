@@ -11,6 +11,6 @@ mod interner;
 mod repr;
 
 pub use avm_string::AvmString;
-pub use common::CommonStrings;
+pub use common::{CommonStrings, NUMBERS_LEN};
 pub use context::{HasStringContext, StringContext};
 pub use interner::{AvmAtom, AvmStringInterner};
