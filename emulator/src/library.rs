@@ -26,6 +26,8 @@ pub struct DbEntry {
     pub screenshot: bool,
     pub last_played: i64,
     pub play_count: u32,
+    /// How fast it ran the last time, of its full speed: up to 1.
+    pub speed: Option<f32>,
 }
 
 pub struct Game {

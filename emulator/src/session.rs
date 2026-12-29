@@ -18,7 +18,7 @@ use crate::backends::log::TracingLogBackend;
 use crate::backends::navigator::{LocalNavigator, MissingFiles};
 use crate::backends::storage::DiskStorageBackend;
 use crate::backends::ui::SdlUiBackend;
-use crate::config::{Action, Profile, ScaleMode, StickMode};
+use crate::config::{Action, FpsView, Profile, ScaleMode, StickMode};
 use crate::input::{Btn, Input, InputEvent, Panel, TouchPhase};
 use crate::keys;
 use crate::platform::{self, SCREEN_H, SCREEN_W};
@@ -41,6 +41,8 @@ const MAX_SCRIPT_DURATION: Duration =
     Duration::from_secs(if cfg!(target_os = "vita") { 120 } else { 15 });
 /// How long the mouse stays on the stage after its last use.
 const MOUSE_IDLE: Duration = Duration::from_secs(5);
+/// How many frames the speed display draws.
+const FRAME_TIMES: usize = 32;
 
 struct RearTouch {
     finger: i64,
@@ -77,7 +79,21 @@ pub struct Session {
     rear: Option<RearTouch>,
 
     fps_frames: u32,
+    /// Frames of the game itself in the last second. (`fps` counts drawn ones;
+    /// a picture that stands still isn't drawn again.)
+    pub game_fps: f32,
+    target_fps: f32,
+    /// The seconds measured, and the sum of their speeds (1 is full speed).
+    speeds: (u32, f32),
+    /// How many frames the player had run when `fps_since` was set.
+    frames_run_then: u64,
+    /// What the last ticks that ran a frame took with the drawing after them, in
+    /// ms; the oldest is at `frame_time_at`.
+    frame_times: [f32; FRAME_TIMES],
+    frame_time_at: usize,
+    last_frame_run: u64,
     fps_since: Instant,
+    game_fps_since: Instant,
     running: bool,
     /// When shared objects were last written to disk, for the periodic
     /// autosave (games that save on exit still persist if the Vita is powered
@@ -180,7 +196,15 @@ impl Session {
             front_finger: None,
             rear: None,
             fps_frames: 0,
+            game_fps: 0.0,
+            target_fps: 30.0,
+            speeds: (0, 0.0),
+            frames_run_then: 0,
+            frame_times: [0.0; FRAME_TIMES],
+            frame_time_at: 0,
+            last_frame_run: 0,
             fps_since: now,
+            game_fps_since: now,
             running: true,
             last_autosave: now,
             fps: 0.0,
@@ -500,6 +524,8 @@ impl Session {
         self.perf = PerfTotals::default();
         let mut player = self.player.lock().unwrap();
         player.set_is_playing(running);
+        self.frames_run_then = player.frames_run();
+        self.game_fps_since = Instant::now();
         if !running {
             player.flush_shared_objects();
         }
@@ -531,6 +557,7 @@ impl Session {
             panic!("RUFFLEVITA_TEST_PANIC at frame {}", self.frames);
         }
         player.tick(dt);
+        let (frames_run, rate) = (player.frames_run(), player.frame_rate() as f32);
         // Periodic autosave: write shared objects to disk every 30 s so a
         // power-off or crash mid-game keeps progress, even for games that only
         // save on exit. Skipped in timedemo mode. (Also flushed on pause/close.)
@@ -542,6 +569,20 @@ impl Session {
         let spent = now.elapsed();
         self.perf.tick += spent;
         self.frames += 1;
+        self.target_fps = rate;
+        if frames_run != self.last_frame_run {
+            self.last_frame_run = frames_run;
+            self.frame_time_at = (self.frame_time_at + 1) % FRAME_TIMES;
+            self.frame_times[(self.frame_time_at + FRAME_TIMES - 1) % FRAME_TIMES] = spent.as_secs_f32() * 1000.0;
+        }
+        let el = self.game_fps_since.elapsed().as_secs_f32();
+        if el >= 1.0 {
+            self.game_fps = (frames_run - self.frames_run_then.min(frames_run)) as f32 / el;
+            self.speeds.0 += 1;
+            self.speeds.1 += (self.game_fps / rate.max(1.0)).min(1.0);
+            self.frames_run_then = frames_run;
+            self.game_fps_since = Instant::now();
+        }
         if let Some(b) = &mut self.bench {
             b.add_tick(self.frames, spent, instructions_retired().saturating_sub(instr_before));
         }
@@ -565,6 +606,7 @@ impl Session {
         self.player.lock().unwrap().render();
         let spent = start.elapsed();
         self.perf.render += spent;
+        self.frame_times[(self.frame_time_at + FRAME_TIMES - 1) % FRAME_TIMES] += spent.as_secs_f32() * 1000.0;
         let draws = ruffle_render_glow::take_draw_calls();
         self.perf.draws += draws;
         if let Some(b) = &mut self.bench {
@@ -589,6 +631,12 @@ impl Session {
         self.perf.present += d;
     }
 
+    /// How fast the game ran, of its full speed; `None` when it was hardly played.
+    pub fn speed(&self) -> Option<f32> {
+        let (seconds, sum) = self.speeds;
+        (seconds >= 20 && self.bench.is_none()).then(|| sum / seconds as f32)
+    }
+
     fn update_perf_line(&mut self) {
         let frames = self.fps_frames.max(1) as f32;
         let ms = |d: Duration| d.as_secs_f32() * 1000.0 / frames;
@@ -600,7 +648,7 @@ impl Session {
             ms(p.render),
             ms(p.present),
         );
-        if self.profile.show_fps && self.perf_logged.elapsed() >= Duration::from_secs(10) {
+        if self.profile.show_fps != FpsView::Off && self.perf_logged.elapsed() >= Duration::from_secs(10) {
             self.perf_logged = Instant::now();
             let mem = crate::platform::memory_summary().unwrap_or_default();
             let jit = ruffle_core::jit_summary().unwrap_or_else(|| "JIT off".into());
@@ -620,29 +668,70 @@ impl Session {
             g.icon(Icon::CursorOutline, ox, oy, size, crate::ui::Color::hex(0x000000).alpha(0.85));
             g.icon(Icon::CursorFill, ox, oy, size, crate::ui::Color::hex(0xFFFFFF));
         }
-        if self.profile.show_fps {
-            use crate::ui::{FontId, Rect};
-            let text = format!("{:.0} FPS", self.fps);
-            let w = g.measure(FontId::Bold, 13.0, &text) + 16.0;
-            let r = Rect::new(8.0, 8.0, w.round(), 22.0);
-            g.rounded(r, 7.0, theme::INK.alpha(0.85));
-            let color = if self.fps >= 50.0 {
-                theme::MINT
-            } else if self.fps >= 24.0 {
-                theme::SUN
-            } else {
-                theme::TOMATO
-            };
-            g.text_mid(FontId::Bold, 13.0, r.x + 8.0, r.center_y(), color, &text);
+        self.draw_speed(g);
+    }
 
-            let mem = crate::platform::memory_summary();
-            let lines = std::iter::once(self.perf_line.as_str()).chain(mem.as_deref());
-            for (i, line) in lines.filter(|l| !l.is_empty()).enumerate() {
-                let w = g.measure(FontId::Regular, 12.0, line) + 16.0;
-                let r = Rect::new(8.0, 34.0 + i as f32 * 22.0, w.round(), 20.0);
-                g.rounded(r, 6.0, theme::INK.alpha(0.85));
-                g.text_mid(FontId::Regular, 12.0, r.x + 8.0, r.center_y(), theme::PAPER, line);
+    /// The speed display. Full speed is what the game asks for: many run at
+    /// 24 or 30 frames a second everywhere.
+    fn draw_speed(&self, g: &mut Gfx) {
+        use crate::config::Corner;
+        use crate::ui::{FontId, Rect};
+        let view = self.profile.show_fps;
+        if view == FpsView::Off {
+            return;
+        }
+        let color = |speed: f32| match speed {
+            s if s >= 0.93 => theme::MINT,
+            s if s >= 0.7 => theme::SUN,
+            _ => theme::TOMATO,
+        };
+        let target = self.target_fps.max(1.0);
+        let details: Vec<String> = match view {
+            FpsView::Details => std::iter::once(self.perf_line.clone())
+                .chain(crate::platform::memory_summary())
+                .filter(|l| !l.is_empty())
+                .collect(),
+            _ => Vec::new(),
+        };
+        let measured = self.speeds.0 > 0;
+        let number = if measured { format!("{:.0}", self.game_fps) } else { "\u{2013}".to_owned() };
+        let number_w = g.measure(FontId::Display, 22.0, &number).max(24.0);
+        let graph_w = if view == FpsView::Number { 0.0 } else { FRAME_TIMES as f32 * 3.0 + 12.0 };
+        let of = format!("of {target:.0}");
+        let of_w = if view == FpsView::Number { 0.0 } else { g.measure(FontId::Regular, 12.0, &of) + 6.0 };
+        let mut w = number_w + of_w + graph_w + 20.0;
+        for l in &details {
+            w = w.max(g.measure(FontId::Regular, 12.0, l) + 20.0);
+        }
+        let h = 32.0 + details.len() as f32 * 17.0 + if details.is_empty() { 0.0 } else { 4.0 };
+        let (sw, sh) = (SCREEN_W as f32, SCREEN_H as f32);
+        let x = if matches!(self.profile.fps_corner, Corner::TopLeft | Corner::BottomLeft) { 8.0 } else { sw - w - 8.0 };
+        let y = if matches!(self.profile.fps_corner, Corner::TopLeft | Corner::TopRight) { 8.0 } else { sh - h - 8.0 };
+        let r = Rect::new(x.round(), y.round(), w.round(), h);
+        g.rounded(r, 9.0, theme::INK.alpha(0.86));
+
+        let cy = r.y + 16.0;
+        let mut x = r.x + 10.0;
+        let number_color = if measured { color(self.game_fps / target) } else { theme::ON_INK_DIM };
+        g.text_mid(FontId::Display, 22.0, x, cy + 1.0, number_color, &number);
+        x += number_w + 6.0;
+        if view != FpsView::Number {
+            g.text_mid(FontId::Regular, 12.0, x, cy + 3.0, theme::ON_INK_DIM, &of);
+            x += of_w + 6.0;
+            // One bar per frame: up to the line it was in time.
+            let (bottom, top) = (r.y + 27.0, r.y + 5.0);
+            let budget = 1000.0 / target;
+            for i in 0..FRAME_TIMES {
+                let ms = self.frame_times[(self.frame_time_at + i) % FRAME_TIMES];
+                let part = (ms / budget / 2.0).clamp(0.0, 1.0);
+                let bar = ((bottom - top) * part).max(1.0).round();
+                g.rect(Rect::new(x + i as f32 * 3.0, bottom - bar, 2.0, bar), color(budget / ms.max(0.1)));
             }
+            let line = (bottom - (bottom - top) * 0.5).round();
+            g.rect(Rect::new(x, line, FRAME_TIMES as f32 * 3.0 - 1.0, 1.0), theme::PAPER.alpha(0.45));
+        }
+        for (i, l) in details.iter().enumerate() {
+            g.text_mid(FontId::Regular, 12.0, r.x + 10.0, r.y + 41.0 + i as f32 * 17.0, theme::PAPER, l);
         }
     }
 

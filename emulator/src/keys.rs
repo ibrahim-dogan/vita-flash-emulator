@@ -136,6 +136,14 @@ pub fn key(id: &str) -> u16 {
     find(id).unwrap_or_else(|| panic!("unknown key id {id}"))
 }
 
+/// What a drawn key shows: like `display_name`, but short.
+pub fn cap_name(k: u16) -> String {
+    match get(k).id {
+        id @ ("Up" | "Down" | "Left" | "Right") => id.to_owned(),
+        _ => display_name(k),
+    }
+}
+
 /// Human-friendly name for bindings lists ("Space", "Arrow Up", "Z").
 pub fn display_name(index: u16) -> String {
     let k = get(index);

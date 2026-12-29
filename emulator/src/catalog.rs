@@ -124,7 +124,7 @@ fn clean_title(raw: &str, slug: &str) -> String {
         title = title.trim_matches(|c: char| c == ' ' || matches!(c, '|' | '/' | '-' | '~' | ':')).to_owned();
     }
     let letters = title.chars().filter(|c| c.is_alphanumeric()).count();
-    if letters == 0 || dropped > letters { title_from_slug(slug) } else { title }
+    if letters == 0 || dropped > letters || title.starts_with("http") { title_from_slug(slug) } else { title }
 }
 
 /// "raft-wars-2" -> "Raft Wars 2", "stick-war_v2" -> "Stick War (v2)".
@@ -336,24 +336,50 @@ pub fn parse_item(json: &[u8], slug: &str) -> Result<Item, String> {
 pub enum Sort {
     #[default]
     Popular,
-    Name,
+    Tested,
     Newest,
+    Name,
+}
+
+/// How a game ran when we tried it on a Vita.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Tested {
+    Full,
+    Nearly,
+    Slow,
+}
+
+/// Only games whose speed was measured on the console, in play.
+const TESTED: [(&str, Tested); 9] = [
+    ("128954-the-last-stand-union-city", Tested::Full),
+    ("learn_to_fly_3", Tested::Full),
+    ("learn-to-fly-3_202401", Tested::Full),
+    ("stick-war", Tested::Full),
+    ("ageofwar2_202401", Tested::Full),
+    ("supersmashflash_swf", Tested::Nearly),
+    ("btd_5", Tested::Slow),
+    ("happy_wheels-demo", Tested::Slow),
+    ("3d_taxi_racing", Tested::Slow),
+];
+
+pub fn tested(slug: &str) -> Option<Tested> {
+    TESTED.iter().find(|(s, _)| *s == slug).map(|(_, t)| *t)
 }
 
 impl Sort {
+    pub const ALL: [Sort; 4] = [Sort::Popular, Sort::Tested, Sort::Newest, Sort::Name];
+
     pub fn next(self) -> Sort {
-        match self {
-            Sort::Popular => Sort::Name,
-            Sort::Name => Sort::Newest,
-            Sort::Newest => Sort::Popular,
-        }
+        let i = Sort::ALL.iter().position(|s| *s == self).unwrap_or(0);
+        Sort::ALL[(i + 1) % Sort::ALL.len()]
     }
 
     pub fn label(self) -> &'static str {
         match self {
-            Sort::Popular => "Sort: Popular",
-            Sort::Name => "Sort: A\u{2013}Z",
-            Sort::Newest => "Sort: Newest",
+            Sort::Popular => "Popular",
+            Sort::Tested => "Tested on Vita",
+            Sort::Name => "A\u{2013}Z",
+            Sort::Newest => "Newest",
         }
     }
 }
@@ -455,6 +481,7 @@ impl Catalog {
             Some(if words.iter().all(|w| starts_word(w)) { 1 } else { 2 })
         };
         let mut v: Vec<(u8, usize)> = (0..self.entries.len())
+            .filter(|i| sort != Sort::Tested || tested(&self.entries[*i].slug).is_some())
             .filter_map(|i| rank(&self.entries[i]).map(|r| (r, i)))
             .collect();
         let e = &self.entries;
@@ -462,6 +489,10 @@ impl Catalog {
         v.sort_by(|&(ra, a), &(rb, b)| {
             ra.cmp(&rb).then_with(|| match sort {
                 Sort::Popular => e[b].downloads.cmp(&e[a].downloads).then_with(|| by_name(a, b)),
+                Sort::Tested => {
+                    let speed = |i: usize| tested(&e[i].slug);
+                    speed(a).cmp(&speed(b)).then(e[b].downloads.cmp(&e[a].downloads))
+                }
                 Sort::Name => by_name(a, b),
                 Sort::Newest => e[b].date.cmp(&e[a].date).then_with(|| by_name(a, b)),
             })
@@ -565,7 +596,8 @@ mod tests {
         assert_eq!(slugs(Sort::Name), "abc");
         assert_eq!(slugs(Sort::Newest), "abc");
         assert_eq!(Sort::default(), Sort::Popular);
-        assert_eq!(Sort::Popular.next().next().next(), Sort::Popular);
+        assert_eq!(Sort::ALL.iter().fold(Sort::Popular, |s, _| s.next()), Sort::Popular);
+        assert_eq!(slugs(Sort::Tested), "");
     }
 
     /// The head and six rows of a real reply (28 November 2026). The last

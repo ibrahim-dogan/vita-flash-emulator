@@ -5,6 +5,7 @@
 
 pub mod gfx;
 pub mod icons;
+pub mod vita;
 
 pub use gfx::{Color, FontId, Gfx, Pattern, Rect, Texture};
 pub use icons::Icon;
@@ -374,39 +375,82 @@ pub fn initials(name: &str) -> String {
     out.to_uppercase()
 }
 
-/// A cover for a game without art: its colour, stripes and its name (or
-/// initials when small). Draws inside `r` without an outline.
+/// A cover for a game without art: its colour, stripes and initials. Draws inside `r` without an outline.
 pub fn generated_cover(g: &mut Gfx, r: Rect, name: &str, color: Color, big: bool) {
     g.rect(r, color);
     g.pattern(Pattern::Stripes, r, theme::PAPER.alpha(0.16));
     if big {
-        let px = (r.h * 0.26).clamp(22.0, 48.0);
-        let lines = g.wrap(FontId::Display, px, name, r.w - 44.0, 2);
-        let line_h = px * 1.02;
-        let mut cy = r.bottom() - 22.0 - px * 0.36 - line_h * (lines.len() as f32 - 1.0);
-        for line in &lines {
-            shadow_text(g, FontId::Display, px, r.x + 22.0, cy, theme::PAPER, line);
-            cy += line_h;
-        }
+        shadow_text_center(g, FontId::Display, r.h * 0.6, r.center_x(), r.center_y() + 4.0, theme::PAPER, &initials(name));
     } else {
         let px = (r.h * 0.42).clamp(12.0, 26.0);
         shadow_text_center(g, FontId::Display, px, r.center_x(), r.center_y(), theme::PAPER, &initials(name));
     }
 }
 
-/// Transient message shown at the top of the screen.
+/// A key of a keyboard, its left edge at `x`. Returns its width.
+pub fn keycap(g: &mut Gfx, x: f32, cy: f32, label: &str, fill: Color) -> f32 {
+    let w = keycap_width(g, label);
+    let r = Rect::new(x.round(), (cy - 13.0).round(), w, 26.0);
+    // The front of the key below its top makes it stand up.
+    g.rounded(r, 7.0, theme::INK);
+    g.rounded(Rect::new(r.x + 2.0, r.y + 2.0, r.w - 4.0, r.h - 6.0), 5.0, fill);
+    g.text_mid_center(FontId::Bold, 13.0, r.center_x(), r.center_y() - 1.0, theme::ink_on(fill), label);
+    w
+}
+
+pub fn keycap_width(g: &mut Gfx, label: &str) -> f32 {
+    (g.measure(FontId::Bold, 13.0, label) + 18.0).max(28.0).round()
+}
+
+/// What a message is about, for its icon and colour.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Tone {
+    Info,
+    Done,
+    Warning,
+    Problem,
+}
+
+/// Transient message shown at the top of the screen: what happened and, if it
+/// helps, what to do about it.
 pub struct Toast {
-    text: String,
+    tone: Tone,
+    title: String,
+    body: String,
+    /// Buttons and the keys they send.
+    keys: Vec<(Btn, String)>,
+    since: std::time::Instant,
     until: std::time::Instant,
 }
 
 impl Toast {
-    pub fn new(text: impl Into<String>) -> Self {
-        Self::lasting(text, 2200)
+    pub fn new(tone: Tone, title: impl Into<String>) -> Self {
+        let now = std::time::Instant::now();
+        let ms = if tone == Tone::Problem { 8000 } else { 2600 };
+        Toast {
+            tone,
+            title: title.into(),
+            body: String::new(),
+            keys: Vec::new(),
+            since: now,
+            until: now + std::time::Duration::from_millis(ms),
+        }
     }
 
-    pub fn lasting(text: impl Into<String>, ms: u64) -> Self {
-        Toast { text: text.into(), until: std::time::Instant::now() + std::time::Duration::from_millis(ms) }
+    pub fn body(mut self, text: impl Into<String>) -> Self {
+        self.body = text.into();
+        self.lasting(6000)
+    }
+
+    pub fn keys(mut self, keys: Vec<(Btn, String)>) -> Self {
+        self.keys = keys;
+        self.lasting(7000)
+    }
+
+    /// Stays for at least this long.
+    fn lasting(mut self, ms: u64) -> Self {
+        self.until = self.until.max(self.since + std::time::Duration::from_millis(ms));
+        self
     }
 
     pub fn alive(&self) -> bool {
@@ -414,13 +458,59 @@ impl Toast {
     }
 
     pub fn draw(&self, g: &mut Gfx) {
-        let left = self.until.saturating_duration_since(std::time::Instant::now()).as_secs_f32();
-        // Slide up and out over the last 0.25 s instead of fading.
-        let out = (1.0 - left / 0.25).clamp(0.0, 1.0);
-        let w = g.measure(FontId::Bold, 15.0, &self.text) + 40.0;
-        let r = Rect::new(((SCREEN_W as f32 - w) * 0.5).round(), (16.0 - out * 70.0).round(), w.round(), 38.0);
-        card_with(g, r, 12.0, theme::SUN, theme::BORDER, 4.0);
-        g.text_mid_center(FontId::Bold, 15.0, r.center_x(), r.center_y(), theme::ON_ACCENT, &self.text);
+        const PAD: f32 = 14.0;
+        const TILE: f32 = 34.0;
+        const GAP: f32 = 18.0;
+        let text_w = SCREEN_W as f32 * 0.62;
+        let title = g.ellipsize(FontId::Bold, 16.0, &self.title, text_w);
+        let body = if self.body.is_empty() { Vec::new() } else { g.wrap(FontId::Regular, 14.0, &self.body, text_w, 2) };
+        let mut w = g.measure(FontId::Bold, 16.0, &title);
+        for l in &body {
+            w = w.max(g.measure(FontId::Regular, 14.0, l));
+        }
+        let mut keys_w = -GAP;
+        for (b, k) in &self.keys {
+            keys_w += button_glyph_width(g, *b, 24.0) + 6.0 + keycap_width(g, k) + GAP;
+        }
+        let w = w.max(keys_w) + PAD * 2.0 + TILE + 12.0;
+        let h = (24.0 + body.len() as f32 * 19.0 + if self.keys.is_empty() { 0.0 } else { 36.0 }).max(TILE) + PAD * 1.5;
+
+        // Slides in from above, and out again over the last 0.2 s.
+        let now = std::time::Instant::now();
+        let shown = (now - self.since).as_secs_f32().min(self.until.saturating_duration_since(now).as_secs_f32()) / 0.2;
+        let hidden = (1.0 - shown.clamp(0.0, 1.0)).powi(2);
+        let r = Rect::new(((SCREEN_W as f32 - w) * 0.5).round(), (16.0 - hidden * (h + 30.0)).round(), w.round(), h.round());
+        card_with(g, r, theme::RADIUS, theme::PAPER, theme::BORDER, theme::SHADOW);
+
+        let (icon, fill) = match self.tone {
+            Tone::Info if !self.keys.is_empty() => (Icon::Keyboard, theme::SUN),
+            Tone::Info => (Icon::Play, theme::SUN),
+            Tone::Done => (Icon::Check, theme::MINT),
+            Tone::Warning => (Icon::Warning, theme::SUN),
+            Tone::Problem => (Icon::Warning, theme::TOMATO),
+        };
+        let tile = Rect::new(r.x + PAD, r.y + PAD * 0.75, TILE, TILE);
+        g.rounded_outline(tile, 9.0, 2.0, theme::INK, fill);
+        g.icon(icon, tile.x + 7.0, tile.y + 7.0, 20.0, theme::ON_ACCENT);
+
+        let x = tile.right() + 12.0;
+        let mut cy = if body.is_empty() && self.keys.is_empty() { r.center_y() } else { r.y + PAD * 0.75 + 11.0 };
+        g.text_mid(FontId::Bold, 16.0, x, cy, theme::INK, &title);
+        cy += 21.0;
+        for l in &body {
+            g.text_mid(FontId::Regular, 14.0, x, cy, theme::MUTED, l);
+            cy += 19.0;
+        }
+        if !self.keys.is_empty() {
+            cy += 9.0;
+            let mut x = x;
+            for (b, k) in &self.keys {
+                let gw = button_glyph_width(g, *b, 24.0);
+                button_glyph(g, *b, x + gw * 0.5, cy, 24.0);
+                x += gw + 6.0;
+                x += keycap(g, x, cy, k, theme::PAPER_DIM) + GAP;
+            }
+        }
     }
 }
 

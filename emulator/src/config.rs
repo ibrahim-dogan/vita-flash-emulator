@@ -130,6 +130,76 @@ impl Quality {
     }
 }
 
+/// What the speed display shows while playing. Saved as a word; the switch
+/// it once was (`true`/`false`) still loads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(into = "String", from = "FpsSetting")]
+pub enum FpsView {
+    Off,
+    /// The number alone.
+    Number,
+    /// The number and the last frames' times.
+    Graph,
+    /// Also where the time goes, and the memory.
+    Details,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum FpsSetting {
+    Switch(bool),
+    View(String),
+}
+
+impl FpsView {
+    pub const ALL: [FpsView; 4] = [FpsView::Off, FpsView::Number, FpsView::Graph, FpsView::Details];
+    pub fn label(self) -> &'static str {
+        match self {
+            FpsView::Off => "Off",
+            FpsView::Number => "Number",
+            FpsView::Graph => "Graph",
+            FpsView::Details => "Details",
+        }
+    }
+}
+
+impl From<FpsSetting> for FpsView {
+    fn from(s: FpsSetting) -> Self {
+        match s {
+            FpsSetting::Switch(true) => FpsView::Details,
+            FpsSetting::Switch(false) => FpsView::Off,
+            FpsSetting::View(v) => FpsView::ALL.into_iter().find(|f| f.label().eq_ignore_ascii_case(&v)).unwrap_or(FpsView::Off),
+        }
+    }
+}
+
+impl From<FpsView> for String {
+    fn from(v: FpsView) -> String {
+        v.label().to_lowercase()
+    }
+}
+
+/// The corner the speed display sits in, so that it needn't cover the score.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Corner {
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+impl Corner {
+    pub const ALL: [Corner; 4] = [Corner::TopLeft, Corner::TopRight, Corner::BottomRight, Corner::BottomLeft];
+    pub fn label(self) -> &'static str {
+        match self {
+            Corner::TopLeft => "Top left",
+            Corner::TopRight => "Top right",
+            Corner::BottomLeft => "Bottom left",
+            Corner::BottomRight => "Bottom right",
+        }
+    }
+}
+
 /// Per-game physics speed. `Fast` caps the iteration counts of Box2D's
 /// `b2World.Step`, which makes physics-heavy games (wheelchair/bike/ragdoll
 /// games) run faster at the cost of slightly looser, bouncier physics.
@@ -167,7 +237,8 @@ pub struct Profile {
     pub physics: PhysicsMode,
     /// Compile AS3 code on the console (`avm2::jit`). Read when a game starts.
     pub jit: bool,
-    pub show_fps: bool,
+    pub show_fps: FpsView,
+    pub fps_corner: Corner,
     /// Virtual cursor speed, 1..=10.
     pub cursor_speed: u8,
     /// Use the rear touchpad as a trackpad for the mouse cursor.
@@ -198,7 +269,8 @@ impl Default for Profile {
             quality: Quality::High,
             physics: PhysicsMode::Normal,
             jit: false,
-            show_fps: false,
+            show_fps: FpsView::Off,
+            fps_corner: Corner::TopLeft,
             cursor_speed: 5,
             rear_touch: false,
         }
@@ -212,21 +284,6 @@ impl Profile {
 
     pub fn set_action(&mut self, btn: Btn, action: Action) {
         self.buttons.insert(btn, action);
-    }
-
-    /// One-line summary for the library's detail panel.
-    pub fn summary(&self) -> String {
-        let move_keys = match (self.action(Btn::Up), self.left_stick) {
-            (Action::Key(k), _) if keys::get(k).id == "W" => "WASD",
-            (Action::Key(k), _) if keys::get(k).id == "Up" => "Arrows",
-            (_, StickMode::Wasd) => "WASD",
-            _ => "Custom",
-        };
-        format!(
-            "{move_keys} \u{00b7} Cross: {} \u{00b7} Circle: {}",
-            self.action(Btn::Cross).label(),
-            self.action(Btn::Circle).label()
-        )
     }
 }
 
@@ -432,5 +489,14 @@ mod launch_options_tests {
         let known = |name: &str| LaunchOptions::known(std::path::Path::new(name)).url.is_some();
         assert!(known("ux0:data/FlashGames/Shopping Cart Hero 3.swf") && known("shopping-cart-hero-3_v2.swf"));
         assert!(!known("Shopping Cart Hero 2.swf"));
+    }
+
+    #[test]
+    fn the_fps_switch_still_loads() {
+        let load = |s: &str| ron::from_str::<super::Profile>(s).unwrap().show_fps;
+        assert_eq!(load("(show_fps:true)"), super::FpsView::Details);
+        assert_eq!(load("(show_fps:false)"), super::FpsView::Off);
+        let saved = ron::to_string(&super::Profile { show_fps: super::FpsView::Graph, ..super::Profile::default() }).unwrap();
+        assert_eq!(load(&saved), super::FpsView::Graph);
     }
 }

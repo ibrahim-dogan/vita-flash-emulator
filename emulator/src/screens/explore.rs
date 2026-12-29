@@ -4,13 +4,13 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use crate::catalog::{self, Catalog, Entry, Probe, Sort};
+use crate::catalog::{self, Catalog, Entry, Probe, Sort, Tested};
 use crate::fetcher::{Done, Fetcher, Job};
 use crate::input::{Btn, InputEvent, Panel, TouchPhase};
 use crate::library::Library;
 use crate::screens::{self, Tab};
 use crate::swfinfo::Image;
-use crate::ui::{self, Color, FontId, Gfx, Icon, Rect, Texture, theme};
+use crate::ui::{self, Color, FontId, Gfx, Icon, Rect, Texture, Toast, Tone, theme};
 
 pub enum ExploreAction {
     None,
@@ -25,7 +25,11 @@ pub enum ExploreAction {
 
 const LIST_CARD: Rect = Rect::new(20.0, 70.0, 462.0, 420.0);
 const SEARCH: Rect = Rect::new(LIST_CARD.x + 10.0, LIST_CARD.y + 10.0, LIST_CARD.w - 20.0, 40.0);
-const LIST: Rect = Rect::new(LIST_CARD.x + 8.0, SEARCH.y + SEARCH.h + 8.0, LIST_CARD.w - 16.0, LIST_CARD.y + LIST_CARD.h - 8.0 - (SEARCH.y + SEARCH.h + 8.0));
+/// The row of shelves under the search box.
+const SHELVES_Y: f32 = SEARCH.y + SEARCH.h + 8.0;
+const SHELF_H: f32 = 28.0;
+const LIST_Y: f32 = SHELVES_Y + SHELF_H + 8.0;
+const LIST: Rect = Rect::new(LIST_CARD.x + 8.0, LIST_Y, LIST_CARD.w - 16.0, LIST_CARD.y + LIST_CARD.h - 8.0 - LIST_Y);
 const ROW_H: f32 = 54.0;
 const DETAIL: Rect = Rect::new(504.0, 70.0, 436.0, 420.0);
 const COVER: Rect = Rect::new(504.0, 70.0, 436.0, 206.0);
@@ -69,6 +73,7 @@ pub struct ExploreScreen {
     failed: Option<(String, String)>,
     footer_targets: Vec<(Rect, Btn)>,
     tab_rects: Vec<Rect>,
+    shelf_rects: Vec<Rect>,
     drag: Option<(f32, f32, bool, Option<usize>)>,
 }
 
@@ -96,6 +101,7 @@ impl ExploreScreen {
             failed: None,
             footer_targets: Vec::new(),
             tab_rects: Vec::new(),
+            shelf_rects: Vec::new(),
             drag: None,
         }
     }
@@ -191,7 +197,7 @@ impl ExploreScreen {
 
     // ------------------------------------------------------------ results
 
-    pub fn on_result(&mut self, done: Done, gfx: &Gfx, lib: &Library) -> Option<String> {
+    pub fn on_result(&mut self, done: Done, gfx: &Gfx, lib: &Library) -> Option<Toast> {
         let mut message = None;
         match done {
             Done::CatalogProgress(bytes) => {
@@ -213,7 +219,7 @@ impl ExploreScreen {
                     self.state = CatalogState::Failed(e);
                 } else {
                     self.state = CatalogState::Idle;
-                    message = Some("Couldn't refresh the catalog; showing the saved one".into());
+                    message = Some(Toast::new(Tone::Warning, "Couldn't refresh the catalog").body("This is the list from last time"));
                 }
             }
             Done::Probe { slug, probe, cover } => {
@@ -239,14 +245,14 @@ impl ExploreScreen {
                     Ok(_) => {
                         self.failed = None;
                         self.refresh_owned(lib);
-                        message = Some(format!("{title} is in your library"));
+                        message = Some(Toast::new(Tone::Done, format!("{title} is in your library")));
                     }
                     Err(e) if e == crate::net::NetError::Cancelled.to_string() => {
-                        message = Some("Download cancelled".into());
+                        message = Some(Toast::new(Tone::Info, "Download cancelled"));
                     }
                     Err(e) => {
                         tracing::warn!("Couldn't download {slug}: {e}");
-                        message = Some(format!("Couldn't download {title}"));
+                        message = Some(Toast::new(Tone::Problem, format!("Couldn't download {title}")).body(e.clone()));
                         self.failed = Some((slug, e));
                     }
                 }
@@ -362,14 +368,21 @@ impl ExploreScreen {
             }
             Btn::Circle if !self.query.is_empty() => self.set_query(String::new()),
             Btn::Square if self.catalog.is_some() => {
-                self.sort = self.sort.next();
-                let keep = self.selected_entry().map(|e| e.slug.clone());
-                self.rebuild_view(keep);
+                self.show_shelf(self.sort.next());
             }
             Btn::Cross => return self.primary(fetcher),
             _ => {}
         }
         ExploreAction::None
+    }
+
+    /// Every shelf starts at its top.
+    fn show_shelf(&mut self, sort: Sort) {
+        if sort != self.sort {
+            self.sort = sort;
+            self.rebuild_view(None);
+            self.scroll = 0.0;
+        }
     }
 
     /// ✕: retry a failed catalog, or download / cancel / play the game.
@@ -403,6 +416,10 @@ impl ExploreScreen {
                 if SEARCH.contains(x, y) && self.catalog.is_some() {
                     self.searching = true;
                     return ExploreAction::StartSearch;
+                }
+                if let Some(i) = self.shelf_rects.iter().position(|r| r.contains(x, y)) {
+                    self.show_shelf(Sort::ALL[i]);
+                    return ExploreAction::None;
                 }
                 let row = LIST.contains(x, y).then(|| ((y - LIST.y + self.scroll) / ROW_H) as usize).filter(|r| *r < n);
                 self.drag = Some((y, self.scroll, false, row));
@@ -457,10 +474,12 @@ impl ExploreScreen {
 
         ui::card(g, LIST_CARD, theme::RADIUS, theme::PAPER);
         self.draw_search(g);
+        self.draw_shelves(g);
 
         g.push_clip(LIST);
         if self.view.is_empty() {
-            let msg = format!("No games match \u{201c}{}\u{201d}", self.query);
+            let place = if self.sort == Sort::Tested { " among the tested ones" } else { "" };
+            let msg = format!("No games match \u{201c}{}\u{201d}{place}", self.query);
             let msg = g.ellipsize(FontId::Bold, 16.0, &msg, LIST.w - 40.0);
             g.text_mid_center(FontId::Bold, 16.0, LIST.center_x(), LIST.y + 60.0, theme::MUTED, &msg);
         } else {
@@ -485,7 +504,7 @@ impl ExploreScreen {
             }
             None => "",
         };
-        let mut hints: Vec<(Btn, &str)> = vec![(Btn::Square, self.sort.label()), (Btn::Triangle, "Search")];
+        let mut hints: Vec<(Btn, &str)> = vec![(Btn::Square, "Next shelf"), (Btn::Triangle, "Search")];
         if !self.query.is_empty() {
             hints.push((Btn::Circle, "Clear"));
         }
@@ -529,6 +548,23 @@ impl ExploreScreen {
         ui::footer_note(g, &format!("Games from {}", catalog::SOURCE_HOST));
     }
 
+    fn draw_shelves(&mut self, g: &mut Gfx) {
+        self.shelf_rects.clear();
+        let mut x = SEARCH.x;
+        for s in Sort::ALL {
+            let on = s == self.sort;
+            let w = g.measure(FontId::Bold, 14.0, s.label()) + 24.0;
+            let r = Rect::new(x, SHELVES_Y, w.round(), SHELF_H);
+            if on {
+                g.rounded_outline(r, 9.0, 2.0, theme::INK, theme::INK);
+            }
+            let color = if on { theme::PAPER } else { theme::MUTED };
+            g.text_mid_center(FontId::Bold, 14.0, r.center_x(), r.center_y(), color, s.label());
+            self.shelf_rects.push(r);
+            x += r.w + 4.0;
+        }
+    }
+
     fn draw_search(&self, g: &mut Gfx) {
         let fill = if self.searching { theme::SUN } else { theme::PAPER_DIM };
         g.rounded_outline(SEARCH, 10.0, 2.0, theme::INK, fill);
@@ -569,7 +605,11 @@ impl ExploreScreen {
         } else if self.owns(e) {
             Some(("IN LIBRARY", theme::MINT))
         } else {
-            None
+            match catalog::tested(&e.slug) {
+                Some(Tested::Full) => Some(("FULL SPEED", theme::PAPER)),
+                Some(Tested::Slow) if self.sort == Sort::Tested => Some(("SLOW", theme::TOMATO)),
+                _ => None,
+            }
         };
         let badge_w = badge.map_or(0.0, |(t, _)| g.measure(FontId::Bold, 11.0, t) + 16.0);
         let max_w = r.right() - tx - 12.0 - if badge_w > 0.0 { badge_w + 8.0 } else { 0.0 };
@@ -593,7 +633,7 @@ impl ExploreScreen {
         if let Some((text, fill)) = badge {
             let b = Rect::new(r.right() - 10.0 - badge_w, r.center_y() - 11.0, badge_w, 22.0);
             g.rounded_outline(b, 6.0, 2.0, theme::INK, fill);
-            g.text_mid_center(FontId::Bold, 11.0, b.center_x(), b.center_y(), theme::ON_ACCENT, text);
+            g.text_mid_center(FontId::Bold, 11.0, b.center_x(), b.center_y(), theme::ink_on(fill), text);
         }
     }
 
@@ -609,20 +649,12 @@ impl ExploreScreen {
             Some(tex) => {
                 g.rect(inner, color);
                 g.pattern(ui::Pattern::Stripes, inner, theme::PAPER.alpha(0.16));
-                let s = inner.h - 44.0;
-                let sticker = Rect::new(inner.x + 22.0, inner.y + 20.0, s, s);
-                ui::card_with(g, sticker, 12.0, theme::INK, theme::BORDER, 4.0);
+                let s = inner.h - 32.0;
+                let sticker = Rect::new((inner.center_x() - s * 0.5).round(), inner.y + 14.0, s, s);
+                ui::card_with(g, sticker, 12.0, theme::INK, theme::BORDER, 5.0);
                 let img = sticker.inset(theme::BORDER);
                 g.image_cover(tex, img, Color::hex(0xFFFFFF));
                 g.round_corners(img, 9.0, theme::INK);
-                let tx = sticker.right() + 22.0;
-                let px = 34.0;
-                let lines = g.wrap(FontId::Display, px, &e.title, inner.right() - tx - 18.0, 3);
-                let mut cy = inner.center_y() - (lines.len() as f32 - 1.0) * px * 0.52;
-                for l in &lines {
-                    ui::shadow_text(g, FontId::Display, px, tx, cy, theme::PAPER, l);
-                    cy += px * 1.04;
-                }
             }
             None => ui::generated_cover(g, inner, &e.title, color, true),
         }
@@ -679,7 +711,7 @@ impl ExploreScreen {
         } else {
             let big = size.is_some_and(|s| s > 20 * 1024 * 1024);
             let several = probe.map_or(0, |p| p.files);
-            let text = if big {
+            let text = if big && catalog::tested(&e.slug).is_none() {
                 "Large game: it may not fit in the Vita's memory".to_owned()
             } else if several > 1 {
                 format!("Has {several} Flash files: only one is downloaded")
@@ -699,6 +731,16 @@ impl ExploreScreen {
         }
         g.icon(Icon::Clock, DETAIL.x - 2.0, y - 8.0, 16.0, theme::ON_BLUE_DIM);
         g.text_mid(FontId::Bold, 14.0, DETAIL.x + 20.0, y, theme::ON_BLUE_DIM, &added);
+        if let Some(t) = catalog::tested(&e.slug) {
+            y += 26.0;
+            let (color, text) = match t {
+                Tested::Full => (theme::MINT, "Tested: runs at full speed on the Vita"),
+                Tested::Nearly => (theme::SUN, "Tested: runs close to full speed on the Vita"),
+                Tested::Slow => (theme::TOMATO, "Tested: runs slowly on the Vita"),
+            };
+            g.circle(DETAIL.x + 6.0, y, 5.0, color);
+            g.text_mid(FontId::Bold, 14.0, DETAIL.x + 20.0, y, theme::PAPER, text);
+        }
         hint
     }
 }

@@ -37,7 +37,7 @@ use sdl2::event::Event;
 
 use keyscan::GameKeys;
 use config::{Settings, Sort};
-use input::{Input, InputEvent};
+use input::{Btn, Input, InputEvent};
 use library::Library;
 use platform::{SCREEN_H, SCREEN_W};
 use fetcher::Fetcher;
@@ -50,7 +50,7 @@ use screens::pause::{PauseAction, PauseMenu};
 use screens::settings::{SettingsResult, SettingsScreen};
 use session::{Session, Signal};
 use thumbs::ThumbKind;
-use ui::{Gfx, Toast};
+use ui::{Gfx, Toast, Tone};
 use worker::{Done, Job, Worker};
 
 #[cfg(target_os = "vita")]
@@ -647,7 +647,7 @@ impl App {
         for done in net {
             let downloaded = matches!(&done, fetcher::Done::Downloaded { result: Ok(_), .. });
             if let Some(msg) = self.explore.on_result(done, &self.gfx, &self.lib) {
-                self.toast = Some(Toast::lasting(msg, 3000));
+                self.toast = Some(msg);
             }
             if downloaded {
                 self.rescan_library();
@@ -700,7 +700,7 @@ impl App {
         self.lib_screen.invalidate_profile(key);
         let changed = !self.settings.has_profile(key) && keys.suggest(&mut self.settings.default_profile.clone());
         if changed && matches!(self.mode, Mode::Loading(_) | Mode::Playing) {
-            self.toast = Some(Toast::lasting("Buttons set to the keys this game uses", 6000));
+            self.toast = Some(self.keys_toast(key, &keys));
         }
         if let Some(Modal::Settings { screen, key: Some(k), original, .. }) = &mut self.modal
             && k == key
@@ -713,6 +713,23 @@ impl App {
         }
     }
 
+    /// Which button sends which of the game's keys, for a game that starts with
+    /// buttons of its own.
+    fn keys_toast(&self, key: &str, keys: &GameKeys) -> Toast {
+        let profile = self.settings.load_profile(key);
+        let used = keys.all();
+        let shown = Btn::ALL
+            .into_iter()
+            .filter(|b| !matches!(b, Btn::Up | Btn::Down | Btn::Left | Btn::Right))
+            .filter_map(|b| match profile.action(b) {
+                config::Action::Key(k) if used.contains(&k) => Some((b, keys::cap_name(k))),
+                _ => None,
+            })
+            .take(5)
+            .collect();
+        Toast::new(Tone::Info, "Buttons set for this game").keys(shown)
+    }
+
     /// Shows what a game's home screen bubble will look like, to add it.
     fn open_bubble(&mut self, index: usize) {
         let Some(game) = self.lib.games.get(index) else { return };
@@ -721,7 +738,7 @@ impl App {
         let cover = thumbs::load(&key).map(|(img, _)| img);
         match bubble::render(&mut self.gfx, &self.gl, cover.as_ref(), &title, placeholder) {
             Some(pictures) => self.modal = Some(Modal::Bubble(BubblePrompt::new(&self.gfx, key, title, pictures, bubble::size_estimate()))),
-            None => self.toast = Some(Toast::new("Couldn't draw the bubble's pictures")),
+            None => self.toast = Some(Toast::new(Tone::Problem, "Couldn't draw the bubble's pictures")),
         }
         self.input.clear_events();
     }
@@ -736,7 +753,7 @@ impl App {
             Ok(f) => f,
             Err(e) => {
                 tracing::warn!("bubble for {}: {e}", prompt.key);
-                self.toast = Some(Toast::lasting(format!("Couldn't add the bubble: {e}"), 6000));
+                self.toast = Some(Toast::new(Tone::Problem, "Couldn't add the bubble").body(e.to_string()));
                 return;
             }
         };
@@ -762,7 +779,7 @@ impl App {
             Ok(vpk) => self.show_saved_bubble(prompt, &vpk),
             Err(e) => {
                 tracing::warn!("bubble for {}: {e}", prompt.key);
-                self.toast = Some(Toast::lasting(format!("Couldn't add the bubble: {e}"), 6000));
+                self.toast = Some(Toast::new(Tone::Problem, "Couldn't add the bubble").body(e.to_string()));
             }
         }
     }
@@ -772,7 +789,7 @@ impl App {
         tracing::info!("bubble saved to {}", vpk.display());
         let shown = vpk.to_string_lossy().into_owned();
         if self.settings.hide_bubble_help {
-            self.toast = Some(Toast::lasting(format!("Saved {shown}; install it with VitaShell"), 6000));
+            self.toast = Some(Toast::new(Tone::Done, "Bubble saved").body(format!("Install {shown} with VitaShell")));
         } else {
             prompt.stage = BubbleStage::Saved { path: shown, denied: self.settings.bubble_install_denied };
             self.modal = Some(Modal::Bubble(prompt));
@@ -787,7 +804,7 @@ impl App {
         let failure = match done.outcome {
             bubble::Outcome::Done => {
                 bubble::clean_stage();
-                self.toast = Some(Toast::lasting(format!("{} is on the home screen", done.title), 5000));
+                self.toast = Some(Toast::new(Tone::Done, format!("{} is on the home screen", done.title)));
                 return;
             }
             bubble::Outcome::Denied => {
@@ -805,7 +822,7 @@ impl App {
             Err(e) => tracing::warn!("bubble for {}: no VPK either: {e}", done.game_key),
         }
         if let Some(code) = failure {
-            self.toast = Some(Toast::lasting(format!("The system wouldn't install it ({code})"), 6000));
+            self.toast = Some(Toast::new(Tone::Problem, "The bubble wasn't installed").body(format!("The system refused it ({code})")));
         }
     }
 
@@ -825,7 +842,7 @@ impl App {
             None => {
                 let shown = candidates.last().map(String::as_str).unwrap_or(param);
                 tracing::warn!("No game at {shown}");
-                self.toast = Some(Toast::lasting(format!("Couldn't find {shown}"), 8000));
+                self.toast = Some(Toast::new(Tone::Problem, "This bubble's game is gone").body(format!("Nothing at {shown}. Put the file back, or add the bubble again")));
             }
         }
     }
@@ -911,7 +928,14 @@ impl App {
         // From a bubble too: show the library and say why, don't just vanish.
         self.standalone = false;
         self.quit_to_library();
-        self.toast = Some(Toast::lasting(format!("{name} stopped: {}", crash_message()), 8000));
+        self.toast = Some(crash_toast(&name, &crash_message()));
+    }
+
+    /// Remembers how fast the game ran, for the library.
+    fn note_speed(&mut self) {
+        if let Some((key, speed)) = self.session.as_ref().and_then(|s| Some((s.key.clone(), s.speed()?))) {
+            self.lib.update(&key, |db| db.speed = Some(speed));
+        }
     }
 
     fn quit_to_library(&mut self) {
@@ -919,6 +943,7 @@ impl App {
             self.input.quit = true;
             return;
         }
+        self.note_speed();
         let key = self.session.as_ref().map(|s| s.key.clone());
         self.session = None;
         give_back_memory();
@@ -1022,10 +1047,10 @@ impl App {
         let missing = session.take_missing();
         if !missing.is_empty() {
             tracing::warn!("{} asked for missing files: {missing:?}", session.key);
-            self.toast = Some(Toast::lasting(
-                format!("Missing {} \u{2014} copy it next to this game", missing.join(", ")),
-                6000,
-            ));
+            self.toast = Some(
+                Toast::new(Tone::Warning, format!("This game also needs {}", missing.join(", ")))
+                    .body("Copy it into the games folder, next to the game"),
+            );
         }
 
         let toast = self.toast.as_ref().is_some_and(|t| t.alive());
@@ -1130,14 +1155,14 @@ impl App {
                     SettingsResult::RefreshCatalog => {
                         let fetcher = self.fetcher.get_or_insert_with(Fetcher::spawn);
                         self.explore.refresh(fetcher);
-                        self.toast = Some(Toast::new("Refreshing the Explore catalog\u{2026}"));
+                        self.toast = Some(Toast::new(Tone::Info, "Refreshing the Explore catalog\u{2026}"));
                         self.modal = Some(Modal::Settings { screen, key, original, from_pause });
                     }
                     SettingsResult::MakeDefault => {
                         self.settings.default_profile = screen.profile.clone();
                         self.settings.save();
                         self.lib_screen.invalidate_all_profiles();
-                        self.toast = Some(Toast::new("Saved as the default for new games"));
+                        self.toast = Some(Toast::new(Tone::Done, "New games will start with these settings"));
                         self.modal = Some(Modal::Settings { screen, key, original, from_pause });
                     }
                     _ => self.modal = Some(Modal::Settings { screen, key, original, from_pause }),
@@ -1148,13 +1173,13 @@ impl App {
                 BubbleAction::Retry => {
                     self.settings.bubble_install_denied = false;
                     self.settings.save();
-                    self.toast = Some(Toast::lasting("OK: add the bubble again from Options", 4000));
+                    self.toast = Some(Toast::new(Tone::Info, "Now add the bubble again from Options"));
                     self.input.clear_events();
                 }
                 BubbleAction::HideHelp => {
                     self.settings.hide_bubble_help = true;
                     self.settings.save();
-                    self.toast = Some(Toast::new("OK, next time it just says where the file went"));
+                    self.toast = Some(Toast::new(Tone::Done, "Next time it just says where the file went"));
                     self.input.clear_events();
                 }
                 BubbleAction::Add | BubbleAction::None => {
@@ -1303,7 +1328,7 @@ impl App {
                         self.lib_screen.select(i, &self.lib);
                         self.start_game(i);
                     }
-                    None => self.toast = Some(Toast::new("This game isn't in the games folder any more")),
+                    None => self.toast = Some(Toast::new(Tone::Problem, "This game isn't in the games folder any more")),
                 }
             }
         }
@@ -1323,9 +1348,9 @@ impl App {
                             Some(img) => {
                                 s.auto_cover_taken = true;
                                 self.worker.submit(Job::SaveScreenshot { key: s.key.clone(), img });
-                                self.toast = Some(Toast::new("Cover image updated"));
+                                self.toast = Some(Toast::new(Tone::Done, "This is the game's cover now"));
                             }
-                            None => self.toast = Some(Toast::new("That screen is blank; try another")),
+                            None => self.toast = Some(Toast::new(Tone::Warning, "That screen is blank").body("Try again when there's something to see")),
                         }
                     }
                 }
@@ -1360,6 +1385,17 @@ impl App {
 }
 
 /// What the last panic said, for the player.
+/// Says why a game ended, and what may help.
+fn crash_toast(name: &str, why: &str) -> Toast {
+    let help = if why.contains("memory") {
+        "It needs more memory than the Vita has. Closing and opening RuffleVita first may help"
+    } else {
+        "Your saves are kept. ux0:data/rufflevita/log.txt tells more, if you want to report it"
+    };
+    let why = if why.contains("memory") { "ran out of memory" } else { "stopped working" };
+    Toast::new(Tone::Problem, format!("{name} {why}")).body(help)
+}
+
 pub(crate) fn crash_message() -> String {
     let message = LAST_PANIC.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
     let message = message.lines().next().unwrap_or("").trim();

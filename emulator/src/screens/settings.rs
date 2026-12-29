@@ -2,12 +2,13 @@
 //! launcher's own (General). Used from the library, Explore (General only)
 //! and the in-game pause menu (where changes apply live).
 
-use crate::config::{Action, PhysicsMode, Profile, Quality, ScaleMode, StickMode};
+use crate::config::{Action, Corner, FpsView, PhysicsMode, Profile, Quality, ScaleMode, StickMode};
 use crate::input::{Btn, InputEvent, Panel, TouchPhase};
 use crate::keys;
 use crate::keyscan::{Sender, senders};
 use crate::platform::{SCREEN_H, SCREEN_W};
 use crate::screens::keypicker::{KeyPicker, PickResult};
+use crate::ui::vita::{self, Part};
 use crate::ui::{self, FontId, Gfx, Icon, Rect, theme};
 
 pub enum SettingsResult {
@@ -56,6 +57,7 @@ enum Row {
     Physics,
     Jit,
     ShowFps,
+    FpsCorner,
     CursorSpeed,
     RearTouch,
     VSync,
@@ -69,6 +71,43 @@ const PANEL: Rect = Rect::new(96.0, 28.0, 768.0, 462.0);
 const LIST_TOP: f32 = PANEL.y + 112.0;
 const LIST_H: f32 = PANEL.h - 124.0;
 const ROW_H: f32 = 42.0;
+
+/// The controls as they lie on the console: the left hand's, the right hand's.
+const LEFT_HAND: [Row; 7] = [
+    Row::Button(Btn::L),
+    Row::Button(Btn::Up),
+    Row::Button(Btn::Down),
+    Row::Button(Btn::Left),
+    Row::Button(Btn::Right),
+    Row::LeftStick,
+    Row::Button(Btn::Select),
+];
+const RIGHT_HAND: [Row; 7] = [
+    Row::Button(Btn::R),
+    Row::Button(Btn::Triangle),
+    Row::Button(Btn::Circle),
+    Row::Button(Btn::Cross),
+    Row::Button(Btn::Square),
+    Row::RightStick,
+    Row::Button(Btn::Start),
+];
+const PER_HAND: usize = LEFT_HAND.len();
+/// The row after both hands': "Reset".
+const RESET: usize = PER_HAND * 2;
+const CONTROL_H: f32 = 46.0;
+const CONTROL_W: f32 = 222.0;
+
+/// Where a row of the controls tab is.
+fn control_rect(i: usize) -> Rect {
+    let top = LIST_TOP + 6.0;
+    match i {
+        RESET => Rect::new(PANEL.center_x() - 90.0, top + 6.0 * CONTROL_H + 2.0, 180.0, 38.0),
+        _ => {
+            let x = if i < PER_HAND { PANEL.x + 18.0 } else { PANEL.right() - 18.0 - CONTROL_W };
+            Rect::new(x, top + (i % PER_HAND) as f32 * CONTROL_H, CONTROL_W, 40.0)
+        }
+    }
+}
 
 pub struct SettingsScreen {
     /// The game whose settings these are; `None` for General alone.
@@ -134,9 +173,8 @@ impl SettingsScreen {
     fn rows(&self) -> Vec<Row> {
         match self.tab {
             Tab::Controls => {
-                let mut v: Vec<Row> = Btn::ALL.iter().map(|b| Row::Button(*b)).collect();
-                v.insert(4, Row::LeftStick);
-                v.insert(5, Row::RightStick);
+                let mut v = LEFT_HAND.to_vec();
+                v.extend(RIGHT_HAND);
                 v.push(Row::ResetControls);
                 v
             }
@@ -147,6 +185,7 @@ impl SettingsScreen {
                 Row::Physics,
                 Row::Jit,
                 Row::ShowFps,
+                Row::FpsCorner,
                 Row::CursorSpeed,
                 Row::RearTouch,
                 Row::MakeDefault,
@@ -189,7 +228,8 @@ impl SettingsScreen {
             Row::Quality => p.quality = step(&Quality::ALL, p.quality, dir),
             Row::Physics => p.physics = step(&PhysicsMode::ALL, p.physics, dir),
             Row::Jit => p.jit = !p.jit,
-            Row::ShowFps => p.show_fps = !p.show_fps,
+            Row::ShowFps => p.show_fps = step(&FpsView::ALL, p.show_fps, dir),
+            Row::FpsCorner => p.fps_corner = step(&Corner::ALL, p.fps_corner, dir),
             Row::RearTouch => p.rear_touch = !p.rear_touch,
             Row::VSync => self.vsync = !self.vsync,
             Row::DarkMode => {
@@ -233,6 +273,21 @@ impl SettingsScreen {
         }
     }
 
+    fn move_on_controls(&mut self, b: Btn) {
+        let (hand, row) = (self.cursor / PER_HAND, self.cursor % PER_HAND);
+        self.cursor = match (b, self.cursor) {
+            (Btn::Up, RESET) => PER_HAND - 1,
+            (Btn::Down, RESET) => 0,
+            (Btn::Left, RESET) => PER_HAND - 1,
+            (Btn::Right, RESET) => RESET - 1,
+            (Btn::Up, _) if row == 0 => RESET,
+            (Btn::Down, _) if row == PER_HAND - 1 => RESET,
+            (Btn::Up, i) => i - 1,
+            (Btn::Down, i) => i + 1,
+            _ => (1 - hand) * PER_HAND + row,
+        };
+    }
+
     pub fn update(&mut self, events: &[InputEvent], dt: f32) -> SettingsResult {
         if let Some(picker) = &mut self.picker {
             match picker.update(events) {
@@ -268,10 +323,15 @@ impl SettingsScreen {
         }
 
         let rows = self.rows();
+        let on_controls = self.tab == Tab::Controls;
         let mut result = SettingsResult::None;
         for ev in events {
             let r = match ev {
                 InputEvent::Button(b, true) => match b {
+                    Btn::Up | Btn::Down | Btn::Left | Btn::Right if on_controls => {
+                        self.move_on_controls(*b);
+                        SettingsResult::None
+                    }
                     Btn::Up => {
                         self.cursor = (self.cursor + rows.len() - 1) % rows.len();
                         SettingsResult::None
@@ -294,6 +354,9 @@ impl SettingsScreen {
                 },
                 InputEvent::Touch(t) if t.panel == Panel::Front => {
                     let row_at = |y: f32, scroll: f32| -> Option<usize> {
+                        if on_controls {
+                            return (0..rows.len()).find(|i| control_rect(*i).contains(t.x, y));
+                        }
                         if y < LIST_TOP || y >= LIST_TOP + LIST_H {
                             return None;
                         }
@@ -366,7 +429,8 @@ impl SettingsScreen {
             Row::Quality => (p.quality.label().into(), true),
             Row::Physics => (p.physics.label().into(), true),
             Row::Jit => (on_off(p.jit), true),
-            Row::ShowFps => (on_off(p.show_fps), true),
+            Row::ShowFps => (p.show_fps.label().into(), true),
+            Row::FpsCorner => (p.fps_corner.label().into(), true),
             Row::RearTouch => (on_off(p.rear_touch), true),
             Row::VSync => (on_off(self.vsync), true),
             Row::DarkMode => (on_off(self.dark_mode), true),
@@ -387,7 +451,8 @@ impl SettingsScreen {
             Row::Quality => ("Render quality", Some("Low turns off bitmap smoothing")),
             Row::Physics => ("Physics speed", Some("Fast speeds up physics-heavy games; a little looser")),
             Row::Jit => ("AS3 compiler (experimental)", Some("Runs AS3 code faster; applies from the next start")),
-            Row::ShowFps => ("Show FPS counter", None),
+            Row::ShowFps => ("Speed display", Some("How fast the game runs, of the speed it was made for")),
+            Row::FpsCorner => ("Speed display corner", Some("Move it off the score")),
             Row::CursorSpeed => ("Stick cursor speed", None),
             Row::RearTouch => ("Rear touchpad as trackpad", Some("Drag to move the cursor, tap to click")),
             Row::VSync => ("V-Sync (all games)", Some("Off can raise FPS but may tear")),
@@ -418,6 +483,156 @@ impl SettingsScreen {
 
         // Rows.
         let rows = self.rows();
+        if self.tab == Tab::Controls {
+            self.draw_controls(g, &rows);
+        } else {
+            self.draw_list(g, &rows);
+        }
+
+        let action = match rows.get(self.cursor) {
+            Some(Row::Button(_) | Row::GameKey(_)) => "Change",
+            Some(Row::ResetControls) => "Reset",
+            Some(Row::MakeDefault) => "Apply",
+            Some(Row::RefreshCatalog) => "Refresh",
+            Some(Row::AddBubble) => "Add",
+            _ => "Next",
+        };
+        if let Some(key) = self.binding {
+            let r = Rect::new(SCREEN_W as f32 * 0.5 - 230.0, SCREEN_H as f32 * 0.5 - 66.0, 460.0, 132.0);
+            g.rect(Rect::new(0.0, 0.0, SCREEN_W as f32, SCREEN_H as f32), theme::INK.alpha(0.55));
+            ui::card(g, r, theme::RADIUS + 2.0, theme::PAPER);
+            let text = format!("Press the button for {}", keys::display_name(key));
+            g.text_mid_center(FontId::Display, 24.0, r.center_x(), r.center_y() - 16.0, theme::INK, &text);
+            g.text_mid_center(FontId::Regular, 15.0, r.center_x(), r.center_y() + 24.0, theme::MUTED, "Touch the screen to cancel");
+            return;
+        }
+        match &self.picker {
+            Some(p) => p.draw(g),
+            None if self.tabs.len() > 1 => {
+                ui::footer(g, &[(Btn::R, "Tab"), (Btn::Circle, "Done"), (Btn::Cross, action)]);
+            }
+            None => {
+                ui::footer(g, &[(Btn::Circle, "Done"), (Btn::Cross, action)]);
+            }
+        }
+    }
+
+    /// The controls laid out around a drawing of the console.
+    fn draw_controls(&self, g: &mut Gfx, rows: &[Row]) {
+        for (i, row) in rows.iter().enumerate() {
+            let r = control_rect(i);
+            let selected = i == self.cursor;
+            let ink = if selected { theme::ON_ACCENT } else { theme::INK };
+            if selected {
+                g.rounded_outline(r, 11.0, theme::BORDER, theme::INK, theme::SUN);
+            }
+            let left = i < PER_HAND;
+            let cy = r.center_y();
+            // The button at the outer edge, what it sends next to it.
+            let edge = |w: f32| if left { r.x + 10.0 + w * 0.5 } else { r.right() - 10.0 - w * 0.5 };
+            match row {
+                Row::Button(b) => {
+                    let gw = ui::button_glyph_width(g, *b, 26.0);
+                    ui::button_glyph(g, *b, edge(gw), cy, 26.0);
+                    let action = self.profile.action(*b);
+                    let x = r.x + 10.0 + gw.max(28.0) + 10.0;
+                    match action {
+                        Action::Key(k) => {
+                            let cap = keys::cap_name(k);
+                            let x = if left { x } else { r.right() - 20.0 - gw.max(28.0) - ui::keycap_width(g, &cap) };
+                            ui::keycap(g, x, cy, &cap, theme::PAPER);
+                        }
+                        _ => {
+                            let color = if action == Action::None && !selected { theme::FAINT } else { ink };
+                            let text = if action == Action::None { "Nothing".to_owned() } else { action.label() };
+                            if left {
+                                g.text_mid(FontId::Bold, 15.0, x, cy, color, &text);
+                            } else {
+                                g.text_mid_right(FontId::Bold, 15.0, r.right() - 20.0 - gw.max(28.0), cy, color, &text);
+                            }
+                        }
+                    }
+                }
+                Row::LeftStick | Row::RightStick => {
+                    g.icon(Icon::Stick, edge(26.0) - 13.0, cy - 13.0, 26.0, ink);
+                    let mode = if left { self.profile.left_stick } else { self.profile.right_stick };
+                    let color = if mode == StickMode::Off && !selected { theme::FAINT } else { ink };
+                    if left {
+                        g.text_mid(FontId::Bold, 15.0, r.x + 48.0, cy, color, mode.label());
+                    } else {
+                        g.text_mid_right(FontId::Bold, 15.0, r.right() - 48.0, cy, color, mode.label());
+                    }
+                }
+                _ => {
+                    if !selected {
+                        g.rounded_outline(r, 11.0, 2.0, theme::INK, theme::PAPER_DIM);
+                    }
+                    let (label, w) = ("Reset controls", g.measure(FontId::Bold, 15.0, "Reset controls"));
+                    let x = r.center_x() - (w + 26.0) * 0.5;
+                    g.icon(Icon::Refresh, x, cy - 9.0, 18.0, ink);
+                    g.text_mid(FontId::Bold, 15.0, x + 26.0, cy, ink, label);
+                }
+            }
+        }
+
+        let (w, x) = (250.0, PANEL.center_x() - 125.0);
+        let y = LIST_TOP + 16.0;
+        let marked = match rows.get(self.cursor) {
+            Some(Row::Button(b)) => Some(Part::Button(*b)),
+            Some(Row::LeftStick) => Some(Part::LeftStick),
+            Some(Row::RightStick) => Some(Part::RightStick),
+            _ => None,
+        };
+        vita::draw(g, x, y, w, marked);
+
+        // The keys the game uses, those without a button in red.
+        if self.keys.is_empty() {
+            return;
+        }
+        // Most games that take the arrows and WASD take either.
+        let has = |names: [&str; 4]| names.iter().all(|n| !senders(&self.profile, keys::key(n)).is_empty());
+        let moves = has(["Up", "Down", "Left", "Right"]) || has(["W", "A", "S", "D"]);
+        let no_button = |k: u16| {
+            let is_move = ["Up", "Down", "Left", "Right", "W", "A", "S", "D"].contains(&keys::get(k).id);
+            senders(&self.profile, k).is_empty() && !(moves && is_move)
+        };
+        let missing = self.keys.iter().filter(|k| no_button(**k)).count();
+        let mut cy = y + w / vita::ASPECT + 34.0;
+        let title = match missing {
+            0 => "Every key of this game has a button",
+            1 => "One key of this game has no button",
+            _ => "Some keys of this game have no button",
+        };
+        g.text_mid_center(FontId::Bold, 13.5, PANEL.center_x(), cy, theme::MUTED, title);
+        cy += 28.0;
+        // Those first, in centred lines.
+        let mut order: Vec<u16> = self.keys.clone();
+        order.sort_by_key(|k| !no_button(*k));
+        let caps: Vec<(String, bool, f32)> = order
+            .iter()
+            .map(|k| {
+                let cap = keys::cap_name(*k);
+                let w = ui::keycap_width(g, &cap);
+                (cap, no_button(*k), w)
+            })
+            .collect();
+        let (mut i, max_w) = (0, w + 8.0);
+        for _ in 0..3 {
+            let mut line_w = 0.0;
+            let start = i;
+            while i < caps.len() && line_w + caps[i].2 <= max_w {
+                line_w += caps[i].2 + 6.0;
+                i += 1;
+            }
+            let mut x = PANEL.center_x() - (line_w - 6.0) * 0.5;
+            for (cap, missing, _) in &caps[start..i] {
+                x += ui::keycap(g, x, cy, cap, if *missing { theme::TOMATO } else { theme::PAPER_DIM }) + 6.0;
+            }
+            cy += 31.0;
+        }
+    }
+
+    fn draw_list(&self, g: &mut Gfx, rows: &[Row]) {
         let list = Rect::new(PANEL.x + 16.0, LIST_TOP, PANEL.w - 32.0, LIST_H);
         g.push_clip(list);
         for (i, row) in rows.iter().enumerate() {
@@ -508,32 +723,5 @@ impl SettingsScreen {
         }
         g.pop_clip();
         crate::screens::scrollbar(g, list, self.scroll, rows.len() as f32 * ROW_H);
-
-        let action = match rows.get(self.cursor) {
-            Some(Row::Button(_) | Row::GameKey(_)) => "Change",
-            Some(Row::ResetControls) => "Reset",
-            Some(Row::MakeDefault) => "Apply",
-            Some(Row::RefreshCatalog) => "Refresh",
-            Some(Row::AddBubble) => "Add",
-            _ => "Toggle",
-        };
-        if let Some(key) = self.binding {
-            let r = Rect::new(SCREEN_W as f32 * 0.5 - 230.0, SCREEN_H as f32 * 0.5 - 66.0, 460.0, 132.0);
-            g.rect(Rect::new(0.0, 0.0, SCREEN_W as f32, SCREEN_H as f32), theme::INK.alpha(0.55));
-            ui::card(g, r, theme::RADIUS + 2.0, theme::PAPER);
-            let text = format!("Press the button for {}", keys::display_name(key));
-            g.text_mid_center(FontId::Display, 24.0, r.center_x(), r.center_y() - 16.0, theme::INK, &text);
-            g.text_mid_center(FontId::Regular, 15.0, r.center_x(), r.center_y() + 24.0, theme::MUTED, "Touch the screen to cancel");
-            return;
-        }
-        match &self.picker {
-            Some(p) => p.draw(g),
-            None if self.tabs.len() > 1 => {
-                ui::footer(g, &[(Btn::R, "Tab"), (Btn::Circle, "Done"), (Btn::Cross, action)]);
-            }
-            None => {
-                ui::footer(g, &[(Btn::Circle, "Done"), (Btn::Cross, action)]);
-            }
-        }
     }
 }

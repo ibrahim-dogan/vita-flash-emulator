@@ -3,8 +3,9 @@
 
 use std::collections::HashMap;
 
-use crate::config::{Settings, Sort};
+use crate::config::{Action, Profile, Settings, Sort, StickMode};
 use crate::input::{Btn, InputEvent, TouchPhase};
+use crate::keys;
 use crate::library::{Game, Library};
 use crate::platform;
 use crate::screens::{self, Tab, ThumbCache};
@@ -44,8 +45,8 @@ pub struct LibraryScreen {
     tab_rects: Vec<Rect>,
     /// Keeps animating (and redrawing) until things settle.
     settled: bool,
-    /// Controls summary per game; profiles live on disk, so don't re-read per frame.
-    summaries: HashMap<String, String>,
+    /// The games' profiles; they live on disk, so don't re-read per frame.
+    profiles: HashMap<String, Profile>,
 }
 
 impl LibraryScreen {
@@ -58,7 +59,7 @@ impl LibraryScreen {
             footer_targets: Vec::new(),
             tab_rects: Vec::new(),
             settled: false,
-            summaries: HashMap::new(),
+            profiles: HashMap::new(),
         }
     }
 
@@ -88,11 +89,11 @@ impl LibraryScreen {
 
     /// Call after a game's profile changed on disk.
     pub fn invalidate_profile(&mut self, key: &str) {
-        self.summaries.remove(key);
+        self.profiles.remove(key);
     }
 
     pub fn invalidate_all_profiles(&mut self) {
-        self.summaries.clear();
+        self.profiles.clear();
     }
 
     pub fn animating(&self) -> bool {
@@ -225,11 +226,8 @@ impl LibraryScreen {
         // ---- details
         let game = &lib.games[self.selected];
         thumbs.want(&game.key, lib, worker);
-        let summary = self
-            .summaries
-            .entry(game.key.clone())
-            .or_insert_with(|| settings.load_profile(&game.key).summary());
-        draw_details(g, game, summary, thumbs);
+        let profile = self.profiles.entry(game.key.clone()).or_insert_with(|| settings.load_profile(&game.key));
+        draw_details(g, game, profile, thumbs);
 
         let sort_label = match settings.sort {
             Sort::Recent => "Sort: Recent",
@@ -281,7 +279,7 @@ fn draw_row(g: &mut Gfx, game: &Game, r: Rect, selected: bool, thumbs: &ThumbCac
     let max_w = r.right() - tx - 12.0;
     let title = g.ellipsize(FontId::Bold, 16.5, game.title(), max_w);
     let ink = if selected { theme::ON_ACCENT } else { theme::INK };
-        g.text_mid(FontId::Bold, 16.5, tx, r.y + r.h * 0.36, ink, &title);
+    g.text_mid(FontId::Bold, 16.5, tx, r.y + r.h * 0.36, ink, &title);
 
     let mut sub = Vec::new();
     if let Some(info) = &game.db.info {
@@ -298,7 +296,7 @@ fn draw_row(g: &mut Gfx, game: &Game, r: Rect, selected: bool, thumbs: &ThumbCac
     g.text_mid(FontId::Regular, 13.0, tx, r.y + r.h * 0.7, sub_color, &sub);
 }
 
-fn draw_details(g: &mut Gfx, game: &Game, summary: &str, thumbs: &ThumbCache) {
+fn draw_details(g: &mut Gfx, game: &Game, profile: &Profile, thumbs: &ThumbCache) {
     g.rounded(PREVIEW.offset(theme::SHADOW, theme::SHADOW), theme::RADIUS + 2.0, theme::INK);
     cover(g, game, PREVIEW, theme::RADIUS + 2.0, theme::BORDER, thumbs, true);
 
@@ -338,10 +336,48 @@ fn draw_details(g: &mut Gfx, game: &Game, summary: &str, thumbs: &ThumbCache) {
     };
     g.icon(Icon::Play, DETAIL.x - 2.0, y - 8.0, 16.0, theme::ON_BLUE_DIM);
     g.text_mid(FontId::Bold, 14.5, DETAIL.x + 20.0, y, theme::PAPER, &played);
-    y += 26.0;
-    g.icon(Icon::Keyboard, DETAIL.x - 2.0, y - 8.0, 16.0, theme::ON_BLUE_DIM);
-    let summary = g.ellipsize(FontId::Bold, 14.5, summary, DETAIL.w - 24.0);
-    g.text_mid(FontId::Bold, 14.5, DETAIL.x + 20.0, y, theme::PAPER, &summary);
+    if let Some(speed) = game.db.speed {
+        y += 24.0;
+        let (color, text) = match speed {
+            s if s >= 0.93 => (theme::MINT, "Ran at full speed".to_owned()),
+            s if s >= 0.7 => (theme::SUN, format!("Ran at {:.0}% of its speed", s * 100.0)),
+            s => (theme::TOMATO, format!("Ran at {:.0}% of its speed", s * 100.0)),
+        };
+        g.circle(DETAIL.x + 6.0, y, 5.0, color);
+        g.text_mid(FontId::Bold, 14.5, DETAIL.x + 20.0, y, theme::PAPER, &text);
+    }
+    draw_keys(g, profile, (y + 32.0).min(DETAIL.bottom() - 14.0));
+}
+
+/// What moves the player and what the face buttons send, in one line.
+fn draw_keys(g: &mut Gfx, profile: &Profile, cy: f32) {
+    let mut x = DETAIL.x;
+    let moves = match (profile.action(Btn::Up), profile.left_stick) {
+        (Action::Key(k), _) if keys::get(k).id == "W" => Some("WASD"),
+        (Action::Key(k), _) if keys::get(k).id == "Up" => Some("Arrows"),
+        (_, StickMode::Wasd) => Some("WASD"),
+        (_, StickMode::Arrows) => Some("Arrows"),
+        _ => None,
+    };
+    if let Some(moves) = moves {
+        g.circle(x + 12.0, cy, 12.0, theme::INK);
+        g.icon(Icon::DPad, x + 3.0, cy - 9.0, 18.0, theme::ON_INK_DIM);
+        x += 29.0;
+        x += ui::keycap(g, x, cy, moves, theme::PAPER) + 14.0;
+    }
+    for b in [Btn::Cross, Btn::Circle, Btn::Square, Btn::Triangle] {
+        let cap = match profile.action(b) {
+            Action::Key(k) => keys::cap_name(k),
+            Action::MouseLeft => "Click".to_owned(),
+            Action::None | Action::Menu => continue,
+        };
+        if x + 29.0 + ui::keycap_width(g, &cap) > DETAIL.right() {
+            break;
+        }
+        ui::button_glyph(g, b, x + 12.0, cy, 24.0);
+        x += 29.0;
+        x += ui::keycap(g, x, cy, &cap, theme::PAPER) + 14.0;
+    }
 }
 
 fn empty_state(g: &mut Gfx) {
