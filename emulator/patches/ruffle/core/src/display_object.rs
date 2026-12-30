@@ -423,6 +423,10 @@ pub struct DisplayObjectBase<'gc> {
     /// RuffleVita: where the content of an unchanged movie clip is.
     #[collect(require_static)]
     extent: Cell<Extent>,
+
+    /// RuffleVita: the bounds that scripts ask for. See `KnownBounds`.
+    #[collect(require_static)]
+    known_bounds: Cell<Option<KnownBounds>>,
 }
 
 thread_local! {
@@ -431,6 +435,21 @@ thread_local! {
     /// objects.
     pub static PENDING_REMOVALS: Cell<usize> = const { Cell::new(0) };
 }
+
+/// RuffleVita: the last answer of `bounds` or `local_bounds` for a movie clip.
+/// Bloons Tower Defense 5 asks for the height of its whole map in each frame,
+/// which took a third of the time. When the answer has been the same for a few
+/// times, everything in the clip gets the flag `BOUNDS_WATCHED`, and tells about
+/// changes. An object without the flag has none with watched bounds above it.
+#[derive(Clone, Copy, Debug)]
+struct KnownBounds {
+    matrix: Matrix,
+    bounds: Rectangle<Twips>,
+    /// How often it was the same, up to `WATCH_AFTER`: then it's `watched`.
+    times: u8,
+}
+
+const WATCH_AFTER: u8 = 3;
 
 /// RuffleVita: what is known about where a movie clip draws, in its own
 /// coordinates. A level of Koopa's Revenge 2 has a thousand objects, of which
@@ -488,6 +507,7 @@ impl Default for DisplayObjectBase<'_> {
             next_scroll_rect: Default::default(),
             scaling_grid: Default::default(),
             extent: Default::default(),
+            known_bounds: Default::default(),
         }
     }
 }
@@ -1741,13 +1761,72 @@ pub trait TDisplayObject<'gc>:
     /// The untransformed bounding box of this object including children.
     #[no_dynamic]
     fn bounds(self) -> Rectangle<Twips> {
-        self.bounds_with_transform(&Matrix::default())
+        self.known_bounds(Matrix::default())
     }
 
     /// The local bounding box of this object including children, in its parent's coordinate system.
     #[no_dynamic]
     fn local_bounds(self) -> Rectangle<Twips> {
-        self.bounds_with_transform(&self.base().matrix())
+        self.known_bounds(self.base().matrix())
+    }
+
+    /// RuffleVita: `bounds_with_transform`, looked up if possible.
+    #[no_dynamic]
+    fn known_bounds(self, matrix: Matrix) -> Rectangle<Twips> {
+        let base = self.base();
+        if !matches!(self, DisplayObject::MovieClip(_)) || base.has_scroll_rect() || base.scroll_rect.get().is_some() {
+            return self.bounds_with_transform(&matrix);
+        }
+        let known = base.known_bounds.get().filter(|known| known.matrix == matrix);
+        if let Some(known) = known.filter(|known| known.times == WATCH_AFTER) {
+            debug_assert_eq!(known.bounds, self.bounds_with_transform(&matrix), "{self:?}");
+            return known.bounds;
+        }
+        let bounds = self.bounds_with_transform(&matrix);
+        let mut times = known.filter(|known| known.bounds == bounds).map_or(0, |known| known.times + 1);
+        if times == WATCH_AFTER && !self.watch_bounds() {
+            times = 0;
+        }
+        base.known_bounds.set(Some(KnownBounds { matrix, bounds, times }));
+        bounds
+    }
+
+    /// RuffleVita: has all in this object tell when its bounds may change.
+    /// `false` if something can't.
+    #[no_dynamic]
+    fn watch_bounds(self) -> bool {
+        let tells = matches!(
+            self,
+            DisplayObject::Graphic(_)
+                | DisplayObject::MovieClip(_)
+                | DisplayObject::Bitmap(_)
+                | DisplayObject::Text(_)
+                | DisplayObject::EditText(_)
+                | DisplayObject::Avm1Button(_)
+        );
+        // (A `scrollRect` counts from the next frame on, without a word.)
+        let base = self.base();
+        if !tells || base.has_scroll_rect() || base.scroll_rect.get().is_some() {
+            return false;
+        }
+        // From the outside in, so that there's nobody watched below others who
+        // aren't, should this fail.
+        base.set_flag(DisplayObjectFlags::BOUNDS_WATCHED, true);
+        self.as_container().is_none_or(|container| container.iter_render_list().all(|child| child.watch_bounds()))
+    }
+
+    /// RuffleVita: the bounds of this object may have changed.
+    #[no_dynamic]
+    fn tell_bounds(self) {
+        let mut object = Some(self);
+        while let Some(o) = object {
+            o.base().known_bounds.set(None);
+            if !o.base().contains_flag(DisplayObjectFlags::BOUNDS_WATCHED) {
+                break;
+            }
+            o.base().set_flag(DisplayObjectFlags::BOUNDS_WATCHED, false);
+            object = o.parent();
+        }
     }
 
     /// RuffleVita: asks for what the next frame needs of this object.
@@ -3300,10 +3379,17 @@ pub trait TDisplayObject<'gc>:
     /// If this object or any ancestor is marked as cacheAsBitmap, it will invalidate that cache.
     #[no_dynamic]
     fn invalidate_cached_bitmap(self) {
+        self.tell_bounds();
+        self.invalidate_picture();
+    }
+
+    /// RuffleVita: `invalidate_cached_bitmap` if the bounds are still the same.
+    #[no_dynamic]
+    fn invalidate_picture(self) {
         if self.base().invalidate_cached_bitmap() {
             // Don't inform ancestors if we've already done so this frame
             if let Some(parent) = self.parent() {
-                parent.invalidate_cached_bitmap();
+                parent.invalidate_picture();
             }
         }
     }
@@ -3508,6 +3594,9 @@ bitflags! {
         /// nothing marked since the last visit. Set bottom-up by the visit,
         /// cleared up to the top by `mark_lifecycle_dirty`/`mark_enter_needed`.
         const ENTER_QUIET              = 1 << 17;
+
+        /// RuffleVita: see `KnownBounds`.
+        const BOUNDS_WATCHED           = 1 << 18;
     }
 }
 
