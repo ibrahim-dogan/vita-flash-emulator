@@ -783,6 +783,11 @@ pub fn read_object<'gc>(
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
+    // RuffleVita: called by a `readExternal`.
+    if crate::avm2::amf3::is_reading(activation, this) {
+        return crate::avm2::amf3::read_object(activation, this);
+    }
+
     if let Some(bytearray) = this.as_bytearray() {
         let bytes = bytearray
             .read_at(bytearray.bytes_available(), bytearray.position())
@@ -801,9 +806,10 @@ pub fn read_object<'gc>(
             }
             ObjectEncoding::Amf3 => {
                 let mut decoder = AMF3Decoder::default();
-                let (extra, amf) = decoder
-                    .parse_single_element(bytes)
-                    .map_err(|_| "Error: Invalid object")?;
+                let Ok((extra, amf)) = decoder.parse_single_element(bytes) else {
+                    drop(bytearray);
+                    return crate::avm2::amf3::read_object(activation, this);
+                };
                 (
                     extra.len(),
                     crate::avm2::amf::deserialize_value(activation, &amf)?,

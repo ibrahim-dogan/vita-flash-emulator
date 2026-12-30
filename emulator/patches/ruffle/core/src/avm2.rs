@@ -41,6 +41,7 @@ macro_rules! avm_debug {
 
 pub mod activation;
 mod amf;
+mod amf3;
 pub mod api_version;
 mod array;
 pub mod bytearray;
@@ -202,6 +203,9 @@ pub struct Avm2<'gc> {
     broadcast_list: FnvHashMap<AvmString<'gc>, Vec<WeakObject<'gc>>>,
 
     alias_to_class_map: FnvHashMap<AvmString<'gc>, ClassObject<'gc>>,
+
+    /// RuffleVita: of the AMF3 streams that are being read, see `amf3.rs`.
+    amf3_tables: Vec<amf3::Tables<'gc>>,
     class_to_alias_map: FnvHashMap<Class<'gc>, AvmString<'gc>>,
 
     #[collect(require_static)]
@@ -262,6 +266,7 @@ impl<'gc> Avm2<'gc> {
             broadcast_list: Default::default(),
 
             alias_to_class_map: Default::default(),
+            amf3_tables: vec![],
             class_to_alias_map: Default::default(),
 
             xml_settings: XmlSettings::new_default(),
