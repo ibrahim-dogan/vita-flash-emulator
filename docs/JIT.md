@@ -77,8 +77,7 @@ Guest instructions per frame with the first version, opt-level 3 with the AOT co
 ## Measured on a Vita (2026-12-30, 1.5.0)
 
 - Earn to Die 2, first level before the car drives: 386 ms a frame while code
-  kept its room for good, 130 ms since unused code gives it away. Driving still
-  takes over a second: the methods that run in every frame need nearly all of
-  the 4 MB by themselves, about 60 bytes for each op, so shorter code or a
-  larger area is what would help, not other rules for `make_room`.
+  kept its room for good, 130 ms since unused code gives it away. Once the car
+  drives it's about 1.2 seconds instead of 2.2, and gets slower from there.
+  Compiled or not makes little difference then; the cause isn't known yet.
 - Plazma Burst 2: 22 to 26 of 30 frames per second in the first level.

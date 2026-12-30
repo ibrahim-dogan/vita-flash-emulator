@@ -1,7 +1,8 @@
 # RuffleVita build image: VitaSDK + Rust "vita" nightly target + the native
 # graphics/audio stack (SDL2 with the vitaGL backend, vitaShaRK, vitaGL),
 # then a release build of ./emulator packaged as a VPK.
-FROM ghcr.io/vita-rust/vitasdk-rs:latest
+# Pinned to the image that the build tested on a Vita was made with.
+FROM ghcr.io/vita-rust/vitasdk-rs:latest@sha256:351f167c6c0c502baf92502b779cc4b52e9f82ac83efd172911c3ce37b3199cc
 
 RUN apk add --no-cache \
         openjdk11 \
@@ -43,9 +44,14 @@ RUN git init -q /opt/vitaShaRK && cd /opt/vitaShaRK && \
 # NO_DEBUG: drops per-call error checking/logging (a large CPU cost).
 # NO_SPLASHSCREEN: no animated vitaGL logo at boot.
 # The rest matches what ruffle4consoles was tuned and tested with.
+# rv_guard: notices failed sceGxm calls, which vitaGL ignores before it
+# writes through pointers that it never got.
+COPY docker/vitagl /opt/rv_guard
 RUN git init -q /opt/vitaGL && cd /opt/vitaGL && \
     git fetch -q --depth=1 https://github.com/Rinnegatamante/vitaGL "$VITAGL_COMMIT" && \
     git checkout -q FETCH_HEAD && \
+    cp /opt/rv_guard/* source/ && \
+    echo '#include "rv_guard.h"' >> source/shared.h && \
     make NO_SPLASHSCREEN=1 HAVE_GLSL_SUPPORT=1 NO_DEBUG=1 PRIMITIVES_SPEEDHACK=1 CIRCULAR_VERTEX_POOL=2 \
          USE_SCRATCH_MEMORY=1 HAVE_CUSTOM_HEAP=1 HAVE_PTHREAD=1 install -j"$(nproc)"
 
