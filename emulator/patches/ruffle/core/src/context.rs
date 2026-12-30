@@ -507,6 +507,13 @@ pub struct ActionQueue<'gc> {
     popped: u32,
 }
 
+/// RuffleVita: `RUFFLEVITA_QUIET=test` asks all clips that were left out, each
+/// in its turn, so that tests see whether the turns are right.
+fn always_ask_left_out() -> bool {
+    static ALWAYS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ALWAYS.get_or_init(|| std::env::var("RUFFLEVITA_QUIET").is_ok_and(|value| value == "test"))
+}
+
 impl<'gc> ActionQueue<'gc> {
     const DEFAULT_CAPACITY: usize = 32;
     const NUM_PRIORITIES: usize = 3;
@@ -537,7 +544,9 @@ impl<'gc> ActionQueue<'gc> {
 
     /// The next clip that was left out, if that was too early to say.
     fn pop_left_out(&mut self) -> Option<QueuedAction<'gc>> {
-        if self.left_out.is_empty() || self.left_out_generation == enter_frame_generation() {
+        if self.left_out.is_empty()
+            || (self.left_out_generation == enter_frame_generation() && !always_ask_left_out())
+        {
             return None;
         }
         if !self.asking {

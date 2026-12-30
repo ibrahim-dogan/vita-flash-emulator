@@ -457,6 +457,14 @@ impl<'gc> MovieClip<'gc> {
                 && !self.0.clip_event_flags.get().contains(ClipEventFlag::ENTER_FRAME)
             {
                 let name = istr!(context, "onEnterFrame");
+                #[cfg(debug_assertions)]
+                if let Some(object) = self.object1() {
+                    let filter = crate::avm1::NameFilter::of(&[name]);
+                    debug_assert!(
+                        !object.may_have_one_of(context, &[name], filter, 0),
+                        "got an onEnterFrame unnoticed"
+                    );
+                }
                 context.action_queue.leave_out(self.into(), name);
             } else {
                 self.event_dispatch(context, ClipEvent::EnterFrame);
