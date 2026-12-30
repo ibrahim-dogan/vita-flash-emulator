@@ -7,43 +7,49 @@
 use crate::string::{utils as string_utils, AvmString, Units, WStr, WString};
 use gc_arena::collect::Trace;
 use gc_arena::Collect;
-use indexmap::{Equivalent, IndexMap};
-use std::hash::{BuildHasherDefault, Hash, Hasher};
+use hashbrown::HashTable;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-
-type NameMap<K, V> = IndexMap<K, V, BuildHasherDefault<NameHasher>>;
-
-/// RuffleVita: passes on the hash that a name already has (`key_hash`), with
-/// its upper half mixed in, as 32-bit CPUs only use the lower one.
-#[derive(Default)]
-struct NameHasher(u64);
-
-impl Hasher for NameHasher {
-    fn write(&mut self, _: &[u8]) {
-        unreachable!("names write their hash only");
-    }
-
-    #[inline]
-    fn write_u64(&mut self, hash: u64) {
-        self.0 = hash ^ (hash >> 32);
-    }
-
-    #[inline]
-    fn finish(&self) -> u64 {
-        self.0
-    }
-}
 
 /// A map from property names to values.
 ///
-/// RuffleVita: with a filter of the names in it. Most searches go through an
-/// object and its prototypes and find nothing in nearly all of them.
+/// RuffleVita: not an `IndexMap`. Games keep hundreds of thousands of objects
+/// with a few properties each. The first eight names are found by a byte of
+/// their hashes, right here in the object, without asking for any other memory;
+/// only objects with more properties have a hash table. And as most searches go
+/// through an object and its prototypes and find nothing in nearly all of them,
+/// there is a filter of the names.
 #[derive(Clone, Debug)]
-pub struct PropertyMap<'gc, V>(NameMap<PropertyName<'gc>, V>, NameFilter);
+pub struct PropertyMap<'gc, V> {
+    /// In the order in which they were added.
+    entries: Vec<(AvmString<'gc>, V)>,
+    filter: NameFilter,
+    /// The `tag`s of the first eight names, four in each word, 0 where there's none.
+    tags: [u32; 2],
+    /// Where in `entries` the names are, once there are more than eight.
+    table: Option<Box<HashTable<u32>>>,
+}
+
+#[cfg(target_arch = "arm")]
+const _: () = assert!(std::mem::size_of::<PropertyMap<'static, u64>>() == 32);
+
+/// How many names have a tag.
+const TAGGED: usize = 8;
+
+#[inline]
+fn tag(hash: u64) -> u32 {
+    (hash >> 56) as u32 | 0x80
+}
+
+/// The hash for the table, which on 32-bit CPUs only looks at the lower half.
+#[inline]
+fn table_hash(hash: u64) -> u64 {
+    hash ^ (hash >> 32)
+}
 
 impl<V> Default for PropertyMap<'_, V> {
+    #[inline]
     fn default() -> Self {
-        Self(NameMap::default(), NameFilter::default())
+        Self { entries: Vec::new(), filter: NameFilter::default(), tags: [0; 2], table: None }
     }
 }
 
@@ -86,76 +92,143 @@ impl<'gc, V> PropertyMap<'gc, V> {
     }
 
     pub fn reserve_exact(&mut self, more: usize) {
-        self.0.reserve_exact(more);
+        self.entries.reserve_exact(more);
+    }
+
+    /// Where in `entries` a name is.
+    #[inline]
+    fn find<T: PropertyKey>(&self, key: &T, case_sensitive: bool) -> Option<usize> {
+        let found = self.search(key, case_sensitive);
+        #[cfg(debug_assertions)]
+        if self.entries.len() <= 64 {
+            let is_it = |(name, _): &(AvmString<'gc>, V)| {
+                if case_sensitive {
+                    name.as_wstr() == key.key_str()
+                } else {
+                    name.eq_ignore_case(key.key_str())
+                }
+            };
+            match found {
+                Some(index) => assert!(is_it(&self.entries[index])),
+                None => assert!(!self.entries.iter().any(is_it)),
+            }
+        }
+        found
+    }
+
+    #[inline]
+    fn search<T: PropertyKey>(&self, key: &T, case_sensitive: bool) -> Option<usize> {
+        let hash = key.key_hash();
+        if !self.filter.may_have(hash) {
+            return None;
+        }
+        let is_it = |index: usize| {
+            self.entries.get(index).is_some_and(|(name, _)| {
+                if case_sensitive {
+                    key.is_same(name)
+                } else {
+                    key.is_same_ignore_case(name)
+                }
+            })
+        };
+        if let Some(table) = &self.table {
+            return table.find(table_hash(hash), |&index| is_it(index as usize)).map(|&index| index as usize);
+        }
+        let wanted = tag(hash) * 0x0101_0101;
+        for (word, first) in self.tags.into_iter().zip([0, 4]) {
+            // The highest bit of each byte that is the same, and now and then
+            // of one above it that isn't.
+            let differs = word ^ wanted;
+            let mut same = differs.wrapping_sub(0x0101_0101) & !differs & 0x8080_8080;
+            while same != 0 {
+                let index = first + same.trailing_zeros() as usize / 8;
+                if is_it(index) {
+                    return Some(index);
+                }
+                same &= same - 1;
+            }
+        }
+        None
+    }
+
+    /// Adds a name that isn't there.
+    fn push(&mut self, key: AvmString<'gc>, value: V) {
+        let (hash, index) = (key.key_hash(), self.entries.len());
+        if index == self.entries.capacity() {
+            // 3, 7, 15...: many objects have two or three properties.
+            self.entries.reserve_exact((index + 1).max(3));
+        }
+        self.filter.add(hash);
+        self.entries.push((key, value));
+        let entries = &self.entries;
+        let hash_of = |&index: &u32| table_hash(entries[index as usize].0.key_hash());
+        if let Some(table) = &mut self.table {
+            table.insert_unique(table_hash(hash), index as u32, hash_of);
+        } else if index < TAGGED {
+            self.tags[index / 4] |= tag(hash) << (index % 4 * 8);
+        } else {
+            let mut table = HashTable::with_capacity(entries.capacity());
+            for index in 0..entries.len() as u32 {
+                table.insert_unique(hash_of(&index), index, hash_of);
+            }
+            self.table = Some(Box::new(table));
+        }
+    }
+
+    /// Takes a property out; the others stay in order.
+    fn take(&mut self, index: usize) -> (AvmString<'gc>, V) {
+        if let Some(table) = &mut self.table {
+            let hash = table_hash(self.entries[index].0.key_hash());
+            if let Ok(entry) = table.find_entry(hash, |&other| other as usize == index) {
+                entry.remove();
+            }
+            if index + 1 < self.entries.len() {
+                for other in table.iter_mut().filter(|other| **other as usize > index) {
+                    *other -= 1;
+                }
+            }
+        } else {
+            let tags = u64::from(self.tags[0]) | u64::from(self.tags[1]) << 32;
+            let below = (1 << (index * 8)) - 1;
+            let tags = (tags & below) | ((tags >> 8) & !below);
+            self.tags = [tags as u32, (tags >> 32) as u32];
+        }
+        self.entries.remove(index)
     }
 
     pub fn contains_key<T: PropertyKey>(&self, key: T, case_sensitive: bool) -> bool {
-        if !self.1.may_have(key.key_hash()) {
-            return false;
-        }
-        if case_sensitive {
-            self.0.contains_key(&CaseSensitive::new(&key))
-        } else {
-            self.0.contains_key(&CaseInsensitive::new(&key))
-        }
+        self.find(&key, case_sensitive).is_some()
     }
 
     /// RuffleVita: whether one of `names`, in any case, is in here.
     pub fn contains_any(&self, names: &[AvmString<'gc>], filter: NameFilter) -> bool {
         // (The names' hashes are known.)
-        self.1.meets(filter) && names.iter().any(|&name| self.contains_key(name, false))
+        self.filter.meets(filter) && names.iter().any(|&name| self.contains_key(name, false))
     }
 
     pub fn entry<'a>(&'a mut self, key: AvmString<'gc>, case_sensitive: bool) -> Entry<'gc, 'a, V> {
         // (Something is written if it's there.)
-        if key.key_hash() == PROTO_HASH && !self.0.is_empty() {
+        if key.key_hash() == PROTO_HASH && !self.entries.is_empty() {
             enter_frame_may_appear();
         }
-        if case_sensitive {
-            match self.0.get_index_of(&CaseSensitive::new(&key)) {
-                Some(index) => Entry::Occupied(OccupiedEntry {
-                    map: &mut self.0,
-                    index,
-                }),
-                None => Entry::Vacant(VacantEntry {
-                    map: &mut self.0,
-                    filter: &mut self.1,
-                    key,
-                }),
-            }
-        } else {
-            match self.0.get_index_of(&CaseInsensitive::new(&key)) {
-                Some(index) => Entry::Occupied(OccupiedEntry {
-                    map: &mut self.0,
-                    index,
-                }),
-                None => Entry::Vacant(VacantEntry {
-                    map: &mut self.0,
-                    filter: &mut self.1,
-                    key,
-                }),
-            }
+        match self.find(&key, case_sensitive) {
+            Some(index) => Entry::Occupied(OccupiedEntry { map: self, index }),
+            None => Entry::Vacant(VacantEntry { map: self, key }),
         }
     }
 
     /// Gets the value for the specified property.
     pub fn get<T: PropertyKey>(&self, key: T, case_sensitive: bool) -> Option<&V> {
         crate::rv_deep_zone!(Avm1PropMap);
-        if !self.1.may_have(key.key_hash()) {
-            return None;
-        }
-        if case_sensitive {
-            self.0.get(&CaseSensitive::new(&key))
-        } else {
-            self.0.get(&CaseInsensitive::new(&key))
-        }
+        let index = self.find(&key, case_sensitive)?;
+        Some(&self.entries[index].1)
     }
 
     /// Gets a mutable reference to the value for the specified property.
     /// RuffleVita: `get` for a name that mostly is the first one in the map.
     pub fn get_likely_first(&self, key: AvmString<'gc>, case_sensitive: bool) -> Option<&V> {
-        if let Some((name, value)) = self.0.get_index(0) {
-            if std::ptr::eq(name.0.as_wstr(), key.as_wstr()) {
+        if let Some((name, value)) = self.entries.first() {
+            if std::ptr::eq(name.as_wstr(), key.as_wstr()) {
                 return Some(value);
             }
         }
@@ -166,19 +239,13 @@ impl<'gc, V> PropertyMap<'gc, V> {
         if key.key_hash() == PROTO_HASH {
             enter_frame_may_appear();
         }
-        if !self.1.may_have(key.key_hash()) {
-            return None;
-        }
-        if case_sensitive {
-            self.0.get_mut(&CaseSensitive::new(&key))
-        } else {
-            self.0.get_mut(&CaseInsensitive::new(&key))
-        }
+        let index = self.find(&key, case_sensitive)?;
+        Some(&mut self.entries[index].1)
     }
 
     /// Gets a value by index, based on insertion order.
     pub fn get_index(&self, index: usize) -> Option<&V> {
-        self.0.get_index(index).map(|(_, v)| v)
+        self.entries.get(index).map(|(_, v)| v)
     }
 
     pub fn insert(&mut self, key: AvmString<'gc>, value: V, case_sensitive: bool) -> Option<V> {
@@ -193,27 +260,24 @@ impl<'gc, V> PropertyMap<'gc, V> {
 
     /// Returns the value tuples in Flash's iteration order (most recently added first).
     pub fn iter(&self) -> impl Iterator<Item = (AvmString<'gc>, &V)> {
-        self.0.iter().rev().map(|(k, v)| (k.0, v))
+        self.entries.iter().rev().map(|(k, v)| (*k, v))
     }
 
     /// Returns the key-value tuples in Flash's iteration order (most recently added first).
     pub fn iter_mut(&mut self) -> impl Iterator<Item = (AvmString<'gc>, &mut V)> {
-        self.0.iter_mut().rev().map(|(k, v)| (k.0, v))
+        self.entries.iter_mut().rev().map(|(k, v)| (*k, v))
     }
 
     pub fn remove<T: PropertyKey>(&mut self, key: T, case_sensitive: bool) -> Option<V> {
-        // Note that we must use shift_remove to maintain order in case this object is enumerated.
-        if case_sensitive {
-            self.0.shift_remove(&CaseSensitive::new(&key))
-        } else {
-            self.0.shift_remove(&CaseInsensitive::new(&key))
-        }
+        // The others stay in order in case this object is enumerated.
+        let index = self.find(&key, case_sensitive)?;
+        Some(self.take(index).1)
     }
 }
 
 unsafe impl<'gc, V: Collect<'gc>> Collect<'gc> for PropertyMap<'gc, V> {
     fn trace<C: Trace<'gc>>(&self, cc: &mut C) {
-        for (key, value) in &self.0 {
+        for (key, value) in &self.entries {
             cc.trace(key);
             cc.trace(value);
         }
@@ -226,32 +290,30 @@ pub enum Entry<'gc, 'a, V> {
 }
 
 pub struct OccupiedEntry<'gc, 'a, V> {
-    map: &'a mut NameMap<PropertyName<'gc>, V>,
+    map: &'a mut PropertyMap<'gc, V>,
     index: usize,
 }
 
 impl<'gc, V> OccupiedEntry<'gc, '_, V> {
     pub fn remove_entry(&mut self) -> (AvmString<'gc>, V) {
-        let (k, v) = self.map.shift_remove_index(self.index).unwrap();
-        (k.0, v)
+        self.map.take(self.index)
     }
 
     pub fn get(&self) -> &V {
-        self.map.get_index(self.index).unwrap().1
+        &self.map.entries[self.index].1
     }
 
     pub fn get_mut(&mut self) -> &mut V {
-        self.map.get_index_mut(self.index).unwrap().1
+        &mut self.map.entries[self.index].1
     }
 
     pub fn insert(self, value: V) -> V {
-        std::mem::replace(self.map.get_index_mut(self.index).unwrap().1, value)
+        std::mem::replace(&mut self.map.entries[self.index].1, value)
     }
 }
 
 pub struct VacantEntry<'gc, 'a, V> {
-    map: &'a mut NameMap<PropertyName<'gc>, V>,
-    filter: &'a mut NameFilter,
+    map: &'a mut PropertyMap<'gc, V>,
     key: AvmString<'gc>,
 }
 
@@ -264,8 +326,7 @@ impl<V> VacantEntry<'_, '_, V> {
         if self.key.key_hash() == ENTER_FRAME_HASH {
             enter_frame_may_appear();
         }
-        self.filter.add(self.key.key_hash());
-        self.map.insert(PropertyName(self.key), value);
+        self.map.push(self.key, value);
     }
 }
 
@@ -392,76 +453,6 @@ impl PropertyKey for WString {
     #[inline]
     fn key_hash(&self) -> u64 {
         swf_hash_string_ignore_case(self) | 1
-    }
-}
-
-/// Wraps a str-like type, causing the hash map to use a case insensitive hash and equality.
-struct CaseInsensitive<'a, T> {
-    key: &'a T,
-    hash: u64,
-}
-
-impl<'a, T: PropertyKey> CaseInsensitive<'a, T> {
-    #[inline]
-    fn new(key: &'a T) -> Self {
-        Self { key, hash: key.key_hash() }
-    }
-}
-
-impl<T> Hash for CaseInsensitive<'_, T> {
-    #[inline]
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        state.write_u64(self.hash);
-    }
-}
-
-impl<'gc, T: PropertyKey> Equivalent<PropertyName<'gc>> for CaseInsensitive<'_, T> {
-    #[inline]
-    fn equivalent(&self, key: &PropertyName<'gc>) -> bool {
-        self.key.is_same_ignore_case(&key.0)
-    }
-}
-
-/// Wraps an str-like type, causing the property map to use a case insensitive hash lookup,
-/// but case sensitive equality.
-struct CaseSensitive<'a, T> {
-    key: &'a T,
-    hash: u64,
-}
-
-impl<'a, T: PropertyKey> CaseSensitive<'a, T> {
-    #[inline]
-    fn new(key: &'a T) -> Self {
-        Self { key, hash: key.key_hash() }
-    }
-}
-
-impl<T> Hash for CaseSensitive<'_, T> {
-    #[inline]
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        state.write_u64(self.hash);
-    }
-}
-
-impl<'gc, T: PropertyKey> Equivalent<PropertyName<'gc>> for CaseSensitive<'_, T> {
-    #[inline]
-    fn equivalent(&self, key: &PropertyName<'gc>) -> bool {
-        self.key.is_same(&key.0)
-    }
-}
-
-/// The property keys stored in the property map.
-/// This uses a case insensitive hash to ensure that properties can be found in
-/// SWFv6, which is case insensitive. The equality check is handled by the `Equivalent`
-/// impls above, which allow it to be either case-sensitive or insensitive.
-/// Note that the property of if key1 == key2 -> hash(key1) == hash(key2) still holds.
-#[derive(Debug, Clone, PartialEq, Eq, Collect)]
-#[collect(no_drop)]
-struct PropertyName<'gc>(AvmString<'gc>);
-
-impl Hash for PropertyName<'_> {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        state.write_u64(self.0.key_hash());
     }
 }
 
