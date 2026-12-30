@@ -511,6 +511,19 @@ impl<'gc> FunctionObject<'gc> {
         obj
     }
 
+    /// RuffleVita: like `build`, with a prototype object that inherits from
+    /// `parent` and is only made when somebody reads it.
+    pub fn build_with_unmade_prototype(
+        self,
+        context: &StringContext<'gc>,
+        fn_proto: Object<'gc>,
+        parent: Object<'gc>,
+    ) -> Object<'gc> {
+        let obj = self.build(context, fn_proto, None);
+        obj.define_unmade_prototype(context, parent);
+        obj
+    }
+
     /// A function that does nothing.
     ///
     /// This can also serve as a no-op constructor.

@@ -1058,11 +1058,10 @@ impl<'a, 'gc> Activation<'a, 'gc> {
             MovieClipReference::try_from_stage_object(self, bc).unwrap(),
         );
         let name = func.name();
-        let prototype = Object::new(&self.context.strings, Some(self.prototypes().object));
-        let func_obj = FunctionObject::bytecode(Gc::new(self.gc(), func)).build(
+        let func_obj = FunctionObject::bytecode(Gc::new(self.gc(), func)).build_with_unmade_prototype(
             &self.context.strings,
             self.prototypes().function,
-            Some(prototype),
+            self.prototypes().object,
         );
         if let Some(name) = name {
             self.define_local(name, func_obj.into())?;

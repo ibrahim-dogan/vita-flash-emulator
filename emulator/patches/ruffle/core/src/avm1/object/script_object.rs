@@ -232,7 +232,14 @@ impl<'gc> Object<'gc> {
         }
 
         let name = name.into();
+        let unmade = |property: &Property<'gc>| {
+            property.is_unmade_prototype() && property.allow_swf_version(activation.swf_version())
+        };
         let read = self.0.borrow();
+        if read.properties.get(name, activation.is_case_sensitive()).is_some_and(unmade) {
+            drop(read);
+            return Some(self.make_prototype(name, activation));
+        }
 
         read.properties
             .get(name, activation.is_case_sensitive())
@@ -243,6 +250,44 @@ impl<'gc> Object<'gc> {
                     stage_object::get_property(dobj, name, activation, is_slash_path)
                 })
             })
+    }
+
+    /// RuffleVita: gives a function its `prototype` property, but the object
+    /// only once somebody reads it. Games make functions by the ten thousand
+    /// and use few of them as classes.
+    pub fn define_unmade_prototype(self, context: &StringContext<'gc>, parent: Object<'gc>) {
+        self.0.borrow_mut(context.gc()).properties.insert(
+            istr!(context, "prototype"),
+            Property::new_unmade_prototype(parent),
+            false,
+        );
+    }
+
+    /// `name`: "prototype", as the game spells it.
+    #[cold]
+    fn make_prototype(self, name: AvmString<'gc>, activation: &mut Activation<'_, 'gc>) -> Value<'gc> {
+        let prototype = Self::new_without_proto(activation.gc());
+        let parent = {
+            let mut write = self.0.borrow_mut(activation.gc());
+            let property = write
+                .properties
+                .get_mut(name, activation.is_case_sensitive())
+                .expect("the caller found it");
+            property.prototype_made(prototype)
+        };
+        prototype.define_value(
+            activation.gc(),
+            istr!(activation, "__proto__"),
+            parent,
+            Attribute::DONT_ENUM | Attribute::DONT_DELETE,
+        );
+        prototype.define_value(
+            activation.gc(),
+            istr!(activation, "constructor"),
+            self.into(),
+            Attribute::DONT_ENUM,
+        );
+        prototype.into()
     }
 
     /// RuffleVita: `getter` and `get_local_stored` in one lookup.
@@ -262,6 +307,11 @@ impl<'gc> Object<'gc> {
             .get(name, activation.is_case_sensitive())
             .filter(|property| property.allow_swf_version(activation.swf_version()))
         {
+            if property.is_unmade_prototype() {
+                let getter = property.getter();
+                drop(read);
+                return (getter, Some(self.make_prototype(name, activation)));
+            }
             return (property.getter(), Some(property.data()));
         }
         let value = read.native.as_display_object().and_then(|dobj| {
@@ -799,6 +849,7 @@ impl<'gc> Object<'gc> {
                 .get(name, activation.is_case_sensitive())
                 .map(|property| {
                     let plain = property.getter().is_none()
+                        && !property.is_unmade_prototype()
                         && property.allow_swf_version(activation.swf_version());
                     plain.then(|| property.data())
                 });

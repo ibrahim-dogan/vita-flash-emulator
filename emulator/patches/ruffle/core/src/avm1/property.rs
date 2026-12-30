@@ -51,6 +51,9 @@ pub struct Property<'gc> {
     accessors: Option<Box<Accessors<'gc>>>,
     #[collect(require_static)]
     attributes: Attribute,
+    /// RuffleVita: this is the `prototype` of a function that nobody has read
+    /// yet, and `data` is what the prototype object will inherit from.
+    unmade_prototype: bool,
 }
 
 #[derive(Clone, Collect)]
@@ -69,6 +72,7 @@ impl<'gc> Property<'gc> {
             data,
             accessors: None,
             attributes,
+            unmade_prototype: false,
         }
     }
 
@@ -81,11 +85,32 @@ impl<'gc> Property<'gc> {
             data: Value::Undefined,
             accessors: Some(Box::new(Accessors { getter, setter })),
             attributes,
+            unmade_prototype: false,
         }
     }
 
     pub fn data(&self) -> Value<'gc> {
+        debug_assert!(!self.unmade_prototype);
         self.data
+    }
+
+    /// The `prototype` of a new function, see `Object::make_prototype`.
+    pub fn new_unmade_prototype(parent: Object<'gc>) -> Self {
+        Self {
+            unmade_prototype: true,
+            ..Self::new_stored(parent.into(), Attribute::empty())
+        }
+    }
+
+    #[inline]
+    pub fn is_unmade_prototype(&self) -> bool {
+        self.unmade_prototype
+    }
+
+    /// Puts the prototype object in place, and returns what it inherits from.
+    pub fn prototype_made(&mut self, prototype: Object<'gc>) -> Value<'gc> {
+        self.unmade_prototype = false;
+        std::mem::replace(&mut self.data, prototype.into())
     }
 
     pub fn getter(&self) -> Option<Object<'gc>> {
@@ -102,6 +127,7 @@ impl<'gc> Property<'gc> {
     pub fn set_data(&mut self, data: Value<'gc>) {
         if self.is_overwritable() {
             self.data = data;
+            self.unmade_prototype = false;
             // Overwriting a property also clears SWF version requirements.
             self.attributes.remove(Attribute::VERSION_MASK);
         }
