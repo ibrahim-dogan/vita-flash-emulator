@@ -94,6 +94,14 @@ impl ObjectHandle {
 struct ObjectData<'gc> {
     native: NativeObject<'gc>,
     properties: PropertyMap<'gc, Property<'gc>>,
+    /// RuffleVita: what hardly any object has, in a box: games keep hundreds
+    /// of thousands of objects.
+    rare: Option<Box<RareData<'gc>>>,
+}
+
+#[derive(Collect, Default)]
+#[collect(no_drop)]
+struct RareData<'gc> {
     interfaces: Option<Vec<Object<'gc>>>,
     watchers: PropertyMap<'gc, Watcher<'gc>>,
 }
@@ -117,8 +125,7 @@ impl<'gc> Object<'gc> {
             RefLock::new(ObjectData {
                 native: NativeObject::None,
                 properties: PropertyMap::new(),
-                interfaces: None,
-                watchers: PropertyMap::new(),
+                rare: None,
             }),
         ));
         if let Some(proto) = proto {
@@ -149,8 +156,7 @@ impl<'gc> Object<'gc> {
             RefLock::new(ObjectData {
                 native: NativeObject::None,
                 properties: PropertyMap::new(),
-                interfaces: None,
-                watchers: PropertyMap::new(),
+                rare: None,
             }),
         ))
     }
@@ -538,8 +544,9 @@ impl<'gc> Object<'gc> {
         let watcher = self
             .0
             .borrow()
-            .watchers
-            .get(name, activation.is_case_sensitive())
+            .rare
+            .as_ref()
+            .and_then(|rare| rare.watchers.get(name, activation.is_case_sensitive()))
             .cloned();
         if let Some(watcher) = watcher {
             let old_value = self.get_stored(name, activation)?;
@@ -571,7 +578,7 @@ impl<'gc> Object<'gc> {
             return;
         }
 
-        self.0.borrow_mut(activation.gc()).watchers.insert(
+        self.0.borrow_mut(activation.gc()).rare.get_or_insert_default().watchers.insert(
             name,
             Watcher::new(callback, user_data),
             activation.is_case_sensitive(),
@@ -591,8 +598,9 @@ impl<'gc> Object<'gc> {
 
         self.0
             .borrow_mut(activation.gc())
-            .watchers
-            .remove(name, activation.is_case_sensitive())
+            .rare
+            .as_mut()
+            .and_then(|rare| rare.watchers.remove(name, activation.is_case_sensitive()))
             .is_some()
     }
 
@@ -721,7 +729,7 @@ impl<'gc> Object<'gc> {
         let data = unsafe { &*self.0.as_ptr() };
         crate::rv_fetch::fetch(&data.native);
         crate::rv_fetch::fetch(&data.properties);
-        crate::rv_fetch::fetch(&data.interfaces);
+        crate::rv_fetch::fetch(&data.rare);
     }
 
     /// RuffleVita: asks for the first property (usually `__proto__`).
@@ -940,7 +948,7 @@ impl<'gc> Object<'gc> {
             return vec![];
         }
 
-        self.0.borrow().interfaces.clone().unwrap_or_default()
+        self.0.borrow().rare.as_ref().and_then(|rare| rare.interfaces.clone()).unwrap_or_default()
     }
 
     /// Set the interface list for this object. (Only useful for prototypes.)
@@ -952,7 +960,7 @@ impl<'gc> Object<'gc> {
         }
 
         let mut write = self.0.borrow_mut(gc_context);
-        write.interfaces.get_or_insert(iface_list);
+        write.rare.get_or_insert_default().interfaces.get_or_insert(iface_list);
     }
 
     pub(super) fn native_no_super(self) -> NativeObject<'gc> {
