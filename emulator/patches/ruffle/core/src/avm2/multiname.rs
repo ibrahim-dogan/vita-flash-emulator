@@ -1,3 +1,6 @@
+use crate::avm2::dynamic_map::{DynamicKey, DynamicMap};
+use crate::avm2::object::script_object::maybe_int_property;
+use std::cell::Cell;
 use crate::avm2::activation::Activation;
 use crate::avm2::error::{make_error_1032, make_error_1080, make_error_1107};
 use crate::avm2::namespace::Namespace;
@@ -106,9 +109,43 @@ pub struct Multiname<'gc> {
 
     #[collect(require_static)]
     flags: MultinameFlags,
+
+    #[collect(require_static)]
+    dynamic_hash: DynamicHash,
+}
+
+/// RuffleVita: the hash of a multiname's local name as a `DynamicKey`; 0 if it
+/// isn't known. A clone may get another name, so it starts without it.
+#[derive(Debug, Default)]
+struct DynamicHash(Cell<usize>);
+
+impl Clone for DynamicHash {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
 }
 
 impl<'gc> Multiname<'gc> {
+    /// RuffleVita: the local name and its hash as a key of dynamic properties,
+    /// unless it's a number. (`hash_one` cuts it to a `usize`, as `hashbrown` does.)
+    #[inline]
+    pub fn dynamic_name(&self) -> Option<(usize, AvmString<'gc>)> {
+        #[cold]
+        fn find(name: AvmString<'_>) -> usize {
+            match maybe_int_property(name) {
+                key @ DynamicKey::String(_) => DynamicMap::<DynamicKey, ()>::hash_of(&key),
+                _ => 0,
+            }
+        }
+        let name = self.name?;
+        let mut hash = self.dynamic_hash.0.get();
+        if hash == 0 {
+            hash = find(name);
+            self.dynamic_hash.0.set(hash);
+        }
+        (hash != 0).then_some((hash, name))
+    }
+
     #[inline(always)]
     pub fn has_lazy_ns(&self) -> bool {
         self.flags.contains(MultinameFlags::HAS_LAZY_NS)
@@ -216,6 +253,7 @@ impl<'gc> Multiname<'gc> {
         let mut multiname = match abc_multiname {
             AbcMultiname::QName { namespace, name } | AbcMultiname::QNameA { namespace, name } => {
                 Self {
+dynamic_hash: DynamicHash::default(),
                     ns: NamespaceSet::single(
                         translation_unit.pool_namespace(activation, *namespace)?,
                     ),
@@ -227,6 +265,7 @@ impl<'gc> Multiname<'gc> {
                 }
             }
             AbcMultiname::RTQName { name } | AbcMultiname::RTQNameA { name } => Self {
+dynamic_hash: DynamicHash::default(),
                 ns: NamespaceSet::multiple(vec![], mc),
                 name: translation_unit
                     .pool_string_option(name.0, activation.strings())?
@@ -235,6 +274,7 @@ impl<'gc> Multiname<'gc> {
                 flags: MultinameFlags::HAS_LAZY_NS | MultinameFlags::IS_QNAME,
             },
             AbcMultiname::RTQNameL | AbcMultiname::RTQNameLA => Self {
+dynamic_hash: DynamicHash::default(),
                 ns: NamespaceSet::multiple(vec![], mc),
                 name: None,
                 param: None,
@@ -250,6 +290,7 @@ impl<'gc> Multiname<'gc> {
                 namespace_set,
                 name,
             } => Self {
+dynamic_hash: DynamicHash::default(),
                 ns: Self::abc_namespace_set(activation, translation_unit, *namespace_set)?,
                 name: translation_unit
                     .pool_string_option(name.0, activation.strings())?
@@ -259,6 +300,7 @@ impl<'gc> Multiname<'gc> {
             },
             AbcMultiname::MultinameL { namespace_set }
             | AbcMultiname::MultinameLA { namespace_set } => Self {
+dynamic_hash: DynamicHash::default(),
                 ns: Self::abc_namespace_set(activation, translation_unit, *namespace_set)?,
                 name: None,
                 param: None,
@@ -331,6 +373,7 @@ impl<'gc> Multiname<'gc> {
         };
 
         Ok(Self {
+dynamic_hash: DynamicHash::default(),
             ns,
             name,
             param: self.param,
@@ -341,6 +384,7 @@ impl<'gc> Multiname<'gc> {
     /// Indicates the any type (any name in any namespace).
     pub fn any() -> Self {
         Self {
+dynamic_hash: DynamicHash::default(),
             ns: NamespaceSet::single(Namespace::any()),
             name: None,
             param: None,
@@ -351,6 +395,7 @@ impl<'gc> Multiname<'gc> {
     /// Indicates the any attribute type (any attribute in any namespace).
     pub fn any_attribute() -> Self {
         Self {
+dynamic_hash: DynamicHash::default(),
             ns: NamespaceSet::single(Namespace::any()),
             name: None,
             param: None,
@@ -360,6 +405,7 @@ impl<'gc> Multiname<'gc> {
 
     pub fn new(ns: Namespace<'gc>, name: impl Into<AvmString<'gc>>) -> Self {
         Self {
+dynamic_hash: DynamicHash::default(),
             ns: NamespaceSet::single(ns),
             name: Some(name.into()),
             param: None,
@@ -370,6 +416,7 @@ impl<'gc> Multiname<'gc> {
     /// Creates a new Multiname with the `MultinameFlags::ATTRIBUTE` flag.
     pub fn attribute(ns: Namespace<'gc>, name: AvmString<'gc>) -> Self {
         Self {
+dynamic_hash: DynamicHash::default(),
             ns: NamespaceSet::single(ns),
             name: Some(name),
             param: None,
@@ -532,12 +579,14 @@ impl<'gc> Multiname<'gc> {
 
     pub fn set_local_name(&mut self, name: AvmString<'gc>) {
         self.name = Some(name);
+        self.dynamic_hash = DynamicHash::default();
     }
 }
 
 impl<'gc> From<QName<'gc>> for Multiname<'gc> {
     fn from(q: QName<'gc>) -> Self {
         Self {
+dynamic_hash: DynamicHash::default(),
             ns: NamespaceSet::single(q.namespace()),
             name: Some(q.local_name()),
             param: None,

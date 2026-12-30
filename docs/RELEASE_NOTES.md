@@ -27,6 +27,7 @@
 - Cartoon Network games no longer leave their previous screen on top (Samurai Jack, Scooby-Doo).
 - Shopping Cart Hero 3 saves.
 - Learn to Fly 2 no longer stops at an empty screen when it starts.
+- Swords and Sandals 2 no longer stays black when it starts.
 
 **Known limits.**
 

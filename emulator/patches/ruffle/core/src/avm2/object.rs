@@ -53,7 +53,7 @@ mod proxy_object;
 mod qname_object;
 mod regexp_object;
 mod responder_object;
-mod script_object;
+pub(crate) mod script_object;
 #[cfg(target_arch = "arm")]
 pub(crate) use script_object::jit_layout as script_object_jit_layout;
 mod security_domain_object;

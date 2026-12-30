@@ -249,6 +249,8 @@ thread_local! {
     static LIVE: RefCell<Vec<&'static Compiled>> = const { RefCell::new(Vec::new()) };
     /// The frame in which `make_room` last looked.
     static LOOKED: Cell<u32> = const { Cell::new(0) };
+    /// How often in a row there was no room for a method: trying costs time.
+    static FAILED: Cell<u32> = const { Cell::new(0) };
     /// The number of ops of the smallest method that there was no room for
     /// since then.
     static TOO_MANY: Cell<usize> = const { Cell::new(usize::MAX) };
@@ -263,7 +265,7 @@ const PAUSE_FRAMES: u32 = 20;
 const SPARE_ROOM: usize = 256 << 10;
 
 fn pause_frames() -> u32 {
-    if config().room.is_some() { 1 } else { PAUSE_FRAMES }
+    if config().room.is_some() { 1 } else { PAUSE_FRAMES << FAILED.get().min(6) }
 }
 
 impl Compiled {
@@ -290,9 +292,6 @@ impl Compiled {
 /// `size` bytes goes as well. Returns whether there's room now.
 fn make_room(size: usize) -> bool {
     let now = crate::bitmap::bitmap_data::frame();
-    if now.wrapping_sub(LOOKED.get()) < pause_frames() {
-        return false;
-    }
     LOOKED.set(now);
     TOO_MANY.set(usize::MAX);
     LIVE.with_borrow_mut(|live| {
@@ -332,7 +331,12 @@ fn make_room(size: usize) -> bool {
 /// to look for some.
 fn is_full(method: Method<'_>) -> bool {
     method.get_verified_info().parsed_code.len() >= TOO_MANY.get()
-        && crate::bitmap::bitmap_data::frame().wrapping_sub(LOOKED.get()) < pause_frames()
+        && is_early()
+}
+
+/// Whether `make_room` did its work a short while ago.
+fn is_early() -> bool {
+    crate::bitmap::bitmap_data::frame().wrapping_sub(LOOKED.get()) < pause_frames()
 }
 
 const NO_ROOM: &str = "no executable memory left";
@@ -710,11 +714,15 @@ fn compile<'gc>(act: &mut Activation<'_, 'gc>, method: Method<'gc>, old: Option<
     let domain = act.jit_domain();
     let output = codegen::Gen::compile(ops, num_locals, max_stack, &states, &layout, &modes, &vtables, domain, &callees, &mut |t| act.jit_return_void(t), config().mask)?;
     let mut address = rt::install(&output.code);
-    if address.is_none() && make_room(output.code.len() * 4) {
+    let looked = address.is_none() && !is_early();
+    if looked && make_room(output.code.len() * 4) {
         address = rt::install(&output.code);
     }
     if address.is_none() {
         TOO_MANY.set(TOO_MANY.get().min(ops.len()));
+    }
+    if looked {
+        FAILED.set(if address.is_none() { FAILED.get() + 1 } else { 0 });
     }
     if address.is_none() && config().log {
         eprintln!("JIT: no room for {} KB, {} of {} KB used", output.code.len() / 256, rt::code_size() / 1024, rt::code_room() / 1024);

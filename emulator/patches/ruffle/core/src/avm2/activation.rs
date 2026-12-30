@@ -1419,6 +1419,16 @@ impl<'a, 'gc> Activation<'a, 'gc> {
 
                             return Ok(());
                         }
+                        // RuffleVita: an element that isn't there.
+                        if let Object::ArrayObject(array) = object {
+                            if multiname.valid_dynamic_name() && !array.base().is_sealed() {
+                                let value = array.base().inherited_index(index as u32).unwrap_or(Value::Undefined);
+                                let _ = self.pop_stack();
+                                let _ = self.pop_stack();
+                                self.push_stack(value);
+                                return Ok(());
+                            }
+                        }
                     }
                 }
                 Value::Object(name_object) => {
@@ -4072,7 +4082,17 @@ impl<'gc> Activation<'_, 'gc> {
         let callee = object.vtable().get_full_method(index)?;
         let method = callee.method;
         let Some(compiled) = crate::avm2::jit::compiled(method) else {
-            return if arg_count == 1 { self.jit_push_element(object, method) } else { None };
+            let pushed = if arg_count == 1 { self.jit_push_element(object, method) } else { None };
+            if pushed.is_some() || arg_count > 1 {
+                return pushed;
+            }
+            let argument = [self.stack.peek(0)];
+            let arguments = FunctionArgs::from_slice(&argument[..arg_count]);
+            let result = crate::avm2::function::call_plain(method, receiver, arguments, self)?;
+            for _ in 0..=arg_count {
+                let _ = self.pop_stack();
+            }
+            return Some(result);
         };
         if compiled.fast_params? != arg_count {
             return None;

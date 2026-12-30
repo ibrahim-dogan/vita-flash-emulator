@@ -1345,6 +1345,10 @@ impl<'gc> Value<'gc> {
 
         let full_method = vtable.get_full_method(id).expect("Method should exist");
 
+        if let Some(result) = crate::avm2::function::call_plain(full_method.method, *self, arguments, activation) {
+            return result;
+        }
+
         // Execute immediately if this method doesn't require binding
         if !full_method.method.needs_arguments_object() {
             return exec(

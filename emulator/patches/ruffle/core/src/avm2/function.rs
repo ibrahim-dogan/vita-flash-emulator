@@ -211,6 +211,53 @@ pub fn phys_iter_cap() -> u32 {
     APP_PHYS_CAP.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// RuffleVita: whether `method` is one of the natives that games call most and
+/// that, like those marked `FastCall`, neither fail nor ask who called them.
+pub fn is_plain(method: crate::avm2::method::NativeMethodImpl) -> bool {
+    use crate::avm2::globals::flash::display::{display_object as d, display_object_container as c, movie_clip as m};
+    use crate::avm2::globals::{array, vector};
+    const PLAIN: &[crate::avm2::method::NativeMethodImpl] = &[
+        d::get_x, d::set_x, d::get_y, d::set_y, d::get_alpha, d::set_alpha, d::get_visible, d::set_visible,
+        d::get_rotation, d::set_rotation, d::get_scale_x, d::set_scale_x, d::get_scale_y, d::set_scale_y,
+        d::get_width, d::get_height, d::get_parent, c::get_num_children, m::get_current_frame, m::get_total_frames,
+        array::get_length, vector::get_length,
+    ];
+    PLAIN.iter().any(|plain| *plain as usize == method as usize)
+}
+
+/// Calls a native that's `is_plain` or marked `FastCall`, with at most one
+/// argument, without an activation of its own. `None` (with nothing done) if
+/// that's not possible.
+#[inline]
+pub fn call_plain<'gc>(
+    method: Method<'gc>,
+    receiver: Value<'gc>,
+    arguments: FunctionArgs<'_, 'gc>,
+    activation: &mut Activation<'_, 'gc>,
+) -> Option<Result<Value<'gc>, Error<'gc>>> {
+    let MethodKind::Native { native_method, fast_call: true } = method.method_kind() else { return None };
+    if arguments.len() > 1 || method.is_variadic() {
+        return None;
+    }
+    if let Err(error) = method.resolve_info(activation) {
+        return Some(Err(error));
+    }
+    match method.resolved_param_config() {
+        [] if arguments.len() == 0 => Some(native_method(activation, receiver, &[])),
+        [param] if arguments.len() == 1 => {
+            let class = param.param_type?;
+            let argument = match arguments.get_at(0) {
+                Value::Number(n) if class.is_builtin_number() => Value::Number(n),
+                Value::Integer(n) if class.is_builtin_number() => Value::Number(n.into()),
+                Value::Bool(b) if class.is_builtin_boolean() => Value::Bool(b),
+                _ => return None,
+            };
+            Some(native_method(activation, receiver, &[argument]))
+        }
+        _ => None,
+    }
+}
+
 pub fn exec<'gc>(
     method: Method<'gc>,
     scope: ScopeChain<'gc>,

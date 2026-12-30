@@ -211,7 +211,8 @@ impl<'gc> Method<'gc> {
                 let fast_call = activation
                     .avm2()
                     .native_fast_call_list
-                    .contains(&method_index);
+                    .contains(&method_index)
+                    || crate::avm2::function::is_plain(native_method);
 
                 native_info = Some((native_method, fast_call));
             }

@@ -257,6 +257,24 @@ impl<'gc> ScriptObjectWrapper<'gc> {
         }
     }
 
+    /// RuffleVita: the property named `index` of this object or its prototypes,
+    /// as `get_property_local` finds it.
+    pub fn inherited_index(self, index: u32) -> Option<Value<'gc>> {
+        let key = DynamicKey::Uint(index);
+        if let Some(value) = self.values().get(&key) {
+            return Some(value.value);
+        }
+        let mut proto = self.proto();
+        while let Some(object) = proto {
+            let object = object.base();
+            if let Some(value) = object.values().get(&key) {
+                return Some(value.value);
+            }
+            proto = object.proto();
+        }
+        None
+    }
+
     pub fn set_property_local(
         self,
         multiname: &Multiname<'gc>,
@@ -283,9 +301,15 @@ impl<'gc> ScriptObjectWrapper<'gc> {
 
         // Unbelievably cursed special case in avmplus:
         // https://github.com/adobe/avmplus/blob/858d034a3bd3a54d9b70909386435cf4aec81d21/core/ScriptObject.cpp#L311-L315
-        let key = maybe_int_property(local_name);
-
-        self.values_mut(activation.gc()).insert(key, value);
+        let mut values = self.values_mut(activation.gc());
+        let mut value = value;
+        if let Some(name) = multiname.dynamic_name() {
+            value = match values.replace_name(name, value) {
+                Ok(()) => return Ok(()),
+                Err(value) => value,
+            };
+        }
+        values.insert(maybe_int_property(local_name), value);
         Ok(())
     }
 
@@ -491,6 +515,21 @@ pub fn get_dynamic_property<'gc>(
 
     // Unbelievably cursed special case in avmplus:
     // https://github.com/adobe/avmplus/blob/858d034a3bd3a54d9b70909386435cf4aec81d21/core/ScriptObject.cpp#L195-L199
+    // RuffleVita: nearly all names are the same ones each time.
+    if let Some(name) = multiname.dynamic_name() {
+        if let Some(value) = local_values.and_then(|values| values.get_name(name)) {
+            return Ok(Some(value.value));
+        }
+        let mut proto = prototype;
+        while let Some(obj) = proto {
+            let obj = obj.base();
+            if let Some(value) = obj.values().get_name(name) {
+                return Ok(Some(value.value));
+            }
+            proto = obj.proto();
+        }
+        return Ok(None);
+    }
     let key = maybe_int_property(local_name);
 
     if let Some(values) = local_values {

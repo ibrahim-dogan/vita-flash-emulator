@@ -1,7 +1,10 @@
 use fnv::FnvBuildHasher;
 use gc_arena::Collect;
 use hashbrown::raw::RawTable;
-use std::{cell::Cell, hash::Hash};
+use std::{
+    cell::Cell,
+    hash::{BuildHasher, Hash},
+};
 
 use super::{string::AvmString, Object};
 
@@ -60,6 +63,36 @@ impl<K, V> Default for DynamicMap<K, V> {
     #[inline]
     fn default() -> Self {
         Self(None)
+    }
+}
+
+impl<'gc, V> DynamicMap<DynamicKey<'gc>, V> {
+    /// RuffleVita: what `Multiname::dynamic_name` remembers.
+    pub fn hash_of(key: &DynamicKey<'gc>) -> usize {
+        FnvBuildHasher::default().hash_one(key) as usize
+    }
+
+    /// `get` for a name whose hash is known.
+    #[inline]
+    pub fn get_name(&self, (hash, name): (usize, AvmString<'gc>)) -> Option<&DynamicProperty<V>> {
+        let table = self.0.as_ref()?.values.raw_table();
+        let entry = table.get(hash as u64, |(key, _)| matches!(key, DynamicKey::String(key) if *key == name))?;
+        Some(&entry.1)
+    }
+
+    /// `insert` for a name whose hash is known, if it's there. Otherwise gives
+    /// `value` back.
+    #[inline]
+    pub fn replace_name(&mut self, (hash, name): (usize, AvmString<'gc>), value: V) -> Result<(), V> {
+        let Some(table) = self.0.as_mut() else { return Err(value) };
+        let table = table.values.raw_table_mut();
+        match table.get_mut(hash as u64, |(key, _)| matches!(key, DynamicKey::String(key) if *key == name)) {
+            Some((_, property)) => {
+                *property = DynamicProperty { value, enumerable: true };
+                Ok(())
+            }
+            None => Err(value),
+        }
     }
 }
 

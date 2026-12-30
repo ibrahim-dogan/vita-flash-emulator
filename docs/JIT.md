@@ -13,6 +13,8 @@ builds interpret.
   A wrong type guess takes the slow path, or continues in the interpreter.
 - Methods in the AOT table (`docs/AOT.md`) are compiled too: the JIT knows more
   about the values it meets. The AOT code is used where the JIT gives up.
+- Natives that neither fail nor ask for their caller (`function::is_plain`: `x`,
+  `alpha`, `length` and the like) are called without an activation, compiled or not.
 - Tiny methods run without an interpreter activation (`jit/leaf.rs`). A call
   site that always meets the same receiver class gets a tiny method compiled
   into it (`jit/inline.rs`), behind a check of the receiver's vtable.
