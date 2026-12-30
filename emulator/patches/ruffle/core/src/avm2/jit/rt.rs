@@ -358,6 +358,41 @@ pub unsafe fn free(address: usize, words: usize) {
     }
 }
 
+/// Whether `install` has room for `size` bytes.
+pub fn fits(size: usize) -> bool {
+    let size = size.next_multiple_of(32);
+    ARENAS.lock().unwrap_or_else(|e| e.into_inner()).blocks.iter().any(|a| a.used + size <= a.size || a.free.iter().any(|f| f.1 >= size))
+}
+
+/// The stretch of at least `size` bytes with the least code in it, if all that
+/// isn't free there is `movable` (address and size, by address).
+pub fn cheapest_place(size: usize, movable: impl Iterator<Item = (usize, usize)>) -> Option<(usize, usize)> {
+    let size = size.next_multiple_of(32);
+    let arenas = ARENAS.lock().unwrap_or_else(|e| e.into_inner());
+    // (address, size, what it costs)
+    let mut parts: Vec<_> = movable.map(|(a, s)| (a, s, s)).collect();
+    parts.extend(arenas.blocks.iter().flat_map(|a| a.free.iter().map(|f| (f.0, f.1, 0))));
+    parts.sort_unstable();
+    let mut best: Option<(usize, usize, usize)> = None;
+    let (mut first, mut cost) = (0, 0);
+    for i in 0..parts.len() {
+        if i > 0 && parts[i - 1].0 + parts[i - 1].1 != parts[i].0 {
+            (first, cost) = (i, 0);
+        }
+        cost += parts[i].2;
+        let end = parts[i].0 + parts[i].1;
+        // As short as it can be.
+        while end - parts[first].0 - parts[first].1 >= size {
+            cost -= parts[first].2;
+            first += 1;
+        }
+        if end - parts[first].0 >= size && best.is_none_or(|b| cost < b.2) {
+            best = Some((parts[first].0, end, cost));
+        }
+    }
+    best.map(|b| (b.0, b.1))
+}
+
 /// How much room for code there is in all; 0 before the first method.
 pub fn code_room() -> usize {
     ARENAS.lock().unwrap_or_else(|e| e.into_inner()).blocks.iter().map(|a| a.size).sum()
@@ -470,9 +505,10 @@ mod sys {
     }
 
     pub fn allocate() -> Option<Arena> {
+        let size = crate::avm2::jit::config().room.unwrap_or(MIN_ARENA_SIZE);
         // PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS
-        let base = unsafe { mmap(std::ptr::null_mut(), MIN_ARENA_SIZE, 7, 0x22, -1, 0) };
-        (base as isize != -1).then_some(Arena { base: base as usize, size: MIN_ARENA_SIZE, used: 0, free: vec![] })
+        let base = unsafe { mmap(std::ptr::null_mut(), size, 7, 0x22, -1, 0) };
+        (base as isize != -1).then_some(Arena { base: base as usize, size, used: 0, free: vec![] })
     }
 
     pub unsafe fn write(_arena: &Arena, address: usize, code: &[u32]) -> bool {

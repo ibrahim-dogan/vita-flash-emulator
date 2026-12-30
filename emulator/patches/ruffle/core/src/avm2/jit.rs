@@ -16,6 +16,8 @@
 //! - `RUFFLEVITA_JIT_MASK=bits`: which groups of fast paths to use.
 //! - `RUFFLEVITA_JIT_LEAVES=0`: call tiny methods the usual way (see `leaf`).
 //! - `RUFFLEVITA_JIT_BODIES=0`: inline only the tiniest methods (see `body`).
+//! - `RUFFLEVITA_JIT_ROOM=n`: only that many KB of room for code, in tests; it's
+//!   then looked for more often.
 //! - `RUFFLEVITA_JIT_WATCH=n`: calls to watch per call site before inlining (default 32).
 //! - `RUFFLEVITA_JIT_AOT=1`: methods with AOT code keep it.
 //! - `RUFFLEVITA_JIT_LOG=1`: log every method.
@@ -53,7 +55,7 @@ const MAX_VERSIONS: u8 = 12;
 const MORE_ROUNDS: u8 = 3;
 const FIRST_PAUSE: u32 = 2000;
 const GUESSING_VERSIONS: u8 = 3;
-const MAX_OPS: usize = 6000;
+const MAX_OPS: usize = 12000;
 
 struct Config {
     enabled: Option<bool>,
@@ -63,6 +65,8 @@ struct Config {
     leaves: bool,
     watch: u32,
     bodies: bool,
+    /// Bytes.
+    room: Option<usize>,
     log: bool,
 }
 
@@ -78,6 +82,7 @@ fn config() -> &'static Config {
             leaves: var("RUFFLEVITA_JIT_LEAVES") != Some(0),
             watch: var("RUFFLEVITA_JIT_WATCH").unwrap_or(32),
             bodies: var("RUFFLEVITA_JIT_BODIES") != Some(0),
+            room: var("RUFFLEVITA_JIT_ROOM").map(|v| (v as usize).clamp(64, 4096) << 10),
             log: var("RUFFLEVITA_JIT_LOG").is_some_and(|v| v != 0),
         }
     })
@@ -181,6 +186,8 @@ pub struct Compiled {
     code_len: Cell<usize>,
     /// How many activations are in it.
     active: Cell<u32>,
+    /// The frame in which it last ran.
+    last_run: Cell<u32>,
     sites: RefCell<HashMap<u32, Site>>,
     stale: Cell<bool>,
     /// It couldn't be compiled anew: keep this code, deopts and all.
@@ -238,14 +245,107 @@ fn any_compiled(method: Method<'_>) -> Option<&'static Compiled> {
 thread_local! {
     /// Replaced code that activations were still in.
     static RETIRED: RefCell<Vec<&'static Compiled>> = const { RefCell::new(Vec::new()) };
+    /// All that has code in the arena and wasn't replaced.
+    static LIVE: RefCell<Vec<&'static Compiled>> = const { RefCell::new(Vec::new()) };
+    /// The frame in which `make_room` last looked.
+    static LOOKED: Cell<u32> = const { Cell::new(0) };
+    /// The number of ops of the smallest method that there was no room for
+    /// since then.
+    static TOO_MANY: Cell<usize> = const { Cell::new(usize::MAX) };
 }
+
+/// How many frames code may go unused before it gives its room away.
+const IDLE_FRAMES: u32 = 60;
+/// How many frames `make_room` waits before it looks again.
+const PAUSE_FRAMES: u32 = 20;
+
+/// How much more room than needed `make_room` makes, in bytes.
+const SPARE_ROOM: usize = 256 << 10;
+
+fn pause_frames() -> u32 {
+    if config().room.is_some() { 1 } else { PAUSE_FRAMES }
+}
+
+impl Compiled {
+    /// Takes its machine code; the next call compiles it anew, with what it
+    /// learned.
+    fn throw_away(&self) {
+        debug_assert_eq!(self.active.get(), 0);
+        // SAFETY: nobody is in it, and `execute` refuses it from now on.
+        unsafe { rt::free(self.entry as usize, self.code_len.replace(0)) };
+        self.learned.set(true);
+        self.last.set(false);
+        self.stale.set(true);
+    }
+
+    fn room(&self) -> usize {
+        (self.code_len.get() * 4).next_multiple_of(32)
+    }
+}
+
+/// There's no room for `size` bytes of code: takes it from what didn't run for
+/// a while, the oldest first. (A level is set up by a thousand methods that then
+/// never run again; Earn to Die 2 had 4 MB full of them before the first car
+/// moved.) If that's enough, but in pieces, what's in the cheapest place for
+/// `size` bytes goes as well. Returns whether there's room now.
+fn make_room(size: usize) -> bool {
+    let now = crate::bitmap::bitmap_data::frame();
+    if now.wrapping_sub(LOOKED.get()) < pause_frames() {
+        return false;
+    }
+    LOOKED.set(now);
+    TOO_MANY.set(usize::MAX);
+    LIVE.with_borrow_mut(|live| {
+        let age = |c: &Compiled| now.wrapping_sub(c.last_run.get());
+        let idle = |c: &Compiled| c.active.get() == 0 && age(c) >= if config().room.is_some() { 1 } else { IDLE_FRAMES };
+        let mut room = rt::code_room().saturating_sub(rt::code_size());
+        let idle_room: usize = live.iter().filter(|c| idle(c)).map(|c| c.room()).sum();
+        if room + idle_room < size {
+            return false;
+        }
+        live.sort_by_key(|c| age(c));
+        while room < size + SPARE_ROOM && live.last().is_some_and(|c| idle(c)) {
+            let c = live.pop().expect("there's a last one");
+            room += c.room();
+            c.throw_away();
+        }
+        if rt::fits(size) {
+            return true;
+        }
+        // Only methods that nobody is in can go; anything else is in the way.
+        live.sort_by_key(|c| c.entry as usize);
+        let Some((from, to)) = rt::cheapest_place(size, live.iter().filter(|c| c.active.get() == 0).map(|c| (c.entry as usize, c.room()))) else {
+            return false;
+        };
+        live.retain(|c| {
+            let goes = c.active.get() == 0 && (from..to).contains(&(c.entry as usize));
+            if goes {
+                c.throw_away();
+            }
+            !goes
+        });
+        rt::fits(size)
+    })
+}
+
+/// Whether there was no room for code like that of `method`, and it's too early
+/// to look for some.
+fn is_full(method: Method<'_>) -> bool {
+    method.get_verified_info().parsed_code.len() >= TOO_MANY.get()
+        && crate::bitmap::bitmap_data::frame().wrapping_sub(LOOKED.get()) < pause_frames()
+}
+
+const NO_ROOM: &str = "no executable memory left";
 
 impl Compiled {
     /// `self` was replaced: frees its machine code, and what was retired
     /// before, as soon as nothing runs it.
     fn retire(&'static self) {
+        LIVE.with_borrow_mut(|live| live.retain(|c| !std::ptr::eq(*c, self)));
         RETIRED.with_borrow_mut(|retired| {
-            retired.push(self);
+            if self.code_len.get() != 0 {
+                retired.push(self);
+            }
             retired.retain(|c| {
                 if c.active.get() == 0 {
                     // SAFETY: `execute` counts who is in it, and refuses it from now on.
@@ -396,6 +496,13 @@ fn warm_up<'gc>(act: &mut Activation<'_, 'gc>, method: Method<'gc>, state: usize
         method.jit_state().set(state + 1);
         return act.run_actions(method);
     }
+    // Interpreted for now; `make_room` may find some later.
+    if is_full(method) && old.is_none_or(|c| c.code_len.get() == 0) {
+        return act.run_actions(method);
+    }
+    if let Some(old) = old {
+        old.last_run.set(crate::bitmap::bitmap_data::frame());
+    }
     let name = || crate::avm2::aot::method_name(method);
     if COMPILED.load(Ordering::Relaxed) >= config().max {
         method.jit_state().set(NEVER);
@@ -415,12 +522,20 @@ fn warm_up<'gc>(act: &mut Activation<'_, 'gc>, method: Method<'gc>, state: usize
             if let Some(old) = old {
                 old.retire();
             }
+            LIVE.with_borrow_mut(|live| live.push(compiled));
             execute(act, method, compiled)
         }
         Err(why) => {
             REFUSED.fetch_add(1, Ordering::Relaxed);
             if config().log {
                 eprintln!("JIT: {} not compiled: {why}", name());
+            }
+            if why == NO_ROOM {
+                match old {
+                    Some(old) if old.code_len.get() != 0 => old.last.set(true),
+                    // (`stale` stays: it's tried again.)
+                    _ => return act.run_actions(method),
+                }
             }
             if let Some(old) = old {
                 // Its hottest path still works.
@@ -462,6 +577,7 @@ pub(crate) fn execute<'gc>(act: &mut Activation<'_, 'gc>, method: Method<'gc>, c
     // for all of its locals and operands.
     // Panics don't unwind through it (see `rt::guarded`).
     compiled.active.set(compiled.active.get() + 1);
+    compiled.last_run.set(crate::bitmap::bitmap_data::frame());
     let status = unsafe { (compiled.entry)((&raw mut ctx).cast(), frame.cast(), sp) };
     compiled.active.set(compiled.active.get() - 1);
     match status {
@@ -540,7 +656,7 @@ fn compile<'gc>(act: &mut Activation<'_, 'gc>, method: Method<'gc>, old: Option<
     let body = method.body().ok_or("no body")?;
     let (num_locals, max_stack) = (body.num_locals as usize, body.max_stack as usize);
     if ops.is_empty() || ops.len() > MAX_OPS || num_locals + max_stack > 2000 {
-        return Err("too big".into());
+        return Err(format!("too big: {} ops, {num_locals} locals", ops.len()));
     }
 
     let mut sites = old.map(|c| c.sites.borrow().clone()).unwrap_or_default();
@@ -593,7 +709,17 @@ fn compile<'gc>(act: &mut Activation<'_, 'gc>, method: Method<'gc>, old: Option<
     let callees = |ip: usize| sites.get(&(ip as u32)).filter(|_| roomy).and_then(|s| s.vtable).map(|i| vtables[i as usize]);
     let domain = act.jit_domain();
     let output = codegen::Gen::compile(ops, num_locals, max_stack, &states, &layout, &modes, &vtables, domain, &callees, &mut |t| act.jit_return_void(t), config().mask)?;
-    let address = rt::install(&output.code).ok_or("no executable memory left")?;
+    let mut address = rt::install(&output.code);
+    if address.is_none() && make_room(output.code.len() * 4) {
+        address = rt::install(&output.code);
+    }
+    if address.is_none() {
+        TOO_MANY.set(TOO_MANY.get().min(ops.len()));
+    }
+    if address.is_none() && config().log {
+        eprintln!("JIT: no room for {} KB, {} of {} KB used", output.code.len() / 256, rt::code_size() / 1024, rt::code_room() / 1024);
+    }
+    let address = address.ok_or(NO_ROOM)?;
     if std::env::var_os("RUFFLEVITA_JIT_DUMP").is_some() {
         eprintln!("JIT: {} at {address:#x}", crate::avm2::aot::method_name(method));
         for (i, op) in ops.iter().enumerate() {
@@ -613,6 +739,7 @@ fn compile<'gc>(act: &mut Activation<'_, 'gc>, method: Method<'gc>, old: Option<
         op_addresses: if has_switch { output.op_offsets.iter().map(|o| address as u32 + o * 4).collect() } else { Box::default() },
         code_len: Cell::new(output.code.len()),
         active: Cell::new(0),
+        last_run: Cell::new(crate::bitmap::bitmap_data::frame()),
         sites: RefCell::new(sites),
         stale: Cell::new(false),
         last: Cell::new(false),

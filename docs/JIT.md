@@ -21,10 +21,13 @@ builds interpret.
   the interpreter finishes the body, then the caller.
 - Code goes into one VM-domain block of 8 MB, or 4 MB (all the Vita gave so
   far). Code that was replaced makes room. When it's three quarters full,
-  inlining stops; when it's full, the rest is interpreted.
+  inlining stops. When it's full, methods that didn't run for 60 frames give
+  their room away, the oldest first, and are compiled anew if they're called
+  again; if the room is in pieces, the cheapest stretch is cleared (`make_room`).
+  Earn to Die 2, driving: 12.1 to 9.3 million instructions a frame under qemu.
 
 Variables: `RUFFLEVITA_JIT=0/1` (overrides the setting), `_JIT_THRESHOLD`,
-`_JIT_LOG=1`, `_JIT_MAX` and `_JIT_MASK` (to bisect), `_JIT_DUMP`, `_JIT_AOT=1`
+`_JIT_LOG=1`, `_JIT_ROOM=n` (KB, to test with little room), `_JIT_MAX` and `_JIT_MASK` (to bisect), `_JIT_DUMP`, `_JIT_AOT=1`
 (keep AOT code), `_JIT_LEAVES=0`, `_JIT_BODIES=0`, `_JIT_WATCH=n` (calls per site to watch before
 inlining; use 1 for tests, which are too short to get there otherwise).
 

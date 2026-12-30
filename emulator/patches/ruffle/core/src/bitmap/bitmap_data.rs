@@ -472,7 +472,7 @@ pub fn new_frame() {
     FRAME.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
-fn frame() -> u32 {
+pub fn frame() -> u32 {
     FRAME.load(std::sync::atomic::Ordering::Relaxed)
 }
 

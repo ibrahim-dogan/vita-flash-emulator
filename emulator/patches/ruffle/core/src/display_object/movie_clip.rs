@@ -1555,6 +1555,11 @@ impl<'gc> MovieClip<'gc> {
 
     #[cfg(feature = "timeline_debug")]
     fn assert_expected_tag_start(self) {
+        // RuffleVita: a clip that never had a frame (its class sends it to one
+        // before the first) starts at the beginning.
+        if self.0.current_frame() == 0 && self.0.tag_stream_pos.get() == 0 {
+            return;
+        }
         assert_eq!(
             Some(self.0.tag_stream_pos.get()),
             self.0
