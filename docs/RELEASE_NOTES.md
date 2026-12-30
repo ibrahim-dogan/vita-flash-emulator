@@ -1,29 +1,37 @@
 **RuffleVita** — play Flash games (`.swf`) on your PS Vita. Built on [Ruffle](https://ruffle.rs). Made by İbrahim Doğan.
 
-### What's new in 1.4.0
+### What's new in 1.5.0
 
-**Explore is back.**
+**Faster.**
 
-- **A new source.** Silvergames closed its Flash archive, so Explore stopped loading. Explore now browses the [Internet Archive](https://archive.org/details/softwarelibrary_flash_games)'s Flash games collection: about 6,500 games, each with the archive's picture of it.
-- **Sort by most downloaded, name or newest.** A game's size shows once you rest on it.
-- The old catalog on your memory card is replaced the first time Explore opens. Games you already downloaded stay in your library.
+- **ActionScript 3 games are compiled to the Vita's own code while they run.** Happy Wheels spends about half as long on each frame, from 89 to 46 ms, and so does 3D Taxi Racing, from 226 to 103 ms. If a game crashes with compiled code, RuffleVita notices at the next start and runs that game without it. The setting is *Faster code* in a game's settings.
+- **ActionScript 1 and 2 games run faster too.** Super Smash Flash 2 (demo 0.5a) now plays at 22 to 30 of its 30 frames per second.
+- Boxhead 2Play starts and plays now. It is still slow, 18 to 22 of its 50 frames per second.
+- **Long sessions run out of memory less often.** Memory that a game no longer uses is given back bit by bit while you play.
 
-**More games work.**
+**Buttons that fit the game.**
 
-- **Pictures a game draws itself are no longer blank.** Rokko Chan's stages were black and Nitrome Must Die's levels showed only the enemies.
-- **Games can connect to a server.** `XMLSocket` and `Socket` open real TCP connections instead of failing right away. So far this has only run on the desktop build, so tell me how it goes on your Vita.
-- **FlashVars and the game's address.** Put a `Game.ini` next to `Game.swf` with `url = ...` and `flashvars = ...` for games that read them.
-- A `%` in a game's file name no longer keeps it from loading.
+- **RuffleVita finds the keys a game uses** and sets the buttons of a new game to them. The keys are listed when the game starts and on the pause menu, and you can change each button in the game's controls.
+- Text fields take Backspace, Enter and the arrow keys.
 
-**Bubbles and launchers.**
+**A new look.**
 
-- **Open any game file.** A bubble's `game.txt` and a launcher's `param=` can name any `.swf` on the Vita, including `app0:game.swf` inside the bubble itself. Games opened from `app0:` keep their saves per bubble.
-- Add your bubbles again after updating to bring them up to date.
+- Library, Explore and messages are redrawn and calmer: what a button does is only written at the bottom of the screen.
+- A game's controls are shown around a picture of the Vita.
+- Explore has shelves to browse.
+- The speed display shows how fast a game runs compared to the speed it was made for, as a number, with a graph, or with all details.
 
-**Less memory, less work.**
+**Games that look right.**
 
-- **Games with many classes need less memory.** Papa Louie 3: When Sundaes Attack needs about 58 MB less. It still doesn't fit the Vita.
-- `copyPixels` and `perlinNoise` do less work per frame.
+- Glow, shadow, blur, bevel and colour filters are drawn, and so are blend modes such as Overlay and Difference.
+- Cartoon Network games no longer leave their previous screen on top (Samurai Jack, Scooby-Doo).
+- Shopping Cart Hero 3 saves.
+- Learn to Fly 2 no longer stops at an empty screen when it starts.
+
+**Known limits.**
+
+- Papa Louie 3 and Super Mario Bros. Crossover need more memory than the Vita has.
+- Games that need Stage3D, such as Dream Car Racing EVO, don't run. RuffleVita now says so.
 
 ### Install
 
