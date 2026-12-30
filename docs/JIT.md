@@ -73,3 +73,12 @@ Guest instructions per frame with the first version, opt-level 3 with the AOT co
 | Happy Wheels, in a level | 28.0 M | 27.8 M (AOT covers its physics) |
 | Kingdom, title | 5.2 M | 4.6 M |
 | Bloons TD 3 | 4.5 M | 4.5 M |
+
+## Measured on a Vita (2026-12-30, 1.5.0)
+
+- Earn to Die 2, first level before the car drives: 386 ms a frame while code
+  kept its room for good, 130 ms since unused code gives it away. Driving still
+  takes over a second: the methods that run in every frame need nearly all of
+  the 4 MB by themselves, about 60 bytes for each op, so shorter code or a
+  larger area is what would help, not other rules for `make_room`.
+- Plazma Burst 2: 22 to 26 of 30 frames per second in the first level.

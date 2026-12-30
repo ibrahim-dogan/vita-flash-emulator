@@ -72,7 +72,7 @@ RuffleVita keeps its own data in **`ux0:data/rufflevita/`**: settings, per-game 
 Press **R** in the library to open **Explore**: about 6,500 Flash games from the [Internet Archive](https://archive.org/details/softwarelibrary_flash_games)'s Flash games collection. It needs Wi-Fi.
 
 - The catalog downloads the first time you open Explore and is saved on the memory card; it refreshes once a week, or from Options → General → *Refresh the Explore catalog*.
-- Press **△** to search with the Vita's keyboard and **○** to clear the search. **□** sorts by most downloaded, name or newest.
+- Press **△** to search with the Vita's keyboard and **○** to clear the search. **□** goes to the next shelf: popular, tested on the Vita, newest or A–Z.
 - Rest on a game for a moment and RuffleVita reads its first 16 KB to show its ActionScript version, stage size, frame rate and size before you download it, along with the archive's picture of it. Until then a game has a cover made from its name.
 - **✕** downloads the game into `ux0:data/FlashGames/`, where it shows up in the library. **✕** again cancels the download, and on a game you already have it starts playing.
 - Games over 20 MB are marked as large: some won't fit in the Vita's memory.
@@ -86,7 +86,7 @@ Version 1.0.0 was released as FlashVita. RuffleVita installs as a new app next t
 
 **Library:** D-pad up/down (or the left stick) to browse, left/right to page, ✕ to play, △ for game settings, □ to sort (recent / A–Z), **L/R to switch between Library and Explore**. You can also tap a game to select it and tap again to play.
 
-**Explore:** the same, with △ to search, ○ to clear the search, □ to sort, ✕ to download (or cancel, or play).
+**Explore:** the same, with △ to search, ○ to clear the search, □ for the next shelf, ✕ to download (or cancel, or play).
 
 **In game (defaults, change them per game):**
 
@@ -101,7 +101,7 @@ Version 1.0.0 was released as FlashVita. RuffleVita installs as a new app next t
 | Front touch screen | Mouse (tap to click, drag to drag) |
 | **L + R + START** | RuffleVita menu (always works, whatever the bindings) |
 
-Open **Game settings** from the library (△) or the pause menu. There you can bind any button to any key, a mouse click or the menu. Sticks can be arrows, WASD, mouse cursor or off. You can also change how the game fits the screen, the render quality, the physics speed, the FPS counter, the cursor speed and the rear touchpad (as a trackpad). **"Use these settings for new games"** makes the current setup your default.
+Open **Game settings** from the library (△) or the pause menu. There you can bind any button to any key, a mouse click or the menu. Sticks can be arrows, WASD, mouse cursor or off. You can also change how the game fits the screen, the render quality, the physics speed, the speed display (a number, a graph or all details), the cursor speed and the rear touchpad (as a trackpad). **"Use these settings for new games"** makes the current setup your default.
 
 The **Game keys** tab lists the keys the game itself uses, read from its code, with the buttons that send each one. Choose a key and press a button to bind it. Until you change a game's settings, RuffleVita sets the controls to those keys by itself: WASD on the D-pad when the game doesn't use the arrows, and its action keys on buttons that would otherwise do nothing. Some games hide their keys too well to be found. If the game is packed inside another file, the tab appears after you have started it once.
 
@@ -124,12 +124,10 @@ The *General* tab of Options has what applies everywhere: V-Sync, **Dark mode** 
 
 RuffleVita plays whatever [Ruffle](https://ruffle.rs/#compatibility) can play. Most ActionScript 1/2 games work well; ActionScript 3 support is good and improving. A few things aren't supported yet:
 
-- **Blend modes:** Erase and Alpha, and the ones that need the background in a shader (overlay, difference, etc.), fall back to normal drawing.
-- **Filters:** blur, glow and drop shadow aren't applied.
 - **Hardware features:** Stage3D and embedded video.
 - **Going online:** games can't download from the web. `XMLSocket` and `Socket` connections do work, so a game that talks to a server you run (over Wi-Fi) can connect to it.
 
-**A game runs slowly.** The Vita's CPU is many times slower than a PC's, and Ruffle runs ActionScript without a JIT, so heavy ActionScript 3 games can drop to low frame rates. The Box2D physics engine and the Alternativa3D engine are compiled ahead of time, which makes Happy Wheels about twice as fast and speeds up 3D games such as 3D Taxi Racing. For physics games, **Physics speed: Fast** in the game's settings trades a little accuracy for more speed. Turn on the FPS counter in the game's settings to see where the time goes: `tick` is the game's own code, `render` and `present` are drawing.
+**A game runs slowly.** The Vita's CPU is many times slower than a PC's, so games with a lot of physics, 3D or objects on screen can drop to low frame rates. RuffleVita compiles ActionScript 3 to the Vita's own code while a game runs. If a game crashes that way, it runs without from then on; *Faster code* in the game's settings turns it on or off by hand. For physics games, **Physics speed: Fast** in the game's settings trades a little accuracy for more speed. Set the speed display to show all details to see where the time goes: `tick` is the game's own code, `render` and `present` are drawing.
 
 **A game stays on its loading screen.** It is probably trying to download a file that isn't on your Vita. A message names the missing file; put it next to the game.
 
