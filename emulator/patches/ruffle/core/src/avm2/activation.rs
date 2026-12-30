@@ -2693,7 +2693,10 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         match (value1, value2) {
             (Value::Integer(a), Value::Integer(b)) => Ok(a == b),
             (Value::Number(a), Value::Number(b)) => Ok(a == b),
-            _ => value1.abstract_eq(&value2, self),
+            _ => match value1.quick_eq(&value2) {
+                Some(result) => Ok(result),
+                None => value1.abstract_eq(&value2, self),
+            },
         }
     }
 

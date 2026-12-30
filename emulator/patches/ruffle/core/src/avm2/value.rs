@@ -1758,6 +1758,28 @@ impl<'gc> Value<'gc> {
         }
     }
 
+    /// RuffleVita: `abstract_eq` of objects and `null`, which are most of what
+    /// games compare besides numbers. `None` if it takes more than a look.
+    #[inline]
+    pub fn quick_eq(&self, other: &Value<'gc>) -> Option<bool> {
+        let plain = |object: &Object<'gc>| {
+            !matches!(
+                object,
+                Object::XmlObject(_) | Object::XmlListObject(_) | Object::QNameObject(_) | Object::NamespaceObject(_)
+            )
+        };
+        match (self, other) {
+            (Value::Null | Value::Undefined, Value::Null | Value::Undefined) => Some(true),
+            (Value::Object(o), Value::Null | Value::Undefined) | (Value::Null | Value::Undefined, Value::Object(o))
+                if plain(o) =>
+            {
+                Some(false)
+            }
+            (Value::Object(a), Value::Object(b)) if plain(a) && plain(b) => Some(Object::ptr_eq(*a, *b)),
+            _ => None,
+        }
+    }
+
     /// Determine if two values are abstractly equal to each other.
     ///
     /// This abstract equality algorithm is intended to match ECMA-262 3rd
@@ -1768,6 +1790,9 @@ impl<'gc> Value<'gc> {
         other: &Value<'gc>,
         activation: &mut Activation<'_, 'gc>,
     ) -> Result<bool, Error<'gc>> {
+        if let Some(result) = self.quick_eq(other) {
+            return Ok(result);
+        }
         // ECMA-357 extends the abstract equality algorithm with steps
         // for XML and XMLList types. Because they are objects in Ruffle we
         // have to be a bit more complicated and factor out the code into

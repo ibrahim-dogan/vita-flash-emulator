@@ -155,7 +155,10 @@ pub fn eq<'gc>(act: &mut Activation<'_, 'gc>, a: Value<'gc>, b: Value<'gc>) -> R
     match (a, b) {
         (Value::Integer(x), Value::Integer(y)) => Ok(x == y),
         (Value::Number(x), Value::Number(y)) => Ok(x == y),
-        _ => a.abstract_eq(&b, act),
+        _ => match a.quick_eq(&b) {
+            Some(result) => Ok(result),
+            None => a.abstract_eq(&b, act),
+        },
     }
 }
 
