@@ -194,6 +194,120 @@ fn mix(a: u32, b: u32, t: u32) -> u32 {
     rb | ga
 }
 
+/// The mean of the four pixels around `u, v` (16.16), which are half a pixel
+/// up and left of where it's asked for.
+#[inline(always)]
+fn between(source: &Source<'_>, u: i32, v: i32) -> u32 {
+    let (tu, tv) = ((u as u32 >> 8) & 0xff, (v as u32 >> 8) & 0xff);
+    let left = (u >> 16).max(0) as usize;
+    let right = ((u >> 16) + 1).min(source.width as i32 - 1) as usize;
+    let top = (v >> 16).max(0) as usize * source.width;
+    let bottom = ((v >> 16) + 1).min(source.height as i32 - 1) as usize * source.width;
+    let p = source.pixels;
+    let (p00, p10) = (p[top + left], p[top + right]);
+    let (p01, p11) = (p[bottom + left], p[bottom + right]);
+    if p00 | p10 | p01 | p11 == 0 {
+        return 0;
+    }
+    mix(mix(p00, p10, tu), mix(p01, p11, tu), tv)
+}
+
+/// `over(dest, between(source, u, v)) | force` for two pixels: a third of the
+/// instructions.
+///
+/// # Safety
+/// `corners` point to the upper left ones of the four pixels, in rows of
+/// `stride` bytes.
+#[cfg(all(target_arch = "arm", target_feature = "neon"))]
+#[inline(always)]
+unsafe fn over_between(dest: &mut [u32; 2], corners: [*const u32; 2], stride: usize, u: [i32; 2], v: [i32; 2], force: u32) {
+    unsafe {
+        std::arch::asm!(
+            // The left ones in q0, the right ones in q1: up a, down a, up b, down b.
+            "vld1.32 {{d0}}, [{a}], {stride}",
+            "vld1.32 {{d2}}, [{b}], {stride}",
+            "vdup.8 d4, {ua}",
+            "vld1.32 {{d1}}, [{a}]",
+            "vld1.32 {{d3}}, [{b}]",
+            "vdup.8 d5, {ub}",
+            "vuzp.32 q0, q1",
+            "vdup.8 d6, {va}",
+            "vdup.8 d7, {vb}",
+            "vshll.i8 q8, d0, #8",
+            "vshll.i8 q9, d1, #8",
+            "vtrn.32 d6, d7",
+            "vmlsl.u8 q8, d0, d4",
+            "vmlsl.u8 q9, d1, d5",
+            "vld1.32 {{d20}}, [{d}]",
+            "vmlal.u8 q8, d2, d4",
+            "vmlal.u8 q9, d3, d5",
+            "vdup.32 d21, {force}",
+            "vshrn.i16 d0, q8, #8",
+            "vshrn.i16 d1, q9, #8",
+            // Up a, up b; down a, down b.
+            "vtrn.32 d0, d1",
+            "vshll.i8 q8, d0, #8",
+            "vmlsl.u8 q8, d0, d6",
+            "vmlal.u8 q8, d1, d6",
+            "vshrn.i16 d0, q8, #8",
+            // 255 - alpha, for each channel.
+            "vmvn d2, d0",
+            "vshr.u32 d2, d2, #24",
+            "vsli.32 d2, d2, #8",
+            "vsli.32 d2, d2, #16",
+            "vmull.u8 q9, d20, d2",
+            "vmov.i16 q8, #1",
+            "vsra.u16 q9, q9, #8",
+            "vaddhn.i16 d1, q9, q8",
+            "vadd.i8 d1, d1, d0",
+            "vorr d1, d1, d21",
+            "vst1.32 {{d1}}, [{d}]",
+            a = inout(reg) corners[0] => _,
+            b = inout(reg) corners[1] => _,
+            stride = in(reg) stride,
+            ua = in(reg) u[0] >> 8,
+            ub = in(reg) u[1] >> 8,
+            va = in(reg) v[0] >> 8,
+            vb = in(reg) v[1] >> 8,
+            d = in(reg) dest.as_mut_ptr(),
+            force = in(reg) force,
+            out("q0") _, out("q1") _, out("q2") _, out("q3") _,
+            out("q8") _, out("q9") _, out("q10") _,
+            options(nostack, preserves_flags)
+        );
+    }
+}
+
+/// Draws a row of `between`s over `dest`, two at a time, as far as all of
+/// their pixels are in the picture. Returns how many it drew.
+#[cfg(all(target_arch = "arm", target_feature = "neon"))]
+fn over_smooth_row(dest: &mut [u32], source: &Source<'_>, mut u: i32, mut v: i32, du: i32, dv: i32, force: u32) -> usize {
+    let (width, height) = (source.width, source.height);
+    assert!(source.pixels.len() >= width * height);
+    if width < 2 || height < 2 {
+        return 0;
+    }
+    let limits = ((width as u32 - 1) << 16, (height as u32 - 1) << 16);
+    let inside = |u: i32, v: i32| (u as u32) < limits.0 && (v as u32) < limits.1;
+    let mut drawn = 0;
+    for pair in dest.as_chunks_mut::<2>().0 {
+        let (u1, v1) = (u.wrapping_add(du), v.wrapping_add(dv));
+        if !inside(u, v) || !inside(u1, v1) {
+            break;
+        }
+        #[cfg(debug_assertions)]
+        let expected = [over(pair[0], between(source, u, v)) | force, over(pair[1], between(source, u1, v1)) | force];
+        let corner = |u: i32, v: i32| unsafe { source.pixels.as_ptr().add((v >> 16) as usize * width + (u >> 16) as usize) };
+        // SAFETY: `inside` left a column and a row after both corners.
+        unsafe { over_between(pair, [corner(u, v), corner(u1, v1)], width * 4, [u, u1], [v, v1], force) };
+        #[cfg(debug_assertions)]
+        assert_eq!(*pair, expected);
+        (u, v) = (u1.wrapping_add(du), v1.wrapping_add(dv));
+        drawn += 2;
+    }
+    drawn
+}
+
 /// The whole `x` in `from..to` for which `0 <= start + x * step < limit`.
 fn span(from: i64, to: i64, start: f64, step: f64, limit: f64) -> (i64, i64) {
     if step == 0.0 {
@@ -248,29 +362,28 @@ pub fn draw(
         }
         let (mut u, mut v) = start(first);
         let row = &mut dest[y * dest_width + first as usize..y * dest_width + last as usize];
-        for pixel in row {
+        let mut x = 0;
+        while x < row.len() {
+            #[cfg(all(target_arch = "arm", target_feature = "neon"))]
+            if smooth {
+                let drawn = over_smooth_row(&mut row[x..], source, u - 0x8000, v - 0x8000, du, dv, force);
+                if drawn != 0 {
+                    x += drawn;
+                    u = u.wrapping_add(du.wrapping_mul(drawn as i32));
+                    v = v.wrapping_add(dv.wrapping_mul(drawn as i32));
+                    continue;
+                }
+            }
             if !inside(u, v) {
                 break;
             }
             let color = if smooth {
-                let (su, sv) = (u - 0x8000, v - 0x8000);
-                let (tu, tv) = ((su as u32 >> 8) & 0xff, (sv as u32 >> 8) & 0xff);
-                let left = (su >> 16).max(0) as usize;
-                let right = ((su >> 16) + 1).min(width - 1) as usize;
-                let top = (sv >> 16).max(0) as usize * source.width;
-                let bottom = ((sv >> 16) + 1).min(height - 1) as usize * source.width;
-                let p = source.pixels;
-                let (p00, p10) = (p[top + left], p[top + right]);
-                let (p01, p11) = (p[bottom + left], p[bottom + right]);
-                if p00 | p10 | p01 | p11 == 0 {
-                    0
-                } else {
-                    mix(mix(p00, p10, tu), mix(p01, p11, tu), tv)
-                }
+                between(source, u - 0x8000, v - 0x8000)
             } else {
                 source.pixels[(v >> 16) as usize * source.width + (u >> 16) as usize]
             };
-            *pixel = over(*pixel, color) | force;
+            row[x] = over(row[x], color) | force;
+            x += 1;
             u = u.wrapping_add(du);
             v = v.wrapping_add(dv);
         }
