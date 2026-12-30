@@ -1,13 +1,15 @@
 use crate::avm2::object::BitmapDataObject;
 use crate::context::RenderContext;
 use crate::display_object::{DisplayObject, DisplayObjectWeak, TDisplayObject};
+use super::recipe::{self, NotedCopy, Placed, Recipe};
 use bitflags::bitflags;
 use gc_arena::lock::GcRefLock;
 use gc_arena::{Collect, Gc, Mutation};
-use ruffle_render::backend::RenderBackend;
+use ruffle_render::backend::{ComposePart, RenderBackend};
 use ruffle_render::bitmap::{
     Bitmap, BitmapFormat, BitmapHandle, PixelRegion, PixelSnapping, SyncHandle,
 };
+use ruffle_render::matrix::Matrix;
 use ruffle_wstr::WStr;
 use std::cell::{OnceCell, Ref};
 use std::sync::Arc;
@@ -336,6 +338,31 @@ impl<'gc> BitmapData<'gc> {
         self.0.overwrite_cpu_pixels_from_gpu(mc)
     }
 
+    pub fn discard_gpu_pixels(
+        &self,
+        mc: &Mutation<'gc>,
+    ) -> (GcRefLock<'gc, BitmapRawData<'gc>>, Option<PixelRegion>) {
+        self.0.discard_gpu_pixels(mc)
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub fn note_copy(
+        &self,
+        mc: &Mutation<'gc>,
+        renderer: &mut dyn RenderBackend,
+        source: Self,
+        from: PixelRegion,
+        to: PixelRegion,
+        blend: bool,
+        placed: Option<Placed>,
+    ) -> bool {
+        self.0.note_copy(mc, renderer, &source.0, from, to, blend, placed)
+    }
+
+    pub fn take_back_texture(&self, mc: &Mutation<'gc>) {
+        self.0.take_back_texture(mc)
+    }
+
     pub fn read_area(
         &self,
         read_area: PixelRegion,
@@ -604,6 +631,18 @@ pub struct BitmapRawData<'gc> {
     #[collect(require_static)]
     occupied: super::occupied::Occupied,
 
+    /// Copies into it that weren't done yet. The pixels are those below them.
+    #[collect(require_static)]
+    recipe: Recipe,
+
+    /// A recipe may hold the texture, so it mustn't change.
+    lent: bool,
+
+    /// In how many frames (up to 255) it was copied from without a change, and
+    /// the last one of them.
+    unchanged: u8,
+    copied_in: u32,
+
     /// Holds an egui texture handle, used for rendering this Bitmap in the debug ui.
     /// This is automatically set to `None` when the texture is updated (either from
     /// marking the CPU side dirty, or from performing a GPU -> CPU sync).
@@ -635,7 +674,7 @@ mod wrapper {
     use ruffle_render::commands::CommandHandler;
     use std::cell::Ref;
 
-    use super::{copy_pixels_to_bitmapdata, BitmapRawData, Burst, Color, DirtyState};
+    use super::{copy_pixels_to_bitmapdata, BitmapRawData, Burst, Color, DirtyState, Placed, Recipe};
     use std::cell::OnceCell;
 
     /// A wrapper type that ensures that we always wait for a pending
@@ -699,6 +738,10 @@ mod wrapper {
                     pieces: 0,
                     spare: Vec::new(),
                     cleared: 0,
+                    recipe: Recipe::default(),
+                    lent: false,
+                    unchanged: 0,
+                    copied_in: 0,
                     occupied: Default::default(),
                     #[cfg(feature = "egui")]
                     egui_texture: Default::default(),
@@ -731,6 +774,10 @@ mod wrapper {
                 pieces: 0,
                 spare: Vec::new(),
                 cleared: 0,
+                recipe: Recipe::default(),
+                lent: false,
+                unchanged: 0,
+                copied_in: 0,
                 occupied: Default::default(),
                 #[cfg(feature = "egui")]
                 egui_texture: Default::default(),
@@ -747,6 +794,7 @@ mod wrapper {
             let mut write = unsafe { Write::assume(Gc::as_ref(self.0)) }
                 .unlock()
                 .borrow_mut();
+            write.finish_copies();
             match std::mem::replace(&mut write.dirty_state, DirtyState::Clean) {
                 DirtyState::GpuModified(sync_handle, bounds) => {
                     write.readbacks = write.readbacks.saturating_add(1);
@@ -826,6 +874,17 @@ mod wrapper {
             &self,
             mc: &Mutation<'gc>,
         ) -> (GcRefLock<'gc, BitmapRawData<'gc>>, Option<PixelRegion>) {
+            // (Callers keep what's outside of the part that they change.)
+            self.0.borrow_mut(mc).finish_copies();
+            self.discard_gpu_pixels(mc)
+        }
+
+        /// RuffleVita: `overwrite_cpu_pixels_from_gpu` before every pixel is
+        /// replaced with `fill`.
+        pub fn discard_gpu_pixels(
+            &self,
+            mc: &Mutation<'gc>,
+        ) -> (GcRefLock<'gc, BitmapRawData<'gc>>, Option<PixelRegion>) {
             let mut write = self.0.borrow_mut(mc);
             let dirty_rect = match write.dirty_state {
                 DirtyState::GpuModified(_, rect) => {
@@ -851,7 +910,7 @@ mod wrapper {
             {
                 area.intersects(read_area)
             } else {
-                false
+                self.0.borrow().has_noted_copies()
             };
             if needs_update {
                 self.sync(renderer);
@@ -942,6 +1001,55 @@ mod wrapper {
                 smoothing,
                 pixel_snapping,
             );
+        }
+
+        /// RuffleVita: notes a copy from `source` for later (see `recipe`).
+        /// `false` if it has to be done now. All of `from` and `to` must be
+        /// inside of the bitmaps, which mustn't be the same.
+        #[expect(clippy::too_many_arguments)]
+        pub fn note_copy(
+            &self,
+            mc: &Mutation<'gc>,
+            renderer: &mut dyn RenderBackend,
+            source: &Self,
+            from: PixelRegion,
+            to: PixelRegion,
+            blend: bool,
+            placed: Option<Placed>,
+        ) -> bool {
+            let opaque_source = !source.transparency();
+            let replaces_all;
+            if self.0.borrow().recipe.painting {
+                source.0.borrow_mut(mc).note_copied_from();
+            }
+            {
+                let mut write = self.0.borrow_mut(mc);
+                replaces_all = !blend
+                    && (write.transparency || opaque_source)
+                    && to == PixelRegion::for_whole_size(write.width, write.height);
+                if !write.may_note_copy(renderer, to, replaces_all, blend || opaque_source) {
+                    return false;
+                }
+            }
+            // Its pixels are needed on the CPU as well.
+            let whole = PixelRegion::for_whole_size(source.width(), source.height());
+            if !source.can_read(whole) {
+                return false;
+            }
+            source.read_area(whole, renderer);
+            let limit = u64::from(self.width()) * u64::from(self.height()) / 2;
+            let fresh = self.0.borrow().recipe.fresh;
+            let Some((mut copy, area)) = source.0.borrow_mut(mc).lend(renderer, from, to, limit.saturating_sub(fresh)) else {
+                return false;
+            };
+            copy.placed = placed;
+            self.0.borrow_mut(mc).add_noted_copy(mc, copy, area, replaces_all);
+            true
+        }
+
+        /// RuffleVita: call before the GPU draws into this bitmap.
+        pub fn take_back_texture(&self, mc: &Mutation<'gc>) {
+            self.0.borrow_mut(mc).take_back_texture();
         }
 
         /// Whether this bitmap keeps going back and forth between CPU and GPU.
@@ -1058,6 +1166,10 @@ impl<'gc> BitmapRawData<'gc> {
             pieces: 0,
             spare: Vec::new(),
             cleared: 0,
+            recipe: Recipe::default(),
+            lent: false,
+            unchanged: 0,
+            copied_in: 0,
             occupied: Default::default(),
             #[cfg(feature = "egui")]
             egui_texture: Default::default(),
@@ -1086,6 +1198,10 @@ impl<'gc> BitmapRawData<'gc> {
             pieces: 0,
             spare: Vec::new(),
             cleared: 0,
+            recipe: Recipe::default(),
+            lent: false,
+            unchanged: 0,
+            copied_in: 0,
             occupied: Default::default(),
             display_objects: vec![],
             #[cfg(feature = "egui")]
@@ -1106,6 +1222,7 @@ impl<'gc> BitmapRawData<'gc> {
         self.shared = None;
         self.fill = Color::default();
         self.bitmap_handle = None;
+        self.recipe = Recipe::default();
         // There's no longer a handle to update
         self.dirty_state = DirtyState::Clean;
         self.disposed = true;
@@ -1175,6 +1292,8 @@ impl<'gc> BitmapRawData<'gc> {
     ) {
         self.burst.add_draw(frame());
         self.pieces = 0;
+        self.unchanged = 0;
+        self.recipe.end();
         self.occupied.change(region, self.width as usize, self.height as usize);
         self.dirty_state = DirtyState::GpuModified(sync_handle, region);
         self.inform_display_objects(gc_context);
@@ -1187,6 +1306,7 @@ impl<'gc> BitmapRawData<'gc> {
     pub fn set_cpu_dirty(&mut self, gc_context: &Mutation<'gc>, region: PixelRegion) {
         debug_assert!(region.x_max <= self.width);
         debug_assert!(region.y_max <= self.height);
+        self.unchanged = 0;
         self.occupied.change(region, self.width as usize, self.height as usize);
 
         #[cfg(feature = "egui")]
@@ -1333,6 +1453,164 @@ impl<'gc> BitmapRawData<'gc> {
         self.shared = None;
         self.fill = color;
         self.occupied.reset();
+        self.recipe.begin(u64::from(self.width) * u64::from(self.height));
+    }
+
+    pub fn has_noted_copies(&self) -> bool {
+        !self.recipe.copies.is_empty()
+    }
+
+    /// Whether a copy to `to` can be noted. `over`: laying the source over what's
+    /// there does the same.
+    fn may_note_copy(&mut self, renderer: &dyn RenderBackend, to: PixelRegion, replaces_all: bool, over: bool) -> bool {
+        /// Smaller ones aren't worth the trouble.
+        const MIN_SIZE: u64 = 100_000;
+
+        let size = u64::from(self.width) * u64::from(self.height);
+        if size < MIN_SIZE && !recipe::testing() {
+            return false;
+        }
+        if replaces_all {
+            self.recipe.begin(size);
+        }
+        // The pixels must be a single color below the copies.
+        let plain = replaces_all
+            || (self.current_pixels().is_none() && !matches!(self.dirty_state, DirtyState::GpuModified(..)));
+        if recipe::testing() && plain && !self.recipe.painting {
+            self.recipe.begin(size);
+        }
+        self.recipe.count(to);
+        if !self.recipe.noting {
+            return false;
+        }
+        let possible = (over || replaces_all) && !self.recipe.drawn && !self.recipe.is_full();
+        possible && plain && (renderer.rv_can_compose(self.width, self.height) || recipe::testing())
+    }
+
+    fn note_copied_from(&mut self) {
+        if self.copied_in != frame() {
+            self.copied_in = frame();
+            self.unchanged = self.unchanged.saturating_add(1);
+        }
+    }
+
+    /// For another bitmap's recipe: a copy from this one, and how many of its
+    /// pixels are new. Its pixels must be up to date on the CPU.
+    fn lend(
+        &mut self,
+        renderer: &mut dyn RenderBackend,
+        from: PixelRegion,
+        to: PixelRegion,
+        limit: u64,
+    ) -> Option<(NotedCopy, u64)> {
+        let size = u64::from(self.width) * u64::from(self.height);
+        let fresh = if self.unchanged > 2 || recipe::testing() { 0 } else { size };
+        if fresh > limit {
+            return None;
+        }
+        if let Some(pixels) = self.pixels.take() {
+            self.shared = Some(pixels.into());
+        }
+        let pixels = self.shared.clone()?;
+        self.update_dirty_texture(renderer);
+        let handle = Some(self.try_bitmap_handle(renderer).ok()?);
+        self.lent = true;
+        Some((NotedCopy { pixels, width: self.width, handle, from, to, placed: None }, fresh))
+    }
+
+    fn add_noted_copy(&mut self, mc: &Mutation<'gc>, copy: NotedCopy, fresh: u64, replaces_all: bool) {
+        if replaces_all {
+            if let Some(pixels) = self.pixels.take() {
+                self.spare = pixels;
+            }
+            self.shared = None;
+            self.fill = Color::rgba(0, 0, 0, if self.transparency { 0 } else { 255 });
+            self.dirty_state = DirtyState::Clean;
+        }
+        let region = copy.to;
+        self.recipe.copies.push(copy);
+        self.recipe.fresh += fresh;
+        self.set_cpu_dirty(mc, region);
+    }
+
+    /// Does the noted copies on the CPU, before anything else is done with the
+    /// pixels. The texture stays as it is.
+    fn finish_copies(&mut self) {
+        if self.recipe.copies.is_empty() {
+            return;
+        }
+        let opaque = !self.transparency;
+        for copy in self.recipe.take() {
+            if let Some(placed) = &copy.placed {
+                super::operations::place_on_cpu(self, &copy, placed);
+                continue;
+            }
+            let whole = copy.to == PixelRegion::for_whole_size(self.width, self.height);
+            if whole && !opaque && self.is_cleared() {
+                self.replace_pixels(&copy.pixels, copy.width as usize, copy.from);
+                continue;
+            }
+            let width = self.width as usize;
+            let to = Color::slice_as_raw_mut(self.cpu_pixels_mut());
+            let from = Color::slice_as_raw(&copy.pixels);
+            let len = copy.to.width() as usize;
+            for y in 0..copy.to.height() as usize {
+                let s = (copy.from.y_min as usize + y) * copy.width as usize + copy.from.x_min as usize;
+                let d = (copy.to.y_min as usize + y) * width + copy.to.x_min as usize;
+                super::cpu_draw::over_row(&mut to[d..d + len], &from[s..s + len], opaque);
+            }
+        }
+    }
+
+    /// Has the GPU do the noted copies.
+    fn compose(&mut self, renderer: &mut dyn RenderBackend) -> bool {
+        let state = std::mem::replace(&mut self.dirty_state, DirtyState::Clean);
+        let parts: Option<Vec<_>> = self
+            .recipe
+            .copies
+            .iter()
+            .map(|copy| {
+                let placed = copy.placed.unwrap_or_else(|| Placed {
+                    matrix: Matrix::translate(
+                        Twips::from_pixels_i32(copy.to.x_min as i32 - copy.from.x_min as i32),
+                        Twips::from_pixels_i32(copy.to.y_min as i32 - copy.from.y_min as i32),
+                    ),
+                    color: Default::default(),
+                    smooth: false,
+                });
+                let Placed { matrix, color, smooth } = placed;
+                copy.handle.clone().map(|bitmap| ComposePart { bitmap, from: copy.from, matrix, color, smooth })
+            })
+            .collect();
+        let fill = self.fill;
+        let done = parts.is_some_and(|parts| {
+            self.try_bitmap_handle(renderer).is_ok_and(|target| {
+                renderer.rv_compose(&target, [fill.red(), fill.green(), fill.blue(), fill.alpha()], &parts)
+            })
+        });
+        if !done {
+            self.dirty_state = state;
+            return false;
+        }
+        self.recipe.drawn = true;
+        if !std::mem::replace(&mut self.recipe.told, true) {
+            tracing::info!(target: "rufflevita::bitmap", "The GPU copies into a {}x{} BitmapData, {} at once", self.width, self.height, self.recipe.copies.len());
+        }
+        for copy in &mut self.recipe.copies {
+            copy.handle = None;
+        }
+        true
+    }
+
+    /// The texture is about to change. If a recipe still needs it, this bitmap
+    /// gets a new one.
+    fn take_back_texture(&mut self) {
+        let lent = std::mem::take(&mut self.lent)
+            && !matches!(self.dirty_state, DirtyState::GpuModified(..))
+            && self.bitmap_handle.as_ref().is_some_and(|handle| Arc::strong_count(&handle.0) > 1);
+        if lent {
+            self.bitmap_handle = None;
+        }
     }
 
     #[inline]
@@ -1360,6 +1638,15 @@ impl<'gc> BitmapRawData<'gc> {
     // Updates the data stored with our `BitmapHandle` if this `BitmapRawData`
     // is dirty
     pub fn update_dirty_texture(&mut self, renderer: &mut dyn RenderBackend) {
+        if matches!(self.dirty_state, DirtyState::CpuModified(_)) {
+            self.take_back_texture();
+            if self.has_noted_copies() {
+                if self.compose(renderer) {
+                    return;
+                }
+                self.finish_copies();
+            }
+        }
         let handle = self.bitmap_handle(renderer);
         match &self.dirty_state {
             DirtyState::CpuModified(region) => {

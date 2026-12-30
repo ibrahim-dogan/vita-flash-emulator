@@ -8,6 +8,7 @@ use crate::bitmap::bitmap_data::{
 };
 use crate::bitmap::cpu_draw::{self, RowBlend};
 use crate::bitmap::cpu_filter;
+use crate::bitmap::recipe::{NotedCopy, Placed};
 use crate::bitmap::turbulence::{Noise, Turbulence};
 use crate::context::{RenderContext, UpdateContext};
 use crate::display_object::{RenderOptions, TDisplayObject};
@@ -50,7 +51,7 @@ pub fn fill_rect<'gc>(
 
     let target = if is_full {
         // If we're filling the whole region, we can discard the gpu data
-        target.overwrite_cpu_pixels_from_gpu(mc).0
+        target.discard_gpu_pixels(mc).0
     } else {
         // If we're filling a partial region, finish any gpu->cpu sync
         target.sync(renderer)
@@ -1417,6 +1418,7 @@ pub fn apply_filter<'gc>(
     }
 
     let source_handle = source.bitmap_handle(context.gc(), context.renderer);
+    target.take_back_texture(context.gc());
     let (target, _) = target.overwrite_cpu_pixels_from_gpu(context.gc());
     let mut write = target.borrow_mut(context.gc());
     let dest = write.bitmap_handle(context.renderer);
@@ -1497,6 +1499,10 @@ fn copy_on_cpu<'gc>(
     }
     if !blend && source.ptr_eq(dest) && source_region == dest_region {
         // Copying the same area of self to self, noop
+        return;
+    }
+
+    if !source.ptr_eq(dest) && dest.note_copy(context, renderer, source, source_region, dest_region, blend, None) {
         return;
     }
 
@@ -1736,14 +1742,7 @@ fn draw_bitmap_on_cpu<'gc>(
         width: read.width() as usize,
         height: read.height() as usize,
     };
-    let affine = cpu_draw::Affine {
-        a: matrix.a.into(),
-        b: matrix.b.into(),
-        c: matrix.c.into(),
-        d: matrix.d.into(),
-        tx: matrix.tx.to_pixels(),
-        ty: matrix.ty.to_pixels(),
-    };
+    let affine = affine(matrix);
     let (width, opaque) = (write.width() as usize, !write.transparency());
     let area = (
         region.x_min as usize,
@@ -1758,6 +1757,34 @@ fn draw_bitmap_on_cpu<'gc>(
     write.add_cpu_draw();
     write.set_cpu_dirty(context.gc(), region);
     true
+}
+
+/// RuffleVita: draws the source of a noted copy.
+pub(super) fn place_on_cpu(target: &mut BitmapRawData<'_>, copy: &NotedCopy, placed: &Placed) {
+    let mut pixels = Color::slice_as_raw(&copy.pixels);
+    let mut recolored;
+    if placed.color != ColorTransform::default() {
+        recolored = pixels.to_vec();
+        recolor_pixels(&mut recolored, &placed.color);
+        pixels = &recolored;
+    }
+    let width = copy.width as usize;
+    let picture = cpu_draw::Source { pixels, width, height: pixels.len() / width };
+    let area = (copy.to.x_min as usize, copy.to.y_min as usize, copy.to.x_max as usize, copy.to.y_max as usize);
+    let (width, opaque) = (target.width() as usize, !target.transparency());
+    let dest = Color::slice_as_raw_mut(target.raw_pixels_mut());
+    cpu_draw::draw(dest, width, area, &picture, affine(&placed.matrix), placed.smooth, opaque);
+}
+
+fn affine(matrix: &Matrix) -> cpu_draw::Affine {
+    cpu_draw::Affine {
+        a: matrix.a.into(),
+        b: matrix.b.into(),
+        c: matrix.c.into(),
+        d: matrix.d.into(),
+        tx: matrix.tx.to_pixels(),
+        ty: matrix.ty.to_pixels(),
+    }
 }
 
 /// RuffleVita: `draw` of an unscaled bitmap with a blend mode.
@@ -2066,6 +2093,14 @@ pub fn draw<'gc>(
             }
         }
 
+        if blend_mode == BlendMode::Normal && clip_rect.is_none() && !source.ptr_eq(target) && !source.disposed() {
+            let placed = Placed { matrix: transform.matrix, color: transform.color_transform, smooth: *smoothing };
+            let whole = PixelRegion::for_whole_size(source.width(), source.height());
+            if target.note_copy(context.gc(), context.renderer, *source, whole, dirty_region, true, Some(placed)) {
+                return Ok(());
+            }
+        }
+
         if blend_mode == BlendMode::Normal
             && clip_rect.is_none()
             && draw_bitmap_on_cpu(context, target, *source, transform, dirty_region, *smoothing)
@@ -2145,6 +2180,7 @@ pub fn draw<'gc>(
         return Ok(());
     }
 
+    target.take_back_texture(render_context.gc());
     let handle = target.bitmap_handle(render_context.gc(), render_context.renderer);
 
     let commands = if blend_mode == BlendMode::Normal {

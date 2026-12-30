@@ -4,6 +4,7 @@ use crate::bitmap::{Bitmap, BitmapHandle, BitmapSource, PixelRegion, RgbaBufRead
 use crate::commands::CommandList;
 use crate::error::Error;
 use crate::filters::Filter;
+use crate::matrix::Matrix;
 use crate::pixel_bender::{PixelBenderShader, PixelBenderShaderHandle};
 use crate::pixel_bender_support::PixelBenderShaderArgument;
 use crate::quality::StageQuality;
@@ -15,7 +16,7 @@ use std::cell::RefCell;
 use std::fmt::Debug;
 use std::rc::Rc;
 use std::sync::Arc;
-use swf::{Color, Rectangle, Twips};
+use swf::{Color, ColorTransform, Rectangle, Twips};
 
 pub struct BitmapCacheEntry {
     pub handle: BitmapHandle,
@@ -52,6 +53,16 @@ pub struct CpuGradient {
     /// 0 pad, 1 repeat, 2 reflect.
     pub repeat: u8,
     pub focal_point: f32,
+}
+
+/// RuffleVita: a part of a bitmap for `rv_compose`, and where it goes: with
+/// `matrix`, which `from`'s pixels are moved by, and drawn smoothly or not.
+pub struct ComposePart {
+    pub bitmap: BitmapHandle,
+    pub from: PixelRegion,
+    pub matrix: Matrix,
+    pub color: ColorTransform,
+    pub smooth: bool,
 }
 
 pub trait RenderBackend: Any {
@@ -134,6 +145,17 @@ pub trait RenderBackend: Any {
         _transform: &crate::transform::Transform,
         _out: &mut CpuTriangles,
     ) -> bool {
+        false
+    }
+
+    /// RuffleVita: whether `rv_compose` can fill a bitmap of this size.
+    fn rv_can_compose(&self, _width: u32, _height: u32) -> bool {
+        false
+    }
+
+    /// RuffleVita: fills a bitmap with one color (premultiplied RGBA) and lays
+    /// parts of others over it. `false` if it did nothing.
+    fn rv_compose(&mut self, _target: &BitmapHandle, _fill: [u8; 4], _parts: &[ComposePart]) -> bool {
         false
     }
 

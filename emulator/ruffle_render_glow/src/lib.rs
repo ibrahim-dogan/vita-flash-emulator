@@ -13,7 +13,7 @@
 
 use bytemuck::{Pod, Zeroable};
 use glow::*;
-use ruffle_render::backend::{CpuGradient, CpuTriangle, CpuTriangles, 
+use ruffle_render::backend::{ComposePart, CpuGradient, CpuTriangle, CpuTriangles, 
     BitmapCacheEntry, Context3D, Context3DProfile, PixelBenderOutput, PixelBenderTarget,
     RenderBackend, ShapeHandle, ShapeHandleImpl, ViewportDimensions,
 };
@@ -2291,6 +2291,64 @@ impl RenderBackend for GlowRenderBackend {
         drawn.then(|| Box::new(QueueSyncHandle { texture: handle, bounds: sync_bounds }) as Box<dyn SyncHandle>)
     }
 
+    fn rv_can_compose(&self, width: u32, height: u32) -> bool {
+        // The sources get textures too, that they didn't need before.
+        const FREE: usize = 24 << 20;
+
+        self.batching && width <= SCRATCH_SIZE && height <= SCRATCH_SIZE && gpu_free().is_none_or(|free| free > FREE)
+    }
+
+    fn rv_compose(&mut self, target: &BitmapHandle, fill: [u8; 4], parts: &[ComposePart]) -> bool {
+        let entry = as_registry_data(target);
+        if entry.is_scaled() || parts.iter().any(|part| as_registry_data(&part.bitmap).is_scaled()) {
+            return false;
+        }
+        self.flush_batch();
+        relieve_gpu();
+        let framebuffer = entry.framebuffer.get().or_else(|| {
+            let free = DEDICATED_FRAMEBUFFERS.load(Ordering::Relaxed) < MAX_DEDICATED_FRAMEBUFFERS;
+            if free { self.create_dedicated_framebuffer(entry) } else { None }
+        });
+        let Some(framebuffer) = framebuffer else { return false };
+        entry.last_used.set(FRAME.load(Ordering::Relaxed));
+
+        self.reset_gl_state();
+        let saved_view = self.view_matrix;
+        let (width, height) = (entry.width as f32, entry.height as f32);
+        unsafe {
+            self.gl.bind_framebuffer(glow::FRAMEBUFFER, Some(framebuffer));
+            self.gl.viewport(0, 0, entry.width as i32, entry.height as i32);
+            let [r, g, b, a] = fill.map(|c| f32::from(c) / 255.0);
+            self.gl.clear_color(r, g, b, a);
+            self.gl.clear(glow::COLOR_BUFFER_BIT);
+        }
+        // As in `render_tile`.
+        self.view_matrix = [
+            [2.0 / width, 0.0, 0.0, 0.0],
+            [0.0, 2.0 / height, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [-1.0, -1.0, 0.0, 1.0],
+        ];
+        self.set_stencil_state();
+        self.into_bitmap = true;
+        for part in parts {
+            let filter = if part.smooth { glow::LINEAR } else { glow::NEAREST };
+            let (mult, add) = (part.color.mult_rgba_normalized(), part.color.add_rgba_normalized());
+            self.begin_bitmap_batch(&part.bitmap, filter, false, mult, add, 4);
+            let source = as_registry_data(&part.bitmap);
+            self.bitmap_batch.append_part(part, (source.width as f32, source.height as f32));
+        }
+        self.flush_batch();
+        self.into_bitmap = false;
+        self.view_matrix = saved_view;
+        self.active_program = std::ptr::null();
+        unsafe {
+            self.gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            self.gl.viewport(0, 0, self.renderbuffer_width, self.renderbuffer_height);
+        }
+        true
+    }
+
     fn rv_cpu_triangles(&self, shape: &ShapeHandle, transform: &Transform, out: &mut CpuTriangles) -> bool {
         /// Enough for a few round shapes; the GPU is better at drawings.
         const MAX_TRIANGLES: usize = 2000;
@@ -3685,6 +3743,21 @@ impl BitmapBatch {
             }
         }
         self.indices.extend(draw.indices[..count].iter().map(|&i| i + base));
+    }
+
+    /// A part of the texture, which is `size` large.
+    fn append_part(&mut self, part: &ComposePart, size: (f32, f32)) {
+        let base = self.vertices.len() as u16;
+        let (from, m) = (&part.from, &part.matrix);
+        let (tx, ty) = (m.tx.to_pixels() as f32, m.ty.to_pixels() as f32);
+        for (x, y) in [(from.x_min, from.y_min), (from.x_max, from.y_min), (from.x_max, from.y_max), (from.x_min, from.y_max)] {
+            let (x, y) = (x as f32, y as f32);
+            self.vertices.push(UvVertex {
+                position: [m.a * x + m.c * y + tx, m.b * x + m.d * y + ty, 1.0],
+                uv: [x / size.0, y / size.1],
+            });
+        }
+        self.indices.extend([0, 1, 2, 0, 2, 3].map(|i| i + base));
     }
 
     /// The whole texture on the unit square under `matrix`.

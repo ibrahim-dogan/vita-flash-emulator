@@ -3,6 +3,7 @@ pub mod cpu_draw;
 pub mod cpu_filter;
 pub mod occupied;
 pub mod operations;
+pub mod recipe;
 pub mod turbulence;
 
 /// Determine if a particular bitmap data size is valid.
