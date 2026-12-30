@@ -875,6 +875,24 @@ impl<'gc> MovieClip<'gc> {
             .any(|handler| handler.events.contains(ClipEventFlag::UNLOAD))
     }
 
+    /// RuffleVita: goes on loading an AVM1 movie until it has this frame.
+    /// Swords and Sandals 2 goes from its first frame to a label right away. While
+    /// the frame of that label is being loaded, the clip would stop at the last
+    /// one that is there, and stay on a black screen.
+    fn load_until(self, context: &mut UpdateContext<'gc>, frame: FrameNumber) {
+        let frame = i32::from(frame.min(self.header_frames()));
+        if self.movie().is_action_script_3() {
+            return;
+        }
+        while self.frames_loaded() < frame {
+            let mut limit = ExecutionLimit::with_max_ops_and_time(100_000, std::time::Duration::from_millis(20));
+            let done = self.preload(context, &mut limit);
+            if done || self.0.shared.get().preload_progress.awaiting_import.get() {
+                break;
+            }
+        }
+    }
+
     /// Queues up a goto to the specified frame.
     /// `frame` should be 1-based.
     ///
@@ -890,6 +908,7 @@ impl<'gc> MovieClip<'gc> {
 
         // Clamp frame number in bounds.
         let frame = frame.max(1);
+        self.load_until(context, frame);
 
         // In AS3, no-op gotos have side effects that are visible to user code.
         // Hence, we have to run them anyway.
