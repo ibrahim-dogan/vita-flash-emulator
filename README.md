@@ -10,6 +10,8 @@ Made by **İbrahim Doğan**
 
 [**⬇ Download the latest VPK**](https://github.com/ibrahim-dogan/vita-flash-emulator/releases/latest)
 
+RuffleVita is free. If you enjoy it, you can [support my work on Ko-fi](https://ko-fi.com/dibrahim).
+
 <img src="docs/media/hero.png" alt="RuffleVita's Explore tab on a PS Vita" width="900">
 
 </div>
