@@ -1724,7 +1724,7 @@ impl<'gc> Value<'gc> {
     ) -> bool {
         let type_proto = match class_or_function_object {
             Object::ClassObject(class_object) => Some(class_object.prototype()),
-            Object::FunctionObject(function_object) => function_object.prototype(),
+            Object::FunctionObject(function_object) => function_object.prototype(activation),
             _ => panic!("Object must be either ClassObject or FunctionObject"),
         };
 

@@ -68,9 +68,10 @@ pub struct ScriptObjectData<'gc> {
     /// Methods stored on this object.
     ///
     /// RuffleVita: allocated with the first one; most objects never bind a
-    /// method (see `DynamicMap`).
+    /// method (see `DynamicMap`). In the order of their numbers, and only those
+    /// that are bound: classes can have hundreds of methods.
     #[allow(clippy::box_collection)]
-    bound_methods: RefLock<Option<Box<Vec<Option<FunctionObject<'gc>>>>>>,
+    bound_methods: RefLock<Option<Box<Vec<(u32, FunctionObject<'gc>)>>>>,
 
     /// Implicit prototype of this script object.
     proto: Lock<Option<Object<'gc>>>,
@@ -217,7 +218,7 @@ impl<'gc> ScriptObjectWrapper<'gc> {
     fn bound_methods_mut(
         &self,
         mc: &Mutation<'gc>,
-    ) -> RefMut<'_, Vec<Option<FunctionObject<'gc>>>> {
+    ) -> RefMut<'_, Vec<(u32, FunctionObject<'gc>)>> {
         RefMut::map(
             unlock!(Gc::write(mc, self.0), ScriptObjectData, bound_methods).borrow_mut(),
             |methods| &mut **methods.get_or_insert_with(Default::default),
@@ -339,7 +340,9 @@ impl<'gc> ScriptObjectWrapper<'gc> {
     /// Retrieve a bound method from the method table.
     pub fn get_bound_method(self, id: u32) -> Option<FunctionObject<'gc>> {
         let methods = self.0.bound_methods.borrow();
-        *methods.as_ref()?.get(id as usize)?
+        let methods = methods.as_ref()?;
+        let index = methods.binary_search_by_key(&id, |(id, _)| *id).ok()?;
+        Some(methods[index].1)
     }
 
     pub fn has_own_dynamic_property(self, name: &Multiname<'gc>) -> bool {
@@ -405,11 +408,10 @@ impl<'gc> ScriptObjectWrapper<'gc> {
     ) {
         let mut bound_methods = self.bound_methods_mut(mc);
 
-        if bound_methods.len() <= disp_id as usize {
-            bound_methods.resize_with(disp_id as usize + 1, Default::default);
+        match bound_methods.binary_search_by_key(&disp_id, |(id, _)| *id) {
+            Ok(index) => bound_methods[index].1 = function,
+            Err(index) => bound_methods.insert(index, (disp_id, function)),
         }
-
-        *bound_methods.get_mut(disp_id as usize).unwrap() = Some(function);
     }
 
     /// Get the `Class` for this object.

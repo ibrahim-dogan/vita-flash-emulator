@@ -134,14 +134,14 @@ pub fn get_length<'gc>(
 }
 
 pub fn get_prototype<'gc>(
-    _activation: &mut Activation<'_, 'gc>,
+    activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
     _args: &[Value<'gc>],
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
     if let Some(function) = this.as_function_object() {
-        if let Some(proto) = function.prototype() {
+        if let Some(proto) = function.prototype(activation) {
             return Ok(proto.into());
         } else {
             return Ok(Value::Undefined);

@@ -9,8 +9,6 @@ use crate::display_object::TDisplayObject;
 use crate::string::AvmString;
 use fnv::FnvHashMap;
 use gc_arena::Collect;
-use std::collections::BTreeMap;
-use std::hash::{Hash, Hasher};
 
 /// Which phase of event dispatch is currently occurring.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -167,9 +165,13 @@ impl<'gc> Event<'gc> {
 }
 
 /// A set of handlers organized by event type, priority, and order added.
+///
+/// RuffleVita: the handlers of an event are in the order in which they are
+/// called, with the highest priority first. (Not in a `BTreeMap` by priority:
+/// nearly every event has one handler, and a node of the tree is 200 bytes.)
 #[derive(Clone, Collect)]
 #[collect(no_drop)]
-pub struct DispatchList<'gc>(FnvHashMap<AvmString<'gc>, BTreeMap<i32, Vec<EventHandler<'gc>>>>);
+pub struct DispatchList<'gc>(FnvHashMap<AvmString<'gc>, Vec<EventHandler<'gc>>>);
 
 impl<'gc> DispatchList<'gc> {
     /// Construct a new dispatch list.
@@ -177,42 +179,9 @@ impl<'gc> DispatchList<'gc> {
         Self(Default::default())
     }
 
-    /// Get all of the event handlers for a given event type, if such a type
-    /// exists.
-    fn get_event(&self, event: AvmString<'gc>) -> Option<&BTreeMap<i32, Vec<EventHandler<'gc>>>> {
-        self.0.get(&event)
-    }
-
-    /// Get all of the event handlers for a given event type, for mutation.
-    ///
-    /// If the event type does not exist, it will be added to the dispatch
-    /// list.
-    fn get_event_mut(
-        &mut self,
-        event: AvmString<'gc>,
-    ) -> &mut BTreeMap<i32, Vec<EventHandler<'gc>>> {
-        self.0.entry(event).or_default()
-    }
-
-    /// Get a single priority level of event handlers for a given event type,
-    /// for mutation.
-    fn get_event_priority_mut(
-        &mut self,
-        event: AvmString<'gc>,
-        priority: i32,
-    ) -> &mut Vec<EventHandler<'gc>> {
-        self.0
-            .entry(event)
-            .or_default()
-            .entry(priority)
-            .or_default()
-    }
-
     /// Add an event handler to this dispatch list.
     ///
-    /// This enforces the invariant that an `EventHandler` must not appear at
-    /// more than one priority (since we can't enforce that with clever-er data
-    /// structure selection). If an event handler already exists, it will not
+    /// If an event handler already exists, at any priority, it will not
     /// be added again, and this function will silently fail.
     pub fn add_event_listener(
         &mut self,
@@ -221,18 +190,16 @@ impl<'gc> DispatchList<'gc> {
         handler: FunctionObject<'gc>,
         use_capture: bool,
     ) {
-        let new_handler = EventHandler::new(handler, use_capture);
-
-        if let Some(event_sheaf) = self.get_event(event) {
-            for (_other_prio, other_set) in event_sheaf.iter() {
-                if other_set.contains(&new_handler) {
-                    return;
-                }
-            }
+        let handlers = self.0.entry(event).or_default();
+        if handlers.iter().any(|h| h.is(handler, use_capture)) {
+            return;
         }
-
-        self.get_event_priority_mut(event, priority)
-            .push(new_handler);
+        // After those of the same priority.
+        let index = handlers.partition_point(|h| h.priority >= priority);
+        if handlers.len() == handlers.capacity() {
+            handlers.reserve_exact(handlers.len().max(1));
+        }
+        handlers.insert(index, EventHandler { handler, priority, use_capture });
     }
 
     /// Remove an event handler from this dispatch list.
@@ -245,26 +212,14 @@ impl<'gc> DispatchList<'gc> {
         handler: FunctionObject<'gc>,
         use_capture: bool,
     ) {
-        let old_handler = EventHandler::new(handler, use_capture);
-
-        for (_prio, set) in self.get_event_mut(event).iter_mut() {
-            if let Some(pos) = set.iter().position(|h| *h == old_handler) {
-                set.remove(pos);
-            }
+        if let Some(handlers) = self.0.get_mut(&event) {
+            handlers.retain(|h| !h.is(handler, use_capture));
         }
     }
 
     /// Determine if there are any event listeners in this dispatch list.
     pub fn has_event_listener(&self, event: AvmString<'gc>) -> bool {
-        if let Some(event_sheaf) = self.get_event(event) {
-            for (_prio, set) in event_sheaf.iter() {
-                if !set.is_empty() {
-                    return true;
-                }
-            }
-        }
-
-        false
+        self.0.get(&event).is_some_and(|handlers| !handlers.is_empty())
     }
 
     /// Yield the event handlers on this dispatch list for a given event.
@@ -276,14 +231,14 @@ impl<'gc> DispatchList<'gc> {
     /// capture phase, or handlers that execute during the bubble and target
     /// phases.
     pub fn iter_event_handlers<'a>(
-        &'a mut self,
+        &'a self,
         event: AvmString<'gc>,
         use_capture: bool,
     ) -> impl 'a + Iterator<Item = FunctionObject<'gc>> {
-        self.get_event_mut(event)
-            .iter()
-            .rev()
-            .flat_map(|(_p, v)| v.iter())
+        self.0
+            .get(&event)
+            .into_iter()
+            .flatten()
             .filter(move |eh| eh.use_capture == use_capture)
             .map(|eh| eh.handler)
     }
@@ -302,6 +257,8 @@ struct EventHandler<'gc> {
     /// The event handler to call.
     handler: FunctionObject<'gc>,
 
+    priority: i32,
+
     /// Indicates if this handler should only be called for capturing events
     /// (when `true`), or if it should only be called for bubbling and
     /// at-target events (when `false`).
@@ -309,27 +266,9 @@ struct EventHandler<'gc> {
 }
 
 impl<'gc> EventHandler<'gc> {
-    fn new(handler: FunctionObject<'gc>, use_capture: bool) -> Self {
-        Self {
-            handler,
-            use_capture,
-        }
-    }
-}
-
-impl PartialEq for EventHandler<'_> {
-    fn eq(&self, rhs: &Self) -> bool {
-        self.use_capture == rhs.use_capture
-            && std::ptr::eq(self.handler.as_ptr(), rhs.handler.as_ptr())
-    }
-}
-
-impl Eq for EventHandler<'_> {}
-
-impl Hash for EventHandler<'_> {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.use_capture.hash(state);
-        self.handler.as_ptr().hash(state);
+    fn is(&self, handler: FunctionObject<'gc>, use_capture: bool) -> bool {
+        self.use_capture == use_capture
+            && std::ptr::eq(self.handler.as_ptr(), handler.as_ptr())
     }
 }
 
