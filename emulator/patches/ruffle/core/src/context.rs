@@ -1,5 +1,6 @@
 //! Contexts and helper types passed between functions.
 
+use crate::avm1::enter_frame_generation;
 use crate::avm1::Attribute;
 use crate::avm1::Avm1;
 use crate::avm1::{Object as Avm1Object, Value as Avm1Value};
@@ -491,6 +492,19 @@ pub struct QueuedAction<'gc> {
 pub struct ActionQueue<'gc> {
     /// Each priority is kept in a separate bucket.
     action_queue: [VecDeque<QueuedAction<'gc>>; ActionQueue::NUM_PRIORITIES],
+
+    /// RuffleVita: clips whose `onEnterFrame` isn't queued as they have none.
+    /// Should one appear anywhere before it would be their turn, they're asked
+    /// after all. Each with the number of the queue's action that comes next.
+    left_out: VecDeque<(DisplayObject<'gc>, u32)>,
+    left_out_name: Option<AvmString<'gc>>,
+    /// The `enter_frame_generation` of the first one.
+    left_out_generation: u32,
+    /// Those whose turn was before that changed are gone.
+    asking: bool,
+    /// Actions of the lowest priority since the queue was empty.
+    pushed: u32,
+    popped: u32,
 }
 
 impl<'gc> ActionQueue<'gc> {
@@ -500,7 +514,49 @@ impl<'gc> ActionQueue<'gc> {
     /// Crates a new `ActionQueue` with an empty queue.
     pub fn new() -> Self {
         let action_queue = std::array::from_fn(|_| VecDeque::with_capacity(Self::DEFAULT_CAPACITY));
-        Self { action_queue }
+        Self {
+            action_queue,
+            left_out: VecDeque::new(),
+            left_out_name: None,
+            left_out_generation: 0,
+            asking: false,
+            pushed: 0,
+            popped: 0,
+        }
+    }
+
+    /// Instead of queueing `name` for a clip whose object has no such method.
+    pub fn leave_out(&mut self, clip: DisplayObject<'gc>, name: AvmString<'gc>) {
+        if self.left_out.is_empty() {
+            self.left_out_generation = enter_frame_generation();
+            self.left_out_name = Some(name);
+            self.asking = false;
+        }
+        self.left_out.push_back((clip, self.pushed));
+    }
+
+    /// The next clip that was left out, if that was too early to say.
+    fn pop_left_out(&mut self) -> Option<QueuedAction<'gc>> {
+        if self.left_out.is_empty() || self.left_out_generation == enter_frame_generation() {
+            return None;
+        }
+        if !self.asking {
+            self.asking = true;
+            while self.left_out.front().is_some_and(|(_, next)| *next < self.popped) {
+                self.left_out.pop_front();
+            }
+        }
+        while self.left_out.front().is_some_and(|(_, next)| *next <= self.popped) {
+            let (clip, _) = self.left_out.pop_front()?;
+            if let (Some(object), Some(name)) = (clip.object1(), self.left_out_name) {
+                return Some(QueuedAction {
+                    clip,
+                    action_type: ActionType::Method { object, name, args: vec![] },
+                    is_unload: false,
+                });
+            }
+        }
+        None
     }
 
     /// Queues an action to run for the given movie clip.
@@ -518,6 +574,7 @@ impl<'gc> ActionQueue<'gc> {
             is_unload,
         };
         debug_assert!(priority < Self::NUM_PRIORITIES);
+        self.pushed += u32::from(priority == 0);
         if let Some(queue) = self.action_queue.get_mut(priority) {
             queue.push_back(action)
         }
@@ -525,10 +582,25 @@ impl<'gc> ActionQueue<'gc> {
 
     /// Sorts and drains the actions from the queue.
     pub fn pop_action(&mut self) -> Option<QueuedAction<'gc>> {
-        self.action_queue
-            .iter_mut()
-            .rev()
-            .find_map(VecDeque::pop_front)
+        let [_, higher @ ..] = &mut self.action_queue;
+        if let Some(action) = higher.iter_mut().rev().find_map(VecDeque::pop_front) {
+            return Some(action);
+        }
+        if !self.left_out.is_empty() {
+            if let Some(action) = self.pop_left_out() {
+                return Some(action);
+            }
+        }
+        let [normal, ..] = &mut self.action_queue;
+        let action = normal.pop_front();
+        if action.is_some() {
+            self.popped += 1;
+        } else {
+            self.left_out.clear();
+            self.pushed = 0;
+            self.popped = 0;
+        }
+        action
     }
 
     /// RuffleVita: asks for what the event handlers after the next few need.

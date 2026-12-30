@@ -2,7 +2,7 @@ use crate::avm1::function::ExecutionReason;
 use crate::avm1::globals::as_broadcaster::BroadcasterFunctions;
 use crate::avm1::globals::{as_broadcaster, create_globals};
 use crate::avm1::object::stage_object;
-use crate::avm1::property_map::{is_resolve_defined, PropertyMap};
+use crate::avm1::property_map::{enter_frame_generation, is_enter_frame, is_resolve_defined, PropertyMap};
 use crate::avm1::scope::Scope;
 use crate::avm1::{scope, Activation, ActivationIdentifier, Error, Object, Value};
 use crate::context::UpdateContext;
@@ -302,6 +302,11 @@ impl<'gc> Avm1<'gc> {
             && !is_resolve_defined()
             && !obj.may_have_one_of(context, &[name], crate::avm1::NameFilter::of(&[name]), 0)
         {
+            if let DisplayObject::MovieClip(clip) = active_clip {
+                if is_enter_frame(name) {
+                    clip.set_without_enter_frame(enter_frame_generation());
+                }
+            }
             return;
         }
 

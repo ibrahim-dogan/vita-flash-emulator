@@ -1,5 +1,6 @@
 //! `MovieClip` display object and support code.
 use crate::avm1::globals::AVM_DEPTH_BIAS;
+use crate::avm1::enter_frame_generation;
 use crate::avm1::Avm1;
 use crate::avm1::MovieClipReference;
 use crate::avm1::{Activation as Avm1Activation, ActivationIdentifier};
@@ -212,6 +213,10 @@ pub struct MovieClipData<'gc> {
     flags: Cell<MovieClipFlags>,
     clip_event_flags: Cell<ClipEventFlag>,
 
+    /// RuffleVita: the `enter_frame_generation` in which its object had no
+    /// `onEnterFrame`, 0 if it wasn't asked yet.
+    without_enter_frame: Cell<u32>,
+
     has_pending_script: Cell<bool>,
 
     /// Force enable button mode, which causes all mouse-related events to
@@ -250,6 +255,7 @@ impl<'gc> MovieClipData<'gc> {
             object2: Lock::new(None),
             clip_event_handlers: OnceCell::new(),
             clip_event_flags: Cell::new(ClipEventFlag::empty()),
+            without_enter_frame: Cell::new(0),
             flags: Cell::new(MovieClipFlags::empty()),
             drawing: OnceCell::new(),
             avm2_enabled: Cell::new(true),
@@ -378,6 +384,7 @@ impl<'gc> MovieClip<'gc> {
         loader_info: Option<LoaderInfoObject<'gc>>,
     ) {
         self.tell_bounds();
+        self.set_without_enter_frame(0);
         let write = Gc::write(context.gc(), self.0);
         let movie =
             movie.unwrap_or_else(|| Arc::new(SwfMovie::empty(write.movie().version(), None)));
@@ -446,6 +453,11 @@ impl<'gc> MovieClip<'gc> {
             if is_load_frame {
                 self.event_dispatch(context, ClipEvent::Load);
                 self.0.set_initialized(true);
+            } else if self.0.without_enter_frame.get() == enter_frame_generation()
+                && !self.0.clip_event_flags.get().contains(ClipEventFlag::ENTER_FRAME)
+            {
+                let name = istr!(context, "onEnterFrame");
+                context.action_queue.leave_out(self.into(), name);
             } else {
                 self.event_dispatch(context, ClipEvent::EnterFrame);
             }
@@ -456,6 +468,10 @@ impl<'gc> MovieClip<'gc> {
                 self.run_frame_internal(context, true, true, false);
             }
         }
+    }
+
+    pub fn set_without_enter_frame(self, generation: u32) {
+        self.0.without_enter_frame.set(generation);
     }
 
     /// Preload a chunk of the movie.
@@ -1939,6 +1955,7 @@ impl<'gc> MovieClip<'gc> {
                     );
                     let write = Gc::write(activation.gc(), self.0);
                     unlock!(write, MovieClipData, object1).set(Some(object));
+                    self.set_without_enter_frame(0);
 
                     if run_frame {
                         self.run_frame_avm1(activation.context);
@@ -1970,6 +1987,7 @@ impl<'gc> MovieClip<'gc> {
             );
             let write = Gc::write(context.gc(), self.0);
             unlock!(write, MovieClipData, object1).set(Some(object));
+            self.set_without_enter_frame(0);
 
             if run_frame {
                 self.run_frame_avm1(context);

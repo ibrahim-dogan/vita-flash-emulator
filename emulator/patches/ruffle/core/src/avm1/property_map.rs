@@ -9,7 +9,7 @@ use gc_arena::collect::Trace;
 use gc_arena::Collect;
 use indexmap::{Equivalent, IndexMap};
 use std::hash::{BuildHasherDefault, Hash, Hasher};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 type NameMap<K, V> = IndexMap<K, V, BuildHasherDefault<NameHasher>>;
 
@@ -107,6 +107,10 @@ impl<'gc, V> PropertyMap<'gc, V> {
     }
 
     pub fn entry<'a>(&'a mut self, key: AvmString<'gc>, case_sensitive: bool) -> Entry<'gc, 'a, V> {
+        // (Something is written if it's there.)
+        if key.key_hash() == PROTO_HASH && !self.0.is_empty() {
+            enter_frame_may_appear();
+        }
         if case_sensitive {
             match self.0.get_index_of(&CaseSensitive::new(&key)) {
                 Some(index) => Entry::Occupied(OccupiedEntry {
@@ -159,6 +163,9 @@ impl<'gc, V> PropertyMap<'gc, V> {
     }
 
     pub fn get_mut<T: PropertyKey>(&mut self, key: T, case_sensitive: bool) -> Option<&mut V> {
+        if key.key_hash() == PROTO_HASH {
+            enter_frame_may_appear();
+        }
         if !self.1.may_have(key.key_hash()) {
             return None;
         }
@@ -252,6 +259,10 @@ impl<V> VacantEntry<'_, '_, V> {
     pub fn insert(self, value: V) {
         if self.key.key_hash() == resolve_hash() {
             RESOLVE_DEFINED.store(true, Ordering::Relaxed);
+            enter_frame_may_appear();
+        }
+        if self.key.key_hash() == ENTER_FRAME_HASH {
+            enter_frame_may_appear();
         }
         self.filter.add(self.key.key_hash());
         self.map.insert(PropertyName(self.key), value);
@@ -268,6 +279,30 @@ static RESOLVE_DEFINED: AtomicBool = AtomicBool::new(false);
 
 pub fn is_resolve_defined() -> bool {
     RESOLVE_DEFINED.load(Ordering::Relaxed)
+}
+
+const PROTO_HASH: u64 = hash_ascii(b"__proto__") | 1;
+const ENTER_FRAME_HASH: u64 = hash_ascii(b"onenterframe") | 1;
+
+/// RuffleVita: goes up whenever an object might have got an `onEnterFrame`: a
+/// property (or a child) of that name appeared somewhere, or an object that was
+/// in use got another prototype. A clip that had none before still has none
+/// while this stays the same, and needn't be asked in each frame.
+static ENTER_FRAMES: AtomicU32 = AtomicU32::new(1);
+
+pub fn enter_frame_generation() -> u32 {
+    ENTER_FRAMES.load(Ordering::Relaxed)
+}
+
+pub fn is_enter_frame(name: AvmString<'_>) -> bool {
+    name.key_hash() == ENTER_FRAME_HASH
+}
+
+pub fn enter_frame_may_appear() {
+    // (0 stands for "not known".)
+    if ENTER_FRAMES.fetch_add(1, Ordering::Relaxed) == u32::MAX {
+        ENTER_FRAMES.store(1, Ordering::Relaxed);
+    }
 }
 
 #[inline]

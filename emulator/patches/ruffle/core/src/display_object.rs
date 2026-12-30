@@ -775,6 +775,9 @@ impl<'gc> DisplayObjectBase<'gc> {
     fn set_name(this: &Write<Self>, name: AvmString<'gc>) {
         container::invalidate_name_indices();
         invalidate_avm1_paths();
+        if crate::avm1::is_enter_frame(name) {
+            crate::avm1::enter_frame_may_appear();
+        }
         unlock!(this, Self, name).set(Some(name));
     }
 

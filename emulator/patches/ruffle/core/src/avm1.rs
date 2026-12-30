@@ -35,6 +35,7 @@ pub use globals::context_menu::make_context_menu_state;
 pub use globals::sound::start as start_sound;
 pub use object::{NativeObject, Object, ObjectHandle, ObjectPtr};
 pub use property::Attribute;
+pub use property_map::{enter_frame_generation, enter_frame_may_appear, is_enter_frame};
 pub use property_map::{NameFilter, PropertyKey, PropertyMap};
 pub use runtime::Avm1;
 pub use value::Value;
